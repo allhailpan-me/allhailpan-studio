@@ -359,6 +359,12 @@ nothing was certified that was not, which is exactly why it would have survived:
 **read the head again at the moment of the check, because a subscribed session
 is not the only thing that can push to its branch.**
 
+The merge commit itself, `3b7d8c5`, then came green on `tests`,
+`ubuntu-latest` and `windows-latest` too, with `macos-latest` still building.
+Worth having separately from the branch's own run: the branch was green on the
+tree that was pushed, and this is the same three jobs green on the tree that
+`main` actually has.
+
 ### Verified again on main after the merge
 
 The numbers above are the second session's, so they were reproduced from the
