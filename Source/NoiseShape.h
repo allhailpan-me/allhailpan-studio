@@ -668,10 +668,13 @@ namespace NoiseShape
         {
             const double distance = std::abs (sampleRate - table[i].rate);
 
-            // Against the designed rate rather than the running one, so that
-            // the window around each entry is a property of the entry. The
-            // other way round, a running rate of nothing would match
-            // everything.
+            // Against the designed rate rather than the running one, which
+            // is FFmpeg's rule exactly and makes the acceptance window a
+            // property of the design rather than of whatever device is open.
+            // The two forms differ only in a sliver a quarter of a per cent
+            // wide at each edge of each window, which is small enough that it
+            // took a mutation to find and is the reason the test asserts both
+            // outside edges of the table.
             if (distance <= rateTolerance * table[i].rate
                 && (best == nullptr || distance < bestDistance))
             {
