@@ -17,10 +17,13 @@
 // reduces nothing. There is no counterpart on the playback path to leave it
 // out of.
 //
-// The depth it writes at and whether the reduction to that depth is dithered
-// are both chosen, in Preferences. What those choices mean, why only 16 bit is
-// dithered, and why the quantiser is in Dither.h rather than left to JUCE are
-// all in that header. The short version of the last one, because it is the
+// The depth it writes at, whether the reduction to that depth is dithered, and
+// whether that dither has its noise shaped are all chosen, in Preferences.
+// What those choices mean, why only 16 bit is dithered, and why the quantiser
+// is in Dither.h rather than left to JUCE are all in that header. The shaping
+// is the one of the three that can be asked for and not got: its filter is
+// designed for a sample rate, so a device running at one with no design gets
+// flat dither instead, and getDither is what says which the file carries. The short version of the last one, because it is the
 // reason this file writes integers rather than floats: JUCE's
 // writeFromFloatArrays narrows with an arithmetic right shift, which is floor
 // division rather than rounding, and leaves half an LSB of DC in the file.
@@ -35,7 +38,7 @@ public:
         : juce::Thread ("ALLHAILPAN export"),
           engine (e), end (songEnd), rate (sampleRate),
           masterFile (master), stemFiles (std::move (stems)), withStems (exportingStems),
-          bitDepth (depth), ditherMode (Dither::modeFor (depth, dither))
+          bitDepth (depth), ditherMode (Dither::resolve (depth, dither, sampleRate))
     {
     }
 
@@ -132,7 +135,12 @@ public:
                 t.writer = std::move (writer);
 
                 for (int ch = 0; ch < 2; ++ch)
-                    t.quantisers.emplace_back (bitDepth, ditherMode, nextSeed++);
+                    // The rate goes in because the noise shaping filter is
+                    // designed for one. The quantiser applies the same policy
+                    // to it that `ditherMode` above was resolved under, so the
+                    // words in the status bar and the arithmetic in the file
+                    // cannot disagree.
+                    t.quantisers.emplace_back (bitDepth, ditherMode, nextSeed++, rate);
 
                 // Every index is distinct: the master is -1 and the stem
                 // list was sorted, uniqued and had 0 removed before it got

@@ -175,21 +175,28 @@ int main()
                     "an unrecognised index should reach depthAt's default, "
                     "which has to be the default depth");
 
-    // A known gap, written down so it cannot quietly become a lie, the way
-    // VoiceTest writes down the destinations nothing reaches yet.
+    // The gap this comment used to record has closed, and the way it closed is
+    // worth keeping. It said the bound in modeFromStored was unobservable from
+    // outside while there were exactly two modes and the default was the
+    // second of them, because an out of range id falling through the guard
+    // would land on the ternary's else branch, which was the default anyway.
+    // It named the day a third mode arrives as the day that stops being true,
+    // and it was right to: the shaped mode is that third mode. Its arrival
+    // turned the ternary into modeAt, whose own default answers with the
+    // default mode, so the bound is observable in exactly the way the depth
+    // side's already was and no further.
     //
-    // The bound in modeFromStored is unobservable from outside while there
-    // are exactly two modes and the default is the second of them: an out of
-    // range id that fell through the guard would land on the ternary's else
-    // branch, which is the default anyway. Removing the guard, or taking it
-    // off by one, is a genuine no-op today and the mutation pass found it so.
-    // It stops being one the moment a third mode is added or the default
-    // moves to Mode::none, and this assertion is what fails on that day and
-    // sends whoever did it back to this comment.
-    static_assert (numModes == 2,
-                   "a third mode makes modeFromStored's bound observable: give it a case");
-    static_assert (modeToStored (defaultMode) == numModes - 1,
-                   "a default that is not the ternary's else branch makes the bound observable");
+    // So the check is now the depth side's check, for the same reason given
+    // there: a function that is only right by virtue of another function's
+    // default is a trap for whoever edits the other function.
+    for (int stored : { -1000, -1, numModes, 99999 })
+        checkExact (modeToStored (modeAt (stored)), modeToStored (defaultMode),
+                    "an unrecognised index should reach modeAt's default, "
+                    "which has to be the default mode");
+
+    static_assert (numModes == 3,
+                   "a new mode needs adding to everyMode below, and to modeAt, name "
+                   "and modeToStored, none of which the compiler forces");
 
     // Every id the list really has has to survive a round trip, or a setting
     // somebody chose turns into a different one on the next launch.
@@ -309,7 +316,11 @@ int main()
                    std::string ("two depths share a name: ") + name (a));
         }
 
-    for (auto m : { Mode::none, Mode::triangular })
+    // Written out by hand for the reason everyDepth is, and kept honest by the
+    // count assertion above rather than by anybody remembering.
+    const Mode everyMode[] = { Mode::none, Mode::triangular, Mode::shaped };
+
+    for (auto m : everyMode)
     {
         bool reachable = false;
 
@@ -497,8 +508,8 @@ int main()
             // quantiser can look better behaved than it is.
             const double x = 1000.0 + (double) p / (double) positions;
 
-            Quantiser dithered   (Depth::int16, Mode::triangular, 0xabcdef00ull + (std::uint64_t) p);
-            Quantiser undithered (Depth::int16, Mode::none,       0xabcdef00ull + (std::uint64_t) p);
+            Quantiser dithered   (Depth::int16, Mode::triangular, 0xabcdef00ull + (std::uint64_t) p, 44100.0);
+            Quantiser undithered (Depth::int16, Mode::none,       0xabcdef00ull + (std::uint64_t) p, 44100.0);
 
             Moments d, u;
 
@@ -592,7 +603,7 @@ int main()
     {
         for (auto d : { Depth::int16, Depth::int24 })
         {
-            Quantiser q (d, Mode::none, 0ull);
+            Quantiser q (d, Mode::none, 0ull, 44100.0);
             const double scale = scaleFor (d);
 
             for (int code : { -4, -3, -2, -1, 0, 1, 2, 3 })
@@ -635,8 +646,8 @@ int main()
         {
             const double amp = std::pow (10.0, db / 20.0) * scale;
 
-            Quantiser dithered   (Depth::int16, Mode::triangular, 0x5eed'0001ull);
-            Quantiser undithered (Depth::int16, Mode::none,       0x5eed'0001ull);
+            Quantiser dithered   (Depth::int16, Mode::triangular, 0x5eed'0001ull, 44100.0);
+            Quantiser undithered (Depth::int16, Mode::none,       0x5eed'0001ull, 44100.0);
 
             Moments d, u;
 
@@ -704,8 +715,8 @@ int main()
         const long   count  = cycles * 48;
         const double w      = 2.0 * 3.14159265358979323846 * 1000.0 / 48000.0;
 
-        Quantiser dithered   (Depth::int16, Mode::triangular, 0xfeed'0002ull);
-        Quantiser undithered (Depth::int16, Mode::none,       0xfeed'0002ull);
+        Quantiser dithered   (Depth::int16, Mode::triangular, 0xfeed'0002ull, 44100.0);
+        Quantiser undithered (Depth::int16, Mode::none,       0xfeed'0002ull, 44100.0);
 
         double dSin = 0.0, dCos = 0.0, uSin = 0.0, uCos = 0.0;
         bool undCodeVaried = false;
@@ -808,7 +819,7 @@ int main()
         // both relative to the fundamental.
         auto measure = [&] (double amp, Mode mode)
         {
-            Quantiser q (Depth::int16, mode, 0xbeef'0003ull);
+            Quantiser q (Depth::int16, mode, 0xbeef'0003ull, 44100.0);
 
             for (int i = 0; i < n; ++i)
                 out[(size_t) i] = (float) q.code ((float) (amp * std::sin (w * (double) i) / scale));
@@ -923,7 +934,7 @@ int main()
         std::vector<float>  block ((size_t) n);
         std::vector<std::complex<double>> spectrum ((size_t) bins);
 
-        Quantiser q (Depth::int16, Mode::triangular, 0xc0ff'ee04ull);
+        Quantiser q (Depth::int16, Mode::triangular, 0xc0ff'ee04ull, 44100.0);
 
         // A slow sine under it rather than silence, so the quantiser is
         // actually working: with a constant input the error would be the
@@ -1017,9 +1028,9 @@ int main()
     {
         const double scale = scaleFor (Depth::int16);
 
-        Quantiser left  (Depth::int16, Mode::triangular, 1);
-        Quantiser right (Depth::int16, Mode::triangular, 2);
-        Quantiser same  (Depth::int16, Mode::triangular, 1);
+        Quantiser left  (Depth::int16, Mode::triangular, 1, 44100.0);
+        Quantiser right (Depth::int16, Mode::triangular, 2, 44100.0);
+        Quantiser same  (Depth::int16, Mode::triangular, 1, 44100.0);
 
         Moments independent, identical;
 
@@ -1055,7 +1066,7 @@ int main()
     {
         for (auto d : { Depth::int16, Depth::int24 })
         {
-            Quantiser q (d, Mode::triangular, 0xdead'0005ull);
+            Quantiser q (d, Mode::triangular, 0xdead'0005ull, 44100.0);
 
             // The rails are asserted undithered, because they are a claim
             // about the quantiser rather than about the dither. Dithered, full
@@ -1063,7 +1074,7 @@ int main()
             // draw goes that way, which is the linearisation working and not
             // a rail moving.
             {
-                Quantiser plain (d, Mode::none, 0ull);
+                Quantiser plain (d, Mode::none, 0ull, 44100.0);
 
                 checkExact ((double) plain.code (-1.0f), (double) lowestCode (d),
                             std::string ("full scale negative should be the lowest code at ") + name (d));
@@ -1127,7 +1138,7 @@ int main()
             // quantiser linear, and it is also why a file exported from
             // silence is not bit for bit empty. Asserted in that direction so
             // nobody later "fixes" it.
-            Quantiser quiet (d, Mode::triangular, 0x1111ull);
+            Quantiser quiet (d, Mode::triangular, 0x1111ull, 44100.0);
             bool anyNonZero = false;
 
             for (int i = 0; i < 1000; ++i)
@@ -1173,7 +1184,7 @@ int main()
         // no headroom is worth reserving against it.
         for (double peakSteps : { 1.0, 100.0, scale / 2.0, scale - 2.0, scale })
         {
-            Quantiser q (Depth::int16, Mode::triangular, 0x9999ull);
+            Quantiser q (Depth::int16, Mode::triangular, 0x9999ull, 44100.0);
             double worst = 0.0;
 
             for (long i = 0; i < count; ++i)
@@ -1207,7 +1218,7 @@ int main()
         {
             for (auto d : { Depth::int16, Depth::int24 })
             {
-                Quantiser q (d, Mode::none, 0ull);
+                Quantiser q (d, Mode::none, 0ull, 44100.0);
 
                 for (float over : { 1.0001f, 1.5f, 2.0f, 1000.0f, 1.0e20f, 1.0e30f,
                                     std::numeric_limits<float>::max() })
@@ -1225,7 +1236,7 @@ int main()
         // And with the dither on, so that a draw cannot carry a clamped sample
         // back off the rail in the wrong direction.
         {
-            Quantiser q (Depth::int16, Mode::triangular, 0xaaaaull);
+            Quantiser q (Depth::int16, Mode::triangular, 0xaaaaull, 44100.0);
             long offRail = 0;
 
             for (long i = 0; i < count; ++i)

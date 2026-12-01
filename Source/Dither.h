@@ -1,4 +1,5 @@
 #pragma once
+#include "NoiseShape.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -128,9 +129,10 @@ namespace Dither
         float32
     };
 
-    /** Whether a word length reduction is dithered.
+    /** Whether a word length reduction is dithered, and where the noise it
+        costs is put.
 
-        Two entries, and rectangular dither is deliberately not one of them.
+        Three entries. Rectangular dither is deliberately not one of them.
         Every implementation's menu offers it and it is a worse answer rather
         than a cheaper one: the 1992 survey's section 5.3 says 1 LSB
         rectangular dither leaves the error variance "clearly signal
@@ -143,15 +145,27 @@ namespace Dither
         dithering it, and the studios say so: Logic's own bounce page warns to
         "avoid dithering the same audio signal multiple times". Somebody
         printing a mix that is going to be mastered elsewhere wants this off.
+
+        `shaped` is the same dither with the noise moved out of the band the
+        ear is most sensitive to, which `NoiseShape.h` is entirely about. It
+        is the third entry and not the default, and that is a decision rather
+        than caution. Six vendors say the same thing in their own words: do
+        not process after dithering and do not dither twice, and Ozone adds
+        that a doubly shaped file is worse than a doubly dithered one, so the
+        mode to reach for by default is the one that survives being handled
+        again. What it buys, what it costs on a meter, and why there is one
+        shaping amount here where Waves and POW-r ship three, are all in
+        `NoiseShape.h`.
     */
     enum class Mode
     {
         none,
-        triangular
+        triangular,
+        shaped
     };
 
     inline constexpr int numDepths = 3;
-    inline constexpr int numModes  = 2;
+    inline constexpr int numModes  = 3;
 
     // 24 bit and dithered: the depth every export up to now was written at, so
     // no habit changes, and the dither on by default because the correct
@@ -213,17 +227,43 @@ namespace Dither
         return depthAt (stored);
     }
 
+    /** The dither a stored index means.
+
+        **Appended, never inserted**, for the reason `depthAt` spells out at
+        length: these indices are what a settings file holds, so putting the
+        shaped mode in the middle would silently turn every settings file
+        saying 1 from triangular into shaped. It is the third entry because it
+        is the newest, not because it is the strongest.
+    */
+    inline constexpr Mode modeAt (int index) noexcept
+    {
+        switch (index)
+        {
+            case 0:  return Mode::none;
+            case 1:  return Mode::triangular;
+            case 2:  return Mode::shaped;
+            default: return defaultMode;
+        }
+    }
+
     inline constexpr Mode modeFromStored (int stored) noexcept
     {
         if (stored < 0 || stored >= numModes)
             return defaultMode;
 
-        return stored == 0 ? Mode::none : Mode::triangular;
+        return modeAt (stored);
     }
 
     inline constexpr int modeToStored (Mode m) noexcept
     {
-        return m == Mode::none ? 0 : 1;
+        switch (m)
+        {
+            case Mode::none:       return 0;
+            case Mode::triangular: return 1;
+            case Mode::shaped:     return 2;
+        }
+
+        return 1;   // unreachable, and the index of the default if it were not
     }
 
     inline constexpr const char* name (Depth d) noexcept
@@ -240,7 +280,14 @@ namespace Dither
 
     inline constexpr const char* name (Mode m) noexcept
     {
-        return m == Mode::none ? "no dither" : "triangular dither";
+        switch (m)
+        {
+            case Mode::none:       return "no dither";
+            case Mode::triangular: return "triangular dither";
+            case Mode::shaped:     return "noise shaped dither";
+        }
+
+        return "triangular dither";
     }
 
     /** How many bits a sample of this depth occupies in the file. */
@@ -293,6 +340,31 @@ namespace Dither
     inline constexpr Mode modeFor (Depth d, Mode asked) noexcept
     {
         return d == Depth::int16 ? asked : Mode::none;
+    }
+
+    /** The dither a depth and a sample rate actually get.
+
+        `modeFor` answers the depth half of this and is kept separate because
+        it is the part a user interface can answer without knowing what device
+        is open. This is the whole policy, and it is what the export and the
+        quantiser both call so that neither can disagree with the other.
+
+        The rate half exists because a shaping filter is designed for a rate
+        and this studio runs at whatever the interface is set to. A rate with
+        no design falls back to triangular rather than borrowing the nearest
+        filter, for the reason measured in `NoiseShape.h`: two octaves away a
+        shaper does not merely work less well, it works backwards. Reported
+        rather than silent, because `ExportJob` already says in words which
+        dither the file got rather than which one was asked for.
+    */
+    inline Mode resolve (Depth d, Mode asked, double sampleRate) noexcept
+    {
+        const Mode byDepth = modeFor (d, asked);
+
+        if (byDepth == Mode::shaped && ! NoiseShape::availableAt (sampleRate))
+            return Mode::triangular;
+
+        return byDepth;
     }
 
     /** How many codes there are to one unit of full scale, which is also one
@@ -401,12 +473,21 @@ namespace Dither
     class Quantiser
     {
     public:
-        Quantiser (Depth depth, Mode asked, std::uint64_t seed) noexcept
+        /** The sample rate is taken rather than defaulted, because the
+            shaping filter is designed for one and a quantiser that guessed
+            would be the exact fault `NoiseShape.h` exists to prevent. A
+            function that is only correct for the arguments somebody currently
+            passes it is a trap for whoever passes it another one, which this
+            header already says about `lowestCode`.
+        */
+        Quantiser (Depth depth, Mode asked, std::uint64_t seed, double sampleRate) noexcept
             : scale   (scaleFor (depth)),
               lowest  (lowestCode (depth)),
               highest (highestCode (depth)),
-              mode    (modeFor (depth, asked)),
-              state   (seed)
+              mode    (resolve (depth, asked, sampleRate)),
+              state   (seed),
+              shaper  (mode == Mode::shaped ? NoiseShape::Shaper (NoiseShape::shippedFor (sampleRate))
+                                            : NoiseShape::Shaper())
         {
         }
 
@@ -450,6 +531,13 @@ namespace Dither
             // hiding the plugin that produced it.
             const double x = std::isfinite (sample) ? (double) sample * scale : 0.0;
 
+            // The loop, and it is one line because all of it that is a
+            // decision lives in NoiseShape.h. With no shaping the correction
+            // is zero, so there is no branch here and no second code path for
+            // the two modes that do not shape: an inert shaper is an order of
+            // zero and an empty sum.
+            const double wanted = x + shaper.correction();
+
             // Mid tread, the floor form the paper assumes, which is round to
             // nearest with ties going up.
             //
@@ -459,8 +547,16 @@ namespace Dither
             // make the same mix export differently on the three platforms it
             // is built for. With dither a tie has measure zero, so this only
             // decides the undithered case, and deciding it is the point.
-            const double dithered = mode == Mode::none ? x : x + triangularDraw (state);
+            const double dithered = mode == Mode::none ? wanted : wanted + triangularDraw (state);
             const double rounded  = std::floor (dithered + 0.5);
+
+            // The error the loop is handed is the quantiser's own, which is
+            // the rounded value before the clamp rather than the code that
+            // gets written. That choice is what bounds the loop for every
+            // input there is, and the argument for it is at
+            // NoiseShape::Shaper::largestError. With no shaping this is a
+            // store into an array nothing reads.
+            shaper.accept (rounded - wanted);
 
             // Clamped in double before the conversion rather than after it:
             // past about 2^31 the cast itself is undefined, and full scale
@@ -478,11 +574,23 @@ namespace Dither
         // the same file, which is the only way to tell a change in the mix
         // from a change in the noise.
 
+        /** The dither this quantiser is actually applying, which is not
+            always the one it was asked for: the depth policy and the rate
+            policy both sit between. Reported so that a caller showing the
+            user what the file got can read it off the thing that wrote the
+            file rather than recomputing it. */
+        Mode getMode() const noexcept { return mode; }
+
+        /** What the shaping is doing, for the probe and the test. Order zero
+            whenever nothing is being shaped. */
+        const NoiseShape::Shaper& getShaper() const noexcept { return shaper; }
+
     private:
         double scale;
         int    lowest, highest;
         Mode   mode;
         std::uint64_t state;
+        NoiseShape::Shaper shaper;
     };
 
     /** A code moved into the top of a 32 bit word, which is the form JUCE's

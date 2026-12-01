@@ -569,7 +569,15 @@ private:
                             "of noise floor, which at 16 bit puts it at -96 dBFS, and in exchange the "
                             "noise stops moving with the music. Turn it off only if this mix is going "
                             "to be mastered somewhere else, since dithering the same audio twice is "
-                            "worse than doing it once.")
+                            "worse than doing it once.\n\n"
+                            "Noise shaped is the same dither with its noise moved out of the few "
+                            "kilohertz the ear hears best and up near the top of the band, which is "
+                            "worth about 9 dB of audible noise at 44.1 kHz and far more at higher "
+                            "rates. It makes the file measurably noisier to buy that, so it belongs "
+                            "on a finished master and not on anything that will be edited, equalised "
+                            "or dithered again. It needs a filter designed for the sample rate, so at "
+                            "a rate it has none for the export falls back to triangular and the "
+                            "status bar says so.")
             : juce::String ("Nothing to dither at ") + Dither::name (depth) + ". "
                 + (depth == Dither::Depth::int24
                        ? juce::String ("The quantisation noise of a 24 bit file sits around "
