@@ -246,6 +246,32 @@ player's input rather than less, but the premise does not. **Open pull request
 #72 changes that file**, so it is not touched here. Whoever lands #72 should
 take the sentence with them.
 
+### Reproduced, three days later
+
+The run that produced the sections above was cut off before the suite and the
+harness had been run end to end on the finished tree, so both were run again
+on 2026-12-01, on the same branch with `main` merged into it, before anything
+here was marked ready.
+
+- `./Tests/run.sh`: all 57 test programs pass.
+- `python3 Research/send-tap-mutations.py`: 28 of 28 caught, 0 survivors,
+  **0 stale anchors**, which is the part worth having run again. The harness
+  finds its mutation sites by matching the exact text of the header, so a
+  later edit to any of them would have left a mutation silently applying to
+  nothing while still reporting a clean sweep. It reports a stale anchor
+  rather than a pass for exactly that reason, and there are none, so every
+  one of the twenty eight is still a real mutation of the shipped text.
+
+The two claims the night rested on were also re-derived from the source rather
+than taken from the write-up. `preFaderSendGainFor` hands the pre fader point
+`state.gain` while the setting is on, which already carries the solo cut, and
+the destination insert multiplies by its own gain afterwards, so both taps do
+arrive at the square and the corrected tooltip is the one that matches the
+code. And the four things new state needs are all present: `sendTap` is saved
+at `ProjectIO.cpp:653`, read back at `1081`, reset to `SendTap::defaultTap` at
+`463`, and `muteAffectsPreFaderSends` is saved at `591`, read at `979` and
+reset to true at `403`.
+
 ### CI on this tree
 
 Recorded on the pull request when the jobs report.
