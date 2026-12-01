@@ -68,9 +68,10 @@ Why it is a fault and not a wording complaint. The setting is not on the tap
 button: it is on the strip's context menu, and the tooltip is where somebody
 finds out what it does. Its stated purpose is a cue path that keeps its level
 under a solo. A person who wants one reads this tooltip, concludes the studio
-already behaves that way, and leaves the setting alone. At a -12 dB cut the
-wet path they were promised 12 dB down sits 24 dB down, and the control that
-would have fixed it is the one the sentence told them was already doing it.
+already behaves that way, and leaves the setting alone. At a -12 dB cut into a
+bus that is cut too, the wet path they were promised 12 dB down sits 24 dB
+down, and the control that would have fixed it is the one the sentence told
+them was already doing it.
 
 **This is the second time this one tooltip has been wrong about this one
 setting**, and the comment above it records the first: an earlier version said
@@ -78,9 +79,46 @@ a pre fader send is taken before the fader, the pan "and the mute", which is
 Ardour's default and not this studio's. That comment ends "A control whose own
 tooltip describes a configuration it is not in is worse than one with no
 tooltip", and the next version of it then described the other configuration.
-Both branches now name the number of times the cut is met rather than the
-setting's state, because the count is the whole of what the setting decides,
-and the comment says what went wrong this time.
+
+### And the third version, which this night wrote and an audit caught
+
+The first fix for the above counted. It said a partial cut reaches either kind
+twice, here and again at the bus, so a wet path arrives at the square of the
+cut. **A count is not a property of the tap**, and that sentence is true only
+where the destination bus is cut as well.
+
+The case it gets wrong is the ordinary one. A bus the solo is keeping audible
+sits at unity, so there is no second cut to meet: with the setting on a send
+into it meets the cut once, and with the setting off, not at all. That is the
+case `carriesStripCut` itself cites as the reason a post fader send must carry
+the cut at all, a guitar silenced by a vocal solo still feeding the reverb the
+vocal made audible.
+
+Three things about it worth more than the fix.
+
+**The counterexample was already in the tree, printed, by the test written to
+catch the previous version.** `testBothTapsAgreeAboutThePartialCut`'s second
+configuration is exactly the audible bus, its output line reads 0.1250 where
+the tooltip claimed the square, and its own comment says "the bus is at unity,
+so one cut at the source is all there is". The write-up above says it in words
+too. The knowledge was in the repository twice and did not reach the sentence
+nine files away.
+
+**A second session then re-derived the claim and endorsed the wrong version**,
+in the "Reproduced, three days later" note below: it worked
+`preFaderSendGainFor` through to the square and concluded "the corrected
+tooltip is the one that matches the code". It checked the configuration the
+tooltip named rather than the configurations the tooltip generalised over,
+which is the same mistake as the sentence it was checking. A derivation that
+follows the claim's own setup cannot find the claim's scope wrong.
+
+**So the words now say what happens at the strip and leave the bus to the
+bus.** That is all this control decides, and it is true in every
+configuration: with the setting on the cut is applied to both kinds here, and
+each send then meets whatever cut its destination has of its own; with it off
+nothing is applied to a pre fader send at all. `SoloGraph.h`'s own lead
+sentences were unconditioned in the same way and are now conditioned, with the
+square named as a property of the path.
 
 ### The claim that let it happen
 
@@ -158,16 +196,32 @@ are rather than by their arithmetic.
 address and undefined behaviour sanitizers at the flags `Tests/run.sh` uses.
 `Research/send-tap-mutations.py` is the harness.
 
-**28 of 28 caught. No survivors, so there is nothing to judge as a no-op.**
+**29 mutations, 28 caught, one survivor, and the survivor is a recorded
+no-op.** It widens the anticipating copy guard's fade test from a fade that is
+running to a fade of nothing, so `processInsert` takes one two channel block
+nobody reads. No output moves. It is kept because of the asymmetry it
+documents: the routing guard has an independent model of the reads it guards,
+so widening that one is caught, while what the anticipating guard must cover
+is a state that does not exist yet when it is asked, so the only thing to
+compare it against is an implication that requires it not to be too narrow.
+Narrowing either is caught four ways over. Widening the anticipating one
+cannot be, and the cost is a memcpy. The test's own comment claimed the
+stuck-at-true check covered both guards; it covers one, and now says so.
 
-What that number does and does not say, because a clean sweep is easy to
-overread. Twenty four of the twenty eight apply to the header as it stood on
-main, and **the test as it stood on main caught all twenty four.**
+What the score does and does not say, because a clean sweep is easy to
+overread. **Twenty three of the twenty nine apply to the header as it stood on
+main, and the test as it stood on main caught all twenty three**, measured by
+running the harness in a worktree of `main` rather than inferred.
 `SendTapTest.cpp` was already a strong test of the header and this night did
-not find a gap in it. The four it could not have caught are the three
-functions that did not exist until tonight. So the night's findings are in the
-words, in the claims, and in the two choices that were outside any test's
-reach, not in the table's coverage.
+not find a gap in it. The six it could not have caught are five mutations over
+the three functions that did not exist until tonight, plus the no-op above. So
+the night's findings are in the words, in the claims, and in the two choices
+that were outside any test's reach, not in the table's coverage.
+
+An earlier draft of this entry said twenty four of twenty eight and "the four
+it could not have caught are the three functions", which was 28 minus 24
+rather than a count of anything. Corrected after an audit counted the anchors
+against `git show main:Source/SendTap.h`.
 
 The harness's own first version is the more useful result in here. It claimed
 to run every mutation against both tests, and for every `SendTap.h` mutation
@@ -194,8 +248,12 @@ meeting the cut twice.
 - **The cut is applied exactly once on each branch.** A post fader send's cut
   is in the buffer it is copied from and `levelTarget` returns the level
   alone; a pre fader send's is folded in at the source from `SoloGraph`'s
-  figure. Folding it into both would square it, and that mutation is caught
-  7372 times.
+  figure. Folding it into both would square it, and the mutation that does so
+  is caught, reporting 7372 moved targets. The test's own hand written wrong
+  twin reports 7364 on the same sweep: the eight it does not count are the
+  unreadable cut values, which the mutation lets through because it bypasses
+  the range check and the twin does not. Two figures for two different wrong
+  implementations, not one figure quoted twice.
 - **The compensation claim holds.** `SendTap.h` says a tap point may not move
   a single number the compensation produces. `LatencyGraph::Setup` and
   `Result` carry no tap, `sendDelay` is built from `inLat` and `outLat` only,
@@ -266,11 +324,22 @@ The two claims the night rested on were also re-derived from the source rather
 than taken from the write-up. `preFaderSendGainFor` hands the pre fader point
 `state.gain` while the setting is on, which already carries the solo cut, and
 the destination insert multiplies by its own gain afterwards, so both taps do
-arrive at the square and the corrected tooltip is the one that matches the
-code. And the four things new state needs are all present: `sendTap` is saved
-at `ProjectIO.cpp:653`, read back at `1081`, reset to `SendTap::defaultTap` at
+arrive at the square **where the destination is cut as well**. And the four
+things new state needs are all present: `sendTap` is saved at
+`ProjectIO.cpp:653`, read back at `1081`, reset to `SendTap::defaultTap` at
 `463`, and `muteAffectsPreFaderSends` is saved at `591`, read at `979` and
 reset to true at `403`.
+
+**That derivation originally ended "so both taps do arrive at the square and
+the corrected tooltip is the one that matches the code", and the tooltip it
+endorsed was wrong.** It is corrected in place rather than left standing with a
+note, because a wrong derivation in this log is the thing this log exists to
+prevent, but what it got wrong is worth keeping: it followed the configuration
+the tooltip named, a destination insert that is also cut, and so could not see
+that the tooltip stated the result unconditionally. The ordinary reverb send is
+the other configuration. The section "And the third version" above is the full
+account, and the figure that contradicts the endorsement was being printed by
+this branch's own new test at the time the endorsement was written.
 
 ### CI on this tree
 

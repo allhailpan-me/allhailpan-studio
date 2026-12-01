@@ -178,6 +178,11 @@ MUTATIONS = [
      '        return sourceIsPreFader (tap)\n            || (fade > 0.0 && sourceIsPreFader (fadeFrom));',
      '        return sourceIsPreFader (tap)\n            || (fade >= 0.0 && sourceIsPreFader (fadeFrom));'),
 
+    ('copy guard never refuses', 'processInsert pays for a copy nothing reads',
+     'SendTap.h',
+     '        return sourceIsPreFader (tap)\n            || sourceIsPreFader (activeTap)\n            || (fade > 0.0 && sourceIsPreFader (fadeFrom));',
+     '        return sourceIsPreFader (tap)\n            || sourceIsPreFader (activeTap)\n            || (fade >= 0.0 && sourceIsPreFader (fadeFrom));'),
+
     # ---- the figure SoloGraph hands the pre fader point ------------------
     ('pre fader figure inverted', 'the setting does the opposite of what the menu says',
      'SoloGraph.h',
@@ -204,6 +209,25 @@ MUTATIONS = [
 # the code exists to produce. Anything not in here that survives is a gap in
 # the test and the harness exits non-zero.
 EXPECTED_SURVIVORS = {
+    "copy guard never refuses":
+        "it widens the anticipating guard from a fade that is running to a fade "
+        "of nothing, so processInsert takes the pre fader copy on an insert "
+        "whose sendFadeFrom happens to be preFader with no fade in progress. "
+        "The copy is one block of two channels and nothing reads it, so no "
+        "output moves: it is the cost the header names, which is one memcpy "
+        "nobody can hear, and not a wrong answer. "
+        "\n\n"
+        "It is kept rather than chased because of the asymmetry it documents. "
+        "The same widening of the ROUTING guard is caught, by the check that "
+        "compares that guard against an independent model of the two reads it "
+        "guards. The anticipating guard has no such model available: what it "
+        "must cover is a state that does not exist yet when it is asked, so "
+        "the only thing to compare it against is the implication across the "
+        "transition, and an over-wide guard satisfies an implication that only "
+        "requires it not to be too narrow. Narrowing it is caught four ways "
+        "over; widening it cannot be, and the thing that would be lost is a "
+        "memcpy. An audit found this and the judgement is recorded rather than "
+        "the test being bent around it.",
 }
 
 

@@ -264,6 +264,17 @@ namespace SendTap
         something is about to read. They are therefore written in terms of
         `sourceIsPreFader`, which is the function that actually decides which
         buffer a send reads, rather than against `Tap::preFader` again.
+
+        **The one mistake these signatures still allow is swapping `activeTap`
+        and `fadeFrom` at the call site**, which compiles silently, is fed from
+        three parallel arrays, and cannot be seen by anything that does not
+        compile JUCE. It is written down because moving the comparison out of
+        the mixing loop is what made it spellable: before, each member was
+        named at the point it was compared. The symptom would be one dropped
+        block of a send, latched to silence, on the block it leaves the pre
+        fader tap. The `double` between the two is the only thing making the
+        slip awkward rather than easy, which is why the fade sits in the
+        middle and should stay there.
     */
     inline bool preFaderCopyWantedWhileRouting (Tap tap, double fade, Tap fadeFrom) noexcept
     {

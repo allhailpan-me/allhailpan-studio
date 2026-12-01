@@ -1946,7 +1946,15 @@ double masterContributionAtTap (const Mixer& m, const SoloGraph::Result& r,
 //     below the one above.
 //   * The bus is kept audible by the solo, which is the cue path the setting
 //     exists for. Off, the pre fader send arrives at its full level having met
-//     no cut at all.
+//     no cut at all. On, BOTH taps meet the cut once rather than twice, because
+//     the bus has no cut of its own to be the second one.
+//
+// That second configuration is why the two are measured together rather than
+// one of them being taken as the general answer. How many times a wet path
+// meets the cut is a property of the path and not of the tap, and the third
+// wrong version of the mixer's tooltip for this control was written by taking
+// the count from the first configuration and attaching it to the send. The
+// ordinary reverb send is the second configuration.
 // ---------------------------------------------------------------------------
 void testBothTapsAgreeAboutThePartialCut()
 {
@@ -2055,8 +2063,9 @@ void testBothTapsAgreeAboutThePartialCut()
                        "into an audible bus the cut is met once at the source: measured "
                          + std::to_string (pre));
 
-                std::printf ("  bus audible, setting on : both taps %.4f, the guitar is held "
-                             "under the solo\n", pre);
+                std::printf ("  bus audible, setting on : both taps %.4f at the master, "
+                             "wet %.4f which is the cut once, at the source alone\n",
+                             pre, c * (double) level);
             }
             else
             {
@@ -2064,8 +2073,9 @@ void testBothTapsAgreeAboutThePartialCut()
                        "with the setting off the cue path meets no cut at all and arrives at its "
                        "own level: measured " + std::to_string (pre));
 
-                std::printf ("  bus audible, setting off: pre %.4f against post %.4f, the guitar "
-                             "is heard through the reverb at full send level\n", pre, post);
+                std::printf ("  bus audible, setting off: pre %.4f against post %.4f, "
+                             "wet %.4f which is the send level having met no cut at all\n",
+                             pre, post, (double) level);
             }
         }
     }

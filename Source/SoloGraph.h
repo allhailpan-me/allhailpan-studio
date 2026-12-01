@@ -169,21 +169,33 @@
     studios call solo in front, and one gain per insert has a consequence
     worth stating because nothing announces it: a signal that reaches the
     master through a send is cut once at its source and again at the bus, so
-    it arrives at the square of the cut while the dry path arrives at the cut.
-    At -12 dB that is a wet path 12 dB below where it would sit in the full
-    mix, so the reverb returns of the material being held under the solo
-    collapse rather than coming down with it.
+    where the bus is cut too it arrives at the square of the cut while the dry
+    path arrives at the cut. At -12 dB that is a wet path 12 dB below where it
+    would sit in the full mix, so the reverb returns of the material being held
+    under the solo collapse rather than coming down with it.
+
+    **The square is a property of the path and not of the send**, and the
+    qualification matters because the case that is easiest to picture is the
+    case it does not cover. A bus the solo is keeping audible sits at unity, so
+    a send into it meets the cut once, at its source, and the ordinary reverb
+    send is exactly that case: it is the one `carriesStripCut` cites as the
+    reason a post fader send must carry the cut at all. Three versions of the
+    mixer's own tooltip for the tap went wrong on this, the last of them by
+    stating this count as though it belonged to the tap.
 
     Ardour does the same thing, and for the same structural reason: its gain
     is applied per output point, so a signal through a send meets
     `mute_gain_at` twice as well. So this is modelled rather than chosen, and
     the test measures it rather than leaving it to be discovered.
 
-    A pre fader send meets it twice as well while `muteAffectsPreFaderSends` is
-    on, which is the default, so the square above is what the whole mixer does.
-    With the setting off a pre fader send is the one path in the mixer that
-    meets the cut exactly once, because nothing is applied at the source and
-    only the bus's own cut is left.
+    A pre fader send is cut at its source as well while
+    `muteAffectsPreFaderSends` is on, which is the default, so whatever the
+    path does to a post fader send it does to a pre fader one: into a cut bus
+    both arrive at the square, into an audible one both arrive at the cut. With
+    the setting off a pre fader send is the one path in the mixer that is not
+    cut at its source at all, so it meets only whatever cut its bus has: once
+    into a cut bus, and not at all into one the solo is keeping audible, which
+    is the cue path.
 
     That is arguably the better answer rather than an oversight, and it is said
     here because it is the one place in this file where the two taps differ in
@@ -201,12 +213,13 @@
     and the two taps cannot be told apart. The tap's own tooltip was wrong
     about that configuration, in that direction, for four days.
 
-    At a cut of 0.25 into a bus that is cut as well, both taps put the wet path
-    at 0.0312 with the setting on, and the setting off puts the pre fader one
-    at 0.1250, which is one cut louder exactly. Into a bus the solo is keeping
-    audible the setting off is the cue path and meets no cut at all, so the
-    silenced strip arrives through its own reverb at the send level it was put
-    at.
+    Measured at a cut of 0.25 and a send level of 0.5, which are the figures
+    that reproduce the numbers below. Into a bus that is cut as well, both taps
+    put the wet path at 0.0312 with the setting on, and the setting off puts the
+    pre fader one at 0.1250, which is one cut louder exactly. Into a bus the
+    solo is keeping audible, both taps put it at 0.1250 with the setting on, and
+    the setting off at 0.5000: the whole send level, having met no cut at any
+    point, which is the cue path and is the figure the setting exists to buy.
 
     WHAT THE GAIN IS APPLIED TO
 

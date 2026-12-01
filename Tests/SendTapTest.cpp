@@ -778,6 +778,8 @@ void testTheFadeExtrapolatesRatherThanSaturating()
 
     int bent = 0, saturated = 0;
 
+    // 51 evaluations: the anchor at t of -2, then 50 from -1.9 to 3.0. Both
+    // counts below are over the 50, since the anchor has no step before it.
     double previous = SendTap::fadeSample (fromSample, fromGain, toSample, toGain, -2.0);
     double previousStep = 0.0;
 
@@ -809,6 +811,7 @@ void testTheFadeExtrapolatesRatherThanSaturating()
 
     check (bent == 0, std::to_string (bent) + " steps of a sweep from t of -2 to t of 3 were not "
                       "the same size as the step before: the fade is not one straight line");
+
     check (saturated == 0, std::to_string (saturated) + " points outside the range sat on an "
                            "endpoint rather than past it: that is a clamp, and the header says "
                            "there is not one");
@@ -820,7 +823,7 @@ void testTheFadeExtrapolatesRatherThanSaturating()
     check (SendTap::fadeSample (fromSample, fromGain, toSample, toGain, -1.0) > a,
            "t of minus one has to be past the tap being left");
 
-    std::printf ("  50 points from t of -2 to 3 are one straight line, and the ends are not\n");
+    std::printf ("  51 points from t of -2 to 3 are one straight line, and the ends are not\n");
     std::printf ("    clamped: t of 2 reads %s against an end of %s\n",
                  str (SendTap::fadeSample (fromSample, fromGain, toSample, toGain, 2.0)).c_str(),
                  str (b).c_str());
@@ -886,9 +889,20 @@ void testTheFadeRunsFromTheTapBeingLeftToTheOneBeingArrivedAt()
                               "the one it was arriving at");
     }
 
-    // The relationship to the function underneath, which is the one line this
-    // wrapper is, swept over both arguments so that a wrapper that dropped the
-    // subtraction entirely is caught as well as one that inverted it.
+    // The relationship to the function underneath, swept over both arguments.
+    //
+    // This one is the wrapper's own body restated, and it is worth saying so
+    // rather than letting it look like a fifth independent check: it compares
+    // fadeSampleRemaining against fadeSample at one minus the same argument,
+    // which is character for character what the wrapper does. It cannot fail
+    // for any reason the two exact endpoint checks and the countdown above it
+    // do not already catch, and an audit confirmed that: the inverted
+    // subtraction is caught by the endpoint check first, and a true no-op
+    // rewriting of the same expression survives this and should.
+    //
+    // It is kept because it is the check that would notice the wrapper being
+    // rewritten to something that is not that expression at all, which is the
+    // one failure the endpoint checks would share with it.
     {
         std::mt19937 rng (20261128u);
         std::uniform_real_distribution<double> sym (-1.0, 1.0);
@@ -939,14 +953,26 @@ void testTheFadeRunsFromTheTapBeingLeftToTheOneBeingArrivedAt()
 // Stated honestly, because the three checks below are not equally strong:
 //
 //   * The transition implication is the real one. It is the only check here
-//     that compares two different functions, and it is what fails when the
-//     anticipating clause is dropped.
+//     that relates the two predicates to each other THROUGH the transition
+//     that makes them differ, and it is what fails when the anticipating
+//     clause is dropped. The check below it also names two functions, but one
+//     of them restates the other, so this is the only one whose two sides were
+//     written independently.
 //   * The guard covering the reads is the guard restated from the two places
 //     the buffer is read, so it is worth exactly this much: it fails when the
 //     guard moves and the reads do not. Nothing can catch both moving
 //     together.
 //   * Nothing pre fader anywhere must want no copy, which is what fails when
-//     a guard is left stuck at true.
+//     a guard is left stuck at true. **For the routing guard only.** An audit
+//     widened the anticipating guard's fade test from a fade that is running
+//     to a fade of nothing and it survived the whole sanitized suite, because
+//     the single state this check uses still rejects it and the implication
+//     above only requires that guard not to be too NARROW. It is a genuine
+//     no-op, costing one memcpy nobody can hear, and the judgement is recorded
+//     in Research/send-tap-mutations.py rather than the test being bent around
+//     it. Narrowing either guard is caught; widening the anticipating one
+//     cannot be, because what it must cover is a state that does not exist yet
+//     when it is asked.
 //
 // And all three are pointed at deliberately wrong twins of both predicates and
 // required to reject them, because a sweep that catches nothing is
