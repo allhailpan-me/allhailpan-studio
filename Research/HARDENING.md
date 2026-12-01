@@ -343,7 +343,10 @@ this branch's own new test at the time the endorsement was written.
 
 ### CI on this tree
 
-Recorded on the pull request when the jobs report.
+Green on the tree that was merged, at `888c8bd`: `tests`, `ubuntu-latest` and
+`windows-latest` all success. `macos-latest` was cancelled rather than failed,
+which is the backed up runner this repository sees routinely and not a result.
+Merged as #99.
 
 ### Verdict
 
