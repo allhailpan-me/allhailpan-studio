@@ -290,6 +290,28 @@ public:
             // mute and solo reach the pre fader tap unless somebody turns that
             // off on the strip menu. A control whose own tooltip describes a
             // configuration it is not in is worse than one with no tooltip.
+            //
+            // The second version then got the same setting wrong the other way
+            // round. It said that a partial cut reaches a post fader send twice
+            // and a pre fader one once, under the branch that runs when the
+            // setting is ON, and once is what the setting being OFF buys: with
+            // it on, SoloGraph hands the pre fader point the insert's own gain,
+            // so the cut is applied to both taps here at the strip.
+            //
+            // THE THIRD VERSION THEN COUNTED, AND A COUNT IS NOT A PROPERTY OF
+            // THE TAP. It said a partial cut reaches either kind twice, here
+            // and again at the bus, so a wet path arrives at the square. That
+            // is true only when the destination bus is cut as well, and the
+            // ordinary reverb send is the case where it is not: a bus the solo
+            // is keeping audible sits at unity, so the cut is met once with
+            // this setting on and not at all with it off. SoloGraphTest prints
+            // exactly that, in the test written to catch the second version.
+            //
+            // So these branches say what happens AT THIS STRIP, which is all
+            // this control decides and is true in every configuration, and
+            // leave the bus's own state to the bus. Three wrong versions of
+            // one sentence, each of them a true statement about a case,
+            // attached to a control that is in every case.
             sendTap[k]->setTooltip (
                 juce::String ("This send is taken ") + SendTap::displayName (tap)
                 + ". Post fader follows the fader and the pan, which is what a reverb that "
@@ -297,12 +319,15 @@ public:
                   "and before the fader and the pan, so its level stays where you put it "
                   "however the fader afterwards moves."
                 + (engine.getMuteAffectsPreFaderSends()
-                     ? " A mute silences either kind, and so does soloing something else, "
-                       "except that a partial solo cut set in Preferences reaches a post fader "
-                       "send twice and a pre fader one once: that is the project setting on a "
-                       "strip's own menu, and it is on."
+                     ? " A mute silences either kind, and so does soloing something else: a "
+                       "partial solo cut set in Preferences is applied to both kinds here at "
+                       "the strip, and each send then meets whatever cut its destination bus "
+                       "has of its own. That is the project setting on a strip's own menu, and "
+                       "it is on."
                      : " A mute, or soloing something else, silences a post fader send and "
-                       "leaves a pre fader one feeding its bus at full level: that is the "
+                       "applies nothing at all to a pre fader one, which therefore feeds its "
+                       "bus at the level you put it at and meets only whatever cut that bus has "
+                       "of its own, so this strip can still be heard through it. That is the "
                        "project setting on a strip's own menu, and it is off."));
 
             sendTap[k]->setEnabled (valid);
