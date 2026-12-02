@@ -1,5 +1,44 @@
 # Research backlog
 
+## Standing question: deferred on 2026-12-02, with the reason, and the span named
+
+**No release cut tonight, and the reason is specific rather than the general
+one this section warns about.** The last tag is **v0.9.0**, cut on 2026-11-26,
+and `main` is **eighteen commits** past it over **six days**. Three of those are
+things the owner would notice: the spectrum analyser on the master, the
+bandlimited read for every audio clip, and tonight's noise shaped dither.
+
+Three things held it, and only the first is decisive.
+
+**macOS had not finished building the merged tree.** It was still in progress
+forty minutes after the merge, which this file already records as routine for
+that runner. The rule for merging is two of three platforms plus the tests; the
+rule for releasing is all three. The 11-26 entry insisted the Windows ASIO line
+be read in the release run itself rather than taken on trust, and the same
+discipline applies here: a release dispatched before the third platform has
+answered is a release nobody has checked.
+
+**Two runs of this task were live on the same work tonight**, which the entry
+below describes. Two sessions dispatching a release build over the same span
+would be worse than neither doing it.
+
+**And the span is thin against what v0.9.0 contained.** That release carried
+five things a musician touches daily, over eight days. Six days and three is a
+real span rather than a trivial one, but "the span has grown" is exactly the
+reason this section says is equally good on every occasion and therefore no
+reason at all.
+
+**What would make it the night, named so the next run does not have to
+rediscover it.** The bandlimited clip read is the strongest candidate in the
+pile and it is the kind of reason this section asks for: it changes how every
+audio clip in every project sounds, it has been merged since 11-28, and nobody
+can hear it until a build carries it. The spectrum analyser and the shaped
+dither both sit behind the same build. So the next run that finds macOS green
+on a merged tree, and no other run of this task in flight, should launch the
+`release-manager` agent over the whole span of three rather than over whatever
+it built that night. That is what the agent is for, and this file has four
+entries regretting that nobody did it.
+
 ## Standing question: answered again, on 2026-11-26, by cutting v0.9.0
 
 **v0.9.0 is out.** The last tag was **v0.8.0**, cut on 2026-11-18, and `main`
