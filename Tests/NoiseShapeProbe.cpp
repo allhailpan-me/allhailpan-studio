@@ -101,13 +101,19 @@ int main()
     }
 
     std::printf ("\nWhat order nine leaves on the table, and what order 32 would recover:\n\n");
-    std::printf ("%-8s %9s %9s %9s\n", "rate", "short by", "32 gains", "taps x3.5");
+    // Two columns, and there was a third printing an empty string under a
+    // header reading "taps x3.5". Removed rather than filled in: the
+    // excursion it was presumably going to carry is already a column of the
+    // shipped table below, and a probe is a record somebody reads later to
+    // recheck a decision, so a header with nothing under it is worse than one
+    // column fewer.
+    std::printf ("%-8s %9s %9s\n", "rate", "short by", "32 gains");
 
     for (double rate : rates)
     {
         const double nine = weightedGainDb (design (rate, order), rate);
-        std::printf ("%-8.0f %9.3f %9.3f %9s\n", rate, boundDb (rate) - nine,
-                     weightedGainDb (design (rate, 32), rate) - nine, "");
+        std::printf ("%-8.0f %9.3f %9.3f\n", rate, boundDb (rate) - nine,
+                     weightedGainDb (design (rate, 32), rate) - nine);
     }
 
     std::printf ("\n=== The second reason for stopping at nine ===\n\n");

@@ -66,13 +66,22 @@ namespace
     // A sine of `amp` quantiser steps, quantised at 16 bit, measured against
     // its own fundamental. Placed on an exact bin so the fundamental does not
     // leak across the harmonics being measured.
-    Reading measure (double amp, Mode mode, int n, int bin, std::uint64_t seed)
+    //
+    // The rate is a parameter the quantiser requires rather than one any
+    // figure here depends on. It exists because a noise shaping filter is
+    // designed for a rate, and every measurement in this file is of the flat
+    // modes, `none` and `triangular`, which no rate changes. Named rather
+    // than defaulted, so that whoever adds a shaped measurement has to say
+    // which rate it was measured at: a figure from a shaped export means
+    // nothing without one.
+    Reading measure (double amp, Mode mode, int n, int bin, std::uint64_t seed,
+                     double sampleRate = 44100.0)
     {
         const double scale = scaleFor (Depth::int16);
         const double w     = 2.0 * pi * (double) bin / (double) n;
 
         std::vector<float> out ((size_t) n);
-        Quantiser q (Depth::int16, mode, seed);
+        Quantiser q (Depth::int16, mode, seed, sampleRate);
 
         for (int i = 0; i < n; ++i)
             out[(size_t) i] = (float) q.code ((float) (amp * std::sin (w * (double) i) / scale));
@@ -304,7 +313,7 @@ int main()
 
             oldSum += (double) oldPathCode ((float) x, d) - codePosition;
 
-            Quantiser plain (d, Mode::none, 1);
+            Quantiser plain (d, Mode::none, 1, 44100.0);
             newSum += (double) plain.code ((float) x) - codePosition;
         }
 
@@ -319,7 +328,7 @@ int main()
         {
             const double x = anywhere (rng);
 
-            Quantiser plain (d, Mode::none, 1);
+            Quantiser plain (d, Mode::none, 1, 44100.0);
             const int gap = plain.code ((float) x) - oldPathCode ((float) x, d);
 
             if (gap != 0)

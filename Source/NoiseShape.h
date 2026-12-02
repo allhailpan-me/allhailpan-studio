@@ -260,9 +260,15 @@ namespace NoiseShape
         measurement stops improving.** Waves' L2 is documented as ninth order
         and POW-r 3 is a ninth order filter, so it is the shipped high water
         mark of the field. Measured here, order 9 lands within 0.4 dB of the
-        theoretical bound at every rate, and orders 16 and 32 buy under 0.2 dB
-        more for twice and four times the arithmetic. The sweep is in
-        `NoiseShapeProbe`.
+        theoretical bound at every rate, worst 0.340 dB at 44.1 kHz, and order
+        32 buys **under a quarter of a decibel** more for four times the
+        arithmetic: 0.236 dB at 44.1 kHz, 0.229 at 48, and under 0.19 at every
+        higher rate. The sweep is in `NoiseShapeProbe`, and
+        `NoiseShapeTest` asserts the quarter of a decibel.
+
+        The figure is written out rather than rounded to a tidy 0.2, because
+        0.2 is what it was first written as and it is not true of the two rates
+        anybody actually exports at.
 
         The maximum is larger than the shipped order only so the probe can show
         where the curve flattens. Nothing in the studio designs above `order`.
@@ -323,14 +329,24 @@ namespace NoiseShape
 
             The sum of the squared transfer function coefficients, which by
             Parseval is the unweighted noise power gain. **It is always
-            positive**, by the theorem above, and for the shipped designs it is
-            around 13 dB. That is the trade stated as a number: a shaped 16 bit
-            export is about 13 dB noisier on a meter than a dithered one, in
-            exchange for roughly 9 to 11 dB less noise to listen to.
+            positive**, by the theorem above, and it is the price the whole
+            feature pays: a shaped export is measurably noisier than a
+            dithered one and quieter to listen to.
+
+            **It is a different number at every rate and there is no single
+            figure for it**, which is worth saying because the first version of
+            this comment gave one. Measured over the shipped table, the penalty
+            runs from 8.71 dB at 192 kHz to 17.46 dB at 88.2 kHz, and the
+            weighted gain bought with it runs from 8.80 dB at 44.1 kHz to
+            32.83 dB at 192 kHz. The two do not move together: 88.2 kHz pays
+            the most and 192 kHz pays the least while gaining the most. The
+            row for each rate is in the table further down this file.
 
             Worth knowing before concluding that something has regressed, and
             worth knowing before reading anything the mix report says about a
-            noise floor.
+            noise floor. Somebody exporting a 192 kHz project and expecting
+            13 dB of extra noise floor, which is what this comment used to
+            promise, would find 8.7 and go looking for the bug.
         */
         double unweightedPenaltyDb() const noexcept
         {
@@ -347,10 +363,16 @@ namespace NoiseShape
             The sum of the magnitudes of the transfer function's coefficients
             times the largest error the loop can hold, which with 2 LSB peak to
             peak dither is one step of dither plus half a step of rounding.
-            About 18 steps for the shipped designs, which at 16 bit is -65
-            dBFS, so the peak does rise and it only matters against material
-            already pinned at full scale. Audacity publish the comparable
-            figure for their own gentler shaper as plus or minus 3.
+
+            **Per rate, not one figure**, and the spread is wide enough that an
+            average of it would mislead whoever is deciding how much headroom
+            to leave: 17.9 steps at 44.1 kHz, 21.5 at 48, 26.0 at 88.2, 20.4 at
+            96, 10.1 at 176.4 and 9.2 at 192. At 16 bit that is -65.3, -63.6,
+            -62.0, -64.1, -70.2 and -71.0 dBFS. So the peak does rise, by
+            between 3 and 4 dB more at 88.2 kHz than the 44.1 kHz figure alone
+            would suggest, and it only matters against material already pinned
+            at full scale. Audacity publish the comparable figure for their own
+            gentler shaper as plus or minus 3.
         */
         double peakExcursionSteps (double largestError) const noexcept
         {
@@ -444,6 +466,17 @@ namespace NoiseShape
         so the weighted gain is `r[0]` over it. Returned rather than
         recomputed, because recomputing it from the coefficients is a second
         implementation of the same quantity and the two could disagree.
+
+        **It is only meaningful as that ratio, never as a level**, and the
+        reason is worth a sentence because the wording above invites the other
+        reading. The recursion is scale invariant: multiply every lag of the
+        autocorrelation by a constant and the coefficients come out bit for bit
+        identical while the residual scales with it. Deleting the
+        normalisation at the end of `autocorrelation` was tried deliberately
+        and changed nothing at all except this number, which came out 4096
+        times too large with every shipped coefficient unmoved. So a check on
+        `r[0] / residual` is sound and a check on `residual` alone is a check
+        on the grid size.
     */
     inline Filter design (double sampleRate, int wanted, double* residual = nullptr,
                           int points = gridPoints) noexcept
@@ -686,8 +719,21 @@ namespace NoiseShape
         return best;
     }
 
-    /** True when a rate has a design, which is what a user interface needs to
-        know to say whether asking for shaping will get it. */
+    /** True when a rate has a design.
+
+        The only caller is `Dither::resolve`, and that is deliberate rather
+        than an omission. The preferences window offers the shaped entry at
+        every rate and explains the fallback in prose, because the control is
+        a preference that outlives any one device: greying it out while a
+        44.1 kHz interface happens to be open would hide a setting that is
+        correct for the next session, and the rate a file is written at is the
+        export's to know rather than the preference's. What the user is told is
+        therefore the export's own status line, which names the dither the file
+        actually carries.
+
+        Kept public because it is the predicate that question is asked with,
+        and because a caller that wants to ask it before exporting should not
+        have to reimplement the window rule. */
     inline bool availableAt (double sampleRate) noexcept
     {
         return entryFor (sampleRate) != nullptr;
@@ -749,8 +795,9 @@ namespace NoiseShape
             the clamped code minus `d`, so that the loop knows a sample was
             clipped and tries to make up for it. Rejected, on two grounds. At 16
             bit a clipped sample's error is thousands of steps, which through
-            coefficients whose magnitudes sum to about twelve moves the next
-            sample by tens of thousands, clipping it in turn: a passage sitting
+            coefficients whose magnitudes sum to between 5.2 and 16.3 depending
+            on the rate moves the next sample by thousands or tens of
+            thousands, clipping it in turn: a passage sitting
             above full scale would stop being clipped and start being a square
             wave at the rail. And the correction it would be attempting is the
             spreading of a clipping event across the next nine samples as shaped
