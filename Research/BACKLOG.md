@@ -118,6 +118,543 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-01: noise shaping on the 16 bit export, designed rather than tabulated
+
+### What was looked at
+
+Ten open pull requests, every one a `harden/` branch, so again there was no
+draft of this lane's own to finish. Between them they hold `AudioEngine.cpp`,
+`MainComponent.cpp`, `MixerComponent.h`, `PianoRollComponent.cpp`,
+`PlaylistComponent.cpp`, `Project.h`, `SendTap.h`, `SoloGraph.h`, `Meter.h`,
+`SongLength.h`, `LoudnessMeter.h`, `TruePeak.h`, `Punch.h`, `NoteSelection.h`,
+`LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`, `Fx/Svf.h` and
+`Fx/BellMatch.h`. `Source/Synth` and `Source/Fx` are built by hand and are out
+of bounds whatever the pull requests say.
+
+`AudioEngine.cpp` being held is the new constraint and it is a severe one: the
+mixing loop, the device callback and every per block path run through it, so
+last night's shape of work, a quality fix with no user interface, was not
+available in the engine at all. The three candidates recorded on each of the
+last four nights are still held by the same two files and are recorded again
+rather than rediscovered:
+
+- **Loudness normalisation on export**, first in the queue since 11-26, still
+  one line out of reach: `ExportJob` takes its bit depth and its dither through
+  a constructor called in `MainComponent.cpp`.
+- **The dim amount persisted, and a control room light on the toolbar**, owed to
+  `MainComponent.cpp` since 11-26.
+- **A per insert monitor override**, deferred on `Project.h` since 11-25.
+
+Checked and found already built, so nobody looks again: arrangement level
+automation (`Project.h`'s own comment, "Automation used to live only inside a
+MIDI clip"), relative sample paths and collect-on-save in `ProjectIO`, autosave,
+count-in, clip gain, 24 bit recording, MIDI import and export with the file's
+tempo and signature, and R3 engine stretching. **Genuinely missing and the top
+candidate for whoever gets `Project.h` free: a tempo map.** Tempo is one number
+for the whole project, `tempoMap` appears nowhere, and every studio in the
+reference set has tempo changes. Also missing: arrangement markers, and formant
+preserved transposition (`StretchCache` passes no formant option, so Rubber
+Band's default shifts the spectral envelope with the pitch, which is what makes
+a transposed vocal sound like a chipmunk).
+
+What was chosen is the one item in the queue whose unlock was research rather
+than a file: **noise shaping on the 16 bit export**, rejected on 10-22 and
+deferred on 11-12 with the unlock named both times, "from the paper itself,
+with the filter designed at the running rate". Every file it needs is clear.
+
+### Why this is worth a night
+
+A 16 bit export from this studio is flat triangular dither and nothing else.
+That is honest, and it is one step behind every tool somebody would otherwise
+reach for: Logic ships POW-r 1, 2 and 3 plus UV22HR, Ozone ships MBIT+ with
+four shapes, Waves IDR ships Moderate, Normal and Ultra, Pro Tools has a noise
+shaping button, WaveLab has three shaped options, SoX has eight filters and
+Audacity defaults to its shaped mode. The thing all of them are doing is moving
+the quantisation noise out of the band the ear is most sensitive to, and the
+published figures for how much that is worth are 5 to 10 dB (Logic's POW-r 2),
+about 20 dB in the 2 to 4 kHz region (POW-r 3), 6, 12 and 18 dB (Waves'
+three), and 10.9 dB for the design this is modelled on.
+
+So this is not a missing feature so much as the one part of the export path
+that is measurably behind, and it is reachable: the whole of it lives in
+`Dither.h`, `ExportJob.h`, `PreferencesWindow.h` and `Preferences.h`, none of
+which anybody holds.
+
+### What the research settled, and the two things it corrected
+
+Launched `dsp-researcher` with the previous rejection's own reasoning as the
+brief: the five tap set in circulation is not shippable here because no source
+states which sample rate it is for, and this studio runs at whatever rate the
+interface is set to. It came back with the structure, the theorem, a design
+procedure and six sources' worth of manufacturer documentation, and corrected
+two things this file had written down.
+
+**Correction one, to the 10-22 entry.** It says FFmpeg "files it under 44100".
+That is true of the five tap set alone. FFmpeg files `fwe44`, `mew44` and
+`iew44` under **46000**, which agrees with gdither's "only really works for
+46kHz-ish signals" rather than contradicting it. The disagreement that
+justified the rejection is real but narrower than recorded: it is confined to
+the five tap set. The rejection still stands on the stronger ground, which is
+that a 2002 code comment, a 2008 data table and a third party's README are
+three secondary guesses and not a specification.
+
+**Correction two, and it is the useful one.** The coefficients are now
+largely traced. Zölzer's *Digital Audio Signal Processing*, 2nd edition,
+chapter 2, prints the three tap, five tap and nine tap sets and attributes
+them to Wannamaker, in an explicitly error feedback structure; the five tap
+set there is exactly the one rejected, and the nine tap set is exactly SoX's
+`fwe44`. Ardour's maintainer states on the record that Ardour's is "Fig 6b in
+that paper". And Christou's 2008 Waterloo thesis, Example 1.6.6, **designs**
+a nine tap shaper by minimum phase factorisation against an ear sensitivity
+curve and lands on `fwe44` to four significant figures without citing anyone
+for the numbers. That last one is the finding that mattered: it says the
+published sets are reproducible by a design procedure, which turns them from
+something to copy into **a regression target to measure against**.
+
+### The specification, with each constant's source
+
+**The structure, and which of the two it is.** Zölzer prints both variants
+side by side in section 2.3 with numbered equations, and they give different
+error spectra, so the choice is not cosmetic. Variant A, equations 2.117 and
+2.122, adds the dither before the quantiser and feeds back the quantisation
+error alone, giving `E1(z) = E(z)(1 - z^-1) + D(z)`: the dither stays flat.
+Variant B, equations 2.123, 2.126 and 2.130, puts the dither inside the loop
+and feeds back the total error, giving `E1(z) = E(z)(1 - z^-1) + D(z)(1 -
+z^-1)`: "a highpass spectrum shaping is obtained for both the error signal and
+the dither". **Variant B is what the published gains are for**, confirmed two
+ways: Lipshitz and Vanderkooy's own appendix in "Why 1-Bit Sigma-Delta
+Conversion is Unsuitable for High-Quality Applications" (AES 110th, paper
+5395, 2001) writes `w_n = x_n - e_{n-1} + v_n` and `y_n = w_n + e_n - v_n`,
+where their `E` is the error extracted around the **dithered** quantiser; and
+FFmpeg's `dither_template.c` feeds back `d1 - d`, which is the quantiser
+output minus the pre-dither value, with the dither added inside the loop.
+
+So, with `c` the feedback coefficients and `v` the dither:
+
+```
+d_n = x_n - sum_j c_j e_{n-1-j}
+y_n = round(d_n + v_n)
+e_n = y_n - d_n                  the quantisation error plus the dither
+NTF(z) = 1 - (c_0 z^-1 + c_1 z^-2 + ... )
+```
+
+**The sign is the mistake worth writing out**, which is why it is above and
+asserted in the test. Under the convention here the five tap set is -16.6 dB at
+DC and +19.4 dB at Nyquist, which is the point of the exercise. Flip the sign
+and it is **+5.4 dB at DC**, boosting noise into the ear's most sensitive band.
+
+The research's claim about what a flip survives was that it stays monic, stays
+minimum phase and keeps a zero log integral, so that nothing structural could
+see it and only the gain at DC could. **Half of that is wrong, and the test
+caught it rather than anybody reasoning it out.** Negating keeps monic and keeps
+the unweighted penalty to the last bit, both being about magnitudes. It loses
+minimum phase: the flipped five tap set reads +9.62 dB of log integral and the
+designed ninth order sets +9.43 and +12.92, which is Jensen's theorem reporting
+zeros outside the unit circle, and the inverse filter diverges rather than
+decaying. So the log integral is a stronger check than it was sold as, and both
+are kept, because a reading of +9 dB says only that something is wrong where a
+lift at DC says what.
+
+Recorded in those terms because it is the shape this file keeps meeting from the
+other side: a claim about what a check cannot see is the argument somebody would
+later use for deleting that check.
+
+**The constraint that makes a design possible at all.** For `NTF = 1 - H(z)`
+with `H` strictly causal and stable, so that `NTF` is monic, Jensen's theorem
+gives
+
+```
+(1 / 2 pi) integral ln |NTF| dtheta  =  sum_j ln |alpha_j|  >=  0
+```
+
+over the zeros outside the unit circle, with equality if and only if `NTF` is
+minimum phase. That is the Gerzon-Craven noise shaping theorem, and the
+"equal areas above and below" phrasing in the audio literature is the same
+statement: Lipshitz and Vanderkooy 2001 state it as the areas being equal on a
+linear frequency, logarithmic amplitude plot and note that it "implies a net
+increase in total noise power from noise shaping". **Gerzon and Craven's own
+preprint could not be obtained**, so the theorem here is assembled from
+Jensen's inequality as the Christou thesis states it and the arXiv restatement
+in "Rate-Distortion Analysis of Quantizers with Error Feedback"
+(arXiv:1609.01383, equation 15 and theorem 1), rather than quoted. Said
+plainly rather than implied.
+
+**The optimum, and therefore the design.** Minimising weighted noise power
+subject to a zero log integral gives `|NTF_opt| = G / W` with `G` the geometric
+mean of the weighting, so the best achievable weighted gain is the arithmetic
+mean of `W^2` over its geometric mean: **the mean of the weighting minus the
+mean of its decibel values.** Which is also the linear prediction problem for a
+process whose power spectrum is `W^2`, so the design is Levinson-Durbin on the
+autocorrelation of the weighting. That route is chosen over cepstral
+factorisation for three reasons that are properties rather than preferences:
+monic by construction, minimum phase by the standard guarantee on a positive
+definite Toeplitz system, and optimal for the order. The cepstral route needs a
+Hann window to behave at low order and can push zeros outside the unit circle,
+which destroys the very property the bound rests on.
+
+**The weighting is ITU-R BS.468-4**, whose twenty one point table was read from
+the ITU's own PDF and cross checked against a second source value by value. It
+is the curve specified for "measurement of audio-frequency noise voltage",
+which is this job exactly, and it is the only candidate whose numbers were
+obtainable from the issuing body.
+
+**The order is nine.** That is where the industry stopped (Waves L2 and POW-r 3
+are both ninth order) and it is where the measurement stops improving: order 32
+buys under a quarter of a decibel more, 0.236 dB at 44.1 kHz and 0.229 at 48.
+
+Corrected on 12-02, by the audit of this change. This entry and the header both
+said "under 0.2 dB", which is not true at either of the two rates anybody
+exports at, while the test beside it asserted a quarter of a decibel and the
+probe printed 0.236. The figure was right in the test and wrong in both places
+a reader would look, which is this file's own recurring subject.
+
+The order sweep also found a second reason for nine that nobody was looking for.
+**At 44.1 and 48 kHz the optimum under this weighting starts lifting DC once the
+order passes nine**: 44.1 kHz reads 2.25 dB down at nine, 0.36 down at twelve,
+and 1.35 and 6.08 up at sixteen and thirty two. It is the design doing as it is
+told, since 468 calls 31.5 Hz 29.9 dB less audible than 1 kHz, so a filter with
+taps to spare buys midrange quiet by putting noise down there. Every shipped
+design cuts at DC and the margin at 44.1 kHz is only those 2.25 dB, so the test
+asserts it where somebody raising the order will meet it.
+
+### The five departures from the sources, each with its reason
+
+- **The weighting is not the one the paper used.** Lipshitz, Vanderkooy and
+  Wannamaker optimised against Fielder's modified E-weighting as a model of the
+  15 phon audibility curve, which is confirmed from their own abstract. **No
+  numbers for that curve could be found anywhere**, in the Fielder paper or any
+  document reproducing it, and neither could "F-weighting" or "improved
+  E-weighting" as curves. So the weighting here is ITU-R BS.468-4 and the
+  header says so rather than implying the paper's curve. The consequence is
+  recorded with it: this shaper is optimal for 468 and the published sets are
+  optimal for a low level audibility curve, so measuring them against 468
+  understates them and measuring this one against theirs would understate it.
+  Neither reading is the other's correction.
+- **Holding the weighting flat outside its defined range is this project's
+  choice and not the ITU's.** 468 is defined from 31.5 Hz to 31.5 kHz, and at
+  96 or 192 kHz most of the band is outside it. The bound is an arithmetic over
+  geometric mean, so a weighting extrapolated towards zero gives an unbounded
+  and meaningless answer: extrapolating at the curve's own terminal slope, which
+  is about 104 dB per decade, produced a "bound" of 53 dB at 192 kHz, which is
+  pure artefact. Held flat it is 33 dB. **Where the curve is held is the single
+  most consequential free parameter in the design and no source specifies it**,
+  so it is named at the table, it is tested, and the probe sweeps flat against
+  sloped.
+
+  Corrected on 12-02, by the audit of this change. This entry originally said
+  "and flooring it at -60 dB", and called the hold and the floor two parameters
+  of which both were named, tested and swept. **There is no floor and there
+  never was one.** `weightDb` holds flat at both ends and does nothing else, so
+  the lowest value it can return is the table's own endpoint of -42.7 dB, which
+  is what the header says. A -60 dB floor is not named at the table, not
+  tested, and not swept by the probe, because it does not exist. Worth leaving
+  in rather than quietly deleting: the research record is what keeps a design
+  honest when the sources could not all be obtained, and it had invented a
+  second free parameter and then credited itself with having tested it.
+- **The coefficients are a shipped table, not computed at export time**, and
+  this is the one place the research's recommendation was followed over the
+  instinct. `Dither.h` claims that two exports of an unchanged mix are the same
+  file on all three platforms, and that claim is load bearing: it is the only
+  way to tell a change in the mix from a change in the noise. Designing at run
+  time breaks it, because the design needs `pow`, `log` and `cos` and no libm
+  is bit identical with another. So the designer lives in the header, is run by
+  the test, and the shipped numbers are its output pinned as decimal literals
+  for the six rates an interface actually offers. **The test asserts the table
+  equals what the designer produces**, so the numbers cannot drift from their
+  derivation, which is the whole difference between this and the five
+  coefficients that were rejected.
+- **A rate with no table entry falls back to triangular dither** rather than
+  being shaped by the nearest set. The tolerance is five per cent, which is
+  FFmpeg's own rule (`llabs(out_sample_rate - f->rate) * 20 <= f->rate`,
+  falling back to its highpass TPDF) and is backed by measurement here rather
+  than taken on trust: 44.1 and 48 kHz are 0.4 dB apart, so one filter could
+  honestly serve both, while a 96 kHz design run at 44.1 kHz measures
+  **negative**, which is worse than not shaping at all. The status line already
+  reports the dither actually used rather than the one asked for, so this is
+  visible rather than silent.
+- **The error fed back is clamped.** The theory assumes an infinite quantiser,
+  which `Dither.h` already quotes the 1992 survey's footnote 1 for, and a
+  clipped sample produces an error of thousands of LSB. Fed back through
+  coefficients summing to about 12 that re-clips the next sample and the loop
+  can sit at the rail, turning a passage pinned above full scale from clipping
+  into a sustained square wave. No source addresses it: FFmpeg attenuates the
+  signal slightly so that "clips are few if any, but not guaranteed none",
+  Ozone offers a limit peaks option and advises a decibel of headroom, and
+  Waves warns about clicks rather than preventing them. Clamping the fed back
+  error to the largest value an unclipped quantiser can produce is this
+  project's decision, it is stated as such, and it bounds the loop
+  unconditionally.
+
+### What was rejected, and why
+
+- **Copying any published coefficient set.** The reason has not changed since
+  10-22 and is now better documented rather than weaker: no source states a
+  rate for any of them, the only rate statements in existence are three
+  secondary guesses that disagree, and a 96 kHz set at 44.1 kHz measures worse
+  than nothing. They are cited and measured against instead.
+- **Three graded shaping amounts**, which is what the serious tools ship (Waves
+  Moderate, Normal and Ultra; POW-r 1, 2 and 3; Ozone's four shapes). Rejected
+  on the resample quality setting's own argument from 11-28: a choice earns its
+  place when the top quality cannot be afforded, and here the cost is nine
+  multiply-adds a sample on a background thread. Graded amounts exist in those
+  products mostly to trade the unweighted noise penalty, and a single optimal
+  design at the running rate is the thing none of them claim.
+- **Auto-blank**, Ozone's option and Waves' "auto-blacking", which stops the
+  dither when the input is digital silence. Rejected on the 1992 survey's own
+  grounds: a dither that switches off is signal dependent noise, which is
+  precisely the noise modulation that dither exists to remove, and it would
+  make the shaped mode behave differently from the triangular mode on the same
+  material. Recorded rather than dropped, because a shaped tail ringing into a
+  silent passage is the case it would be for.
+- **Shaping above 16 bit.** The existing policy already matches the field and
+  the field is unanimous where it speaks at all.
+- **Making it the default.** Six vendors say the same thing in their own words:
+  do not process after dithering and do not dither twice, and Ozone adds that
+  a doubly shaped file is worse than a doubly dithered one. Somebody exporting
+  a mix that is going to be mastered elsewhere wants flat dither or none, so
+  flat triangular stays the default and the new mode is the third entry.
+- **The Lee criterion peak gain constraint** from the sigma delta literature.
+  It is a one bit quantiser requirement, the paper that uses it says it is
+  "neither necessary nor sufficient", and a 65536 level quantiser has no
+  overload argument against full TPDF dither at all. Noted because the sigma
+  delta literature is the nearest large body of work and most of it does not
+  transfer: "full TPDF dither is never allowable in a 1-bit noise shaper" is
+  true there and irrelevant here.
+
+### What could not be sourced, named as such
+
+- **Lipshitz, Vanderkooy and Wannamaker, "Minimally Audible Noise Shaping",
+  JAES 39(11), 836 to 852 (1991).** Paywalled, every AES host unreachable. Its
+  coefficient tables, its figure 6b and the "within 0.6 dB of the limit" claim
+  are **unverified**. The 10.9 dB figure and the Fielder weighting are confirmed
+  from the abstract.
+- **Wannamaker, "Psycho-Acoustically Optimal Noise Shaping", JAES 40(7/8)
+  (1992).** Same. Its weighting function is unverified.
+- **Gerzon and Craven, AES preprint 2822 (1989).** Unobtainable; Oxford's
+  Gerzon archive lists it without a PDF.
+- **Stuart and Craven, "The Gentle Art of Dithering", JAES 67(5) (2019)**, which
+  is open access and whose host was unreachable from here. It is the theorem's
+  surviving author writing a modern review, so it is the first thing for a
+  later night to fetch.
+- **Helmrich, Holters and Zölzer, "Improved Psychoacoustic Noise Shaping for
+  Requantization of High-Resolution Digital Audio" (AES 31st, 2007)**, which is
+  the paper on exactly the high rate question this design answers by measurement.
+- **Fielder's modified E-weighting, in any form.** No numbers anywhere.
+- **ISO 226:2003's equations**, which were garbled in the preview and which one
+  published critique says carry a misprinted constant. Table 1 was obtained and
+  is cited as the alternative weighting.
+
+### Finished on 12-02: the mutation testing and the audit
+
+The 12-01 run was cut off after the designer, the table, the loop and both
+tests were written and passing, with the checklist on the draft pull request
+still showing them unticked. So this entry is one improvement over two nights
+rather than two improvements, which is what the draft was for.
+
+**Mutation testing: 38 deliberate mistakes, 37 caught, one a proven no-op.**
+`Research/noise-shape-mutations.py` runs each one against both
+`NoiseShapeTest` and `DitherTest`, with the sanitizers on and exactly the
+flags `Tests/run.sh` uses. Running against both rather than only the header's
+own test is the useful part: the sign mutations are caught by the structural
+checks and by the measured spectrum independently, while the loop algebra
+mutations are mostly caught only by the spectrum, which says which half is
+carrying which claim.
+
+The one that survives is the normalisation at the end of `autocorrelation`,
+and it is a genuine no-op rather than a gap. Levinson-Durbin is scale
+invariant, so deleting the division leaves every coefficient **bit for bit
+identical** and scales only the residual, by exactly 4096. Measured rather
+than argued, at all six rates, comparing bit patterns. The residual's only use
+is the ratio `r[0] / residual`, in which the constant cancels. The remedy is
+not a test but a sentence on `design` saying the residual is meaningful only
+as that ratio, because the fault it invites is somebody later reading it as an
+absolute level.
+
+**The audit found nothing wrong with the DSP and five things wrong with the
+numbers around it**, which is the more interesting result. The `auditor` agent
+reimplemented the weighting, the autocorrelation and the recursion from
+scratch in Python, drove the real `Dither::Quantiser` from its own program
+with its own transform, and verified the sign convention three independent
+ways without going through `ntfDb`, which is part of what was under test. The
+sign, the loop algebra, the member initialisation order, the rate rule, the
+clamp, the settings compatibility and the export and playback separation were
+all correct.
+
+What it found instead, every item confirmed here by independent computation
+before being changed:
+
+- **`Tests/DitherProbe.cpp` no longer compiled.** `Quantiser` gained a fourth
+  parameter and the probe's three call sites were not updated. `Tests/run.sh`
+  deliberately does not run `*Probe.cpp`, so no CI job could ever have said
+  so, and that probe is the measurement behind every figure in `Dither.h`'s
+  own opening: the harmonic clearance, the variance wander, the amplitude
+  sweep, the JUCE path's half LSB of DC. The claims were in the repository and
+  their measurement did not run. Fixed by passing the rate, which no figure in
+  that file depends on because every one of them measures a flat mode.
+- **"Orders 16 and 32 buy under 0.2 dB more" was wrong**, in the header and in
+  this file, while the test beside it asserted a quarter of a decibel and the
+  probe printed 0.236. Order 32 buys 0.236 dB at 44.1 kHz and 0.229 at 48,
+  which is to say the figure was wrong at both of the rates anybody exports
+  at. The test had it right and both places a reader would look had it wrong.
+- **Three more figures were single rate numbers written as general ones.** The
+  unweighted penalty is 8.7 to 17.5 dB across the table and was published as
+  "around 13"; the weighted gain is 8.8 to 32.8 dB and was published as
+  "roughly 9 to 11"; the peak excursion is 9.2 to 26.0 steps, which is -71.0
+  to -62.0 dBFS, and was published as "about 18 steps, which at 16 bit is -65
+  dBFS". Each was true of 44.1 kHz. The concrete harm is the one the penalty
+  comment itself names: somebody exporting at 192 kHz, seeing the mix report's
+  noise floor move, coming to this header to find out whether it had regressed,
+  and being told to expect 13 dB where the real figure is 8.7.
+- **This file had invented a design parameter and then credited itself with
+  testing it.** Departure two said the weighting was "held flat outside its
+  defined range, and floored at -60 dB", called those two choices "the single
+  most consequential free parameter", and said both were named at the table,
+  both tested, and both swept by the probe. **There is no floor and there never
+  was one.** `weightDb` holds flat and does nothing else. Left in with its
+  correction rather than quietly deleted, because the research record is what
+  keeps a design honest where the sources could not be obtained, and this is
+  what it looks like when the record itself drifts.
+- **Four surviving mutations the harness had not thought to try**, all now
+  closed and all kept in the harness as the regression record: `resolve`
+  guarding on the asked mode rather than the depth resolved one, which dithers
+  a 24 bit export at an undesigned rate where the policy forbids it;
+  `name (Mode::shaped)` returning the triangular string, which would put two
+  identical entries in the menu and report a shaped file as flat in the status
+  bar; the window edge turned from `<=` into `<`, which the half hertz probes
+  either side cannot see; and `correction` running one tap past the order,
+  which is exactly a no-op at every shipped order and an out of bounds read of
+  both arrays at `maxOrder`. The last is worth the detail: nothing in the
+  studio or the probe had ever built a `Shaper` above order nine, so the suite
+  could not distinguish a latent out of bounds read from correct code. The
+  test now drives one at `maxOrder`, and the sanitizer reports index 32 out of
+  bounds on the mutated copy.
+
+**One claim is now weaker than its wording and is recorded rather than
+reworded.** `Dither.h` claims every export is bit identical on all three
+platforms, and gave three reasons that were exhaustive before the shaper
+existed. `shaper.correction()` is a nine term dot product in double, which GCC
+contracts into fused multiply-adds by default and MSVC under `/fp:precise`
+does not, so the platforms really can differ in its last bits. The exposure
+was measured rather than left as a worry: over 52,920,000 samples the largest
+difference between the contracted and uncontracted sums was 3.55e-15 of a
+step, the closest any rounding decision came to a tie was 4.18e-8, and two
+builds forced to contract and forbidden to contract wrote identical codes. So
+the claim holds at something like one chance in ten million per export and is
+no longer a proof. The comment now says exactly that, and says what the fix
+would be if it ever needs to be a proof again.
+
+### For the hardening lane, not taken here
+
+**CI compiles no `*Probe.cpp` at all.** The `DitherProbe` break above was
+invisible for a day for that reason, and it is the second time this project
+has found a probe to be the thing holding a published number up. `Tests/run.sh`
+is right not to *run* them, since they need minutes and third party sources,
+but compiling them is seconds and would have caught this. Not done here
+because `Tests/run.sh` is test infrastructure and a change to it could redden
+the hardening lane's own runs, and because `WarpStretcherProbe.cpp` genuinely
+cannot compile without Rubber Band, so whoever does it needs a rule for which
+probes are expected to build rather than a blanket loop.
+
+Also noted and not taken: nothing pins the five non 44.1 kHz rows of the
+header's published measurement table, which the audit verified by hand and
+found correct. `DitherTest` pins the 44.1 kHz row as literals. The other five
+are a reasonable thing for the hardening lane to pin.
+
+### A second audit, on the same change, which found what the first did not
+
+Two `auditor` runs read this change, one per night, and **they overlapped less
+than anybody would have guessed.** The second reimplemented nothing and went at
+the prose and the interface instead, and it found five things the first did not.
+Recorded as a finding about auditing rather than only as a list: the first audit
+reimplemented the weighting, the autocorrelation and the recursion in Python and
+drove the real quantiser from its own program, which is why it could clear the
+DSP and the sign convention so thoroughly, and it is also why it read the
+sentences less closely than the one that had no arithmetic to check.
+
+- **None of the new text in the preferences note would have been visible**,
+  which is the only user visible defect either audit found. The note went from
+  539 characters to 1051 in a box nobody resized, and the draft had a blank line
+  in it, which matters more than the length. A `juce::Label` fits text to its
+  bounds, so a note slightly too long is squashed and looks wrong; but
+  `drawFittedText` has a separate branch for text containing a newline, taken
+  before any of the fitting, which word wraps and lets the component's bounds
+  clip the remainder. So everything from the second paragraph on was drawn
+  outside the label and silently lost, including the only place the interface
+  says the shaping needs a filter for the sample rate. The newline is gone, the
+  box is 170 high rather than 104, and the reason is written at the layout.
+- **The square wave at the rail does not happen.** The argument for feeding back
+  the quantiser's own error rather than the written code's said the alternative
+  would re-clip every sample and sit at the rail. The auditor built it both ways
+  and measured the loop self limiting: as the correction grows the clipped error
+  grows the other way, and the clamp holds it under 16.4 steps regardless. What
+  the alternative really does is saturate the history and stop it moving, 0.08
+  of correction spread against 2.23. The decision is unchanged, on the bound and
+  on matching the references. The reason was dramatised, and three of the four
+  checks dressed as its guard cannot fail at the level they test, which is
+  written at them now.
+- **The recorded gap in `modeFromStored` was deleted rather than closed.** The
+  old comment said the range guard was unobservable while there were two modes
+  and named the arrival of a third as the day that would change. A third
+  arrived, and the draft of this entry duly announced the gap closed. The audit
+  removed the guard and watched both tests pass: it had not closed, it had moved
+  one function along to `modeAt`'s own default, which is exactly what the depth
+  side already records about `depthFromStored`. It is recorded as open.
+- **A check claimed a property its inputs could not see.** The comment above the
+  rate lookup said it tested picking the nearer of two overlapping windows;
+  45000 and 46500 each qualify at one entry only, so the tie break was never
+  exercised, and replacing nearest with first match passed both test files.
+  46100 is in both windows and nearer 48000, and the table is in ascending
+  order, so that mutation now fails.
+- **A NaN was the one value the clamp handed straight back**, both of
+  `std::clamp`'s comparisons being false, and a NaN in the history makes every
+  correction after it a NaN and then the cast to an integer undefined.
+  Unreachable from the quantiser, which cannot produce one, and reachable from
+  the caller the clamp exists for. It reads as nothing now, with two mutations
+  for it.
+
+**And the two nights disagreed about one measurement, which is worth more than
+either figure.** Both measured the bit identity exposure from the shaped
+correction's fused multiply-adds. Comparing a contracted sum against an
+uncontracted one from the same history gives 3.55e-15 of a step over 52.9
+million samples; running two whole loops, each feeding back its own error, gives
+7.3e-12 at 44.1 kHz and 1.6e-10 at 192 kHz, because the divergence accumulates
+through the feedback rather than staying at the dot product's own error. The
+second is the experiment that matches what a build does. Neither produced a
+differing code. `Dither.h` now carries both, says which to quote, and says the
+fix is a fixed summation order with contraction off rather than a rewording.
+
+### What is in the tree
+
+- `Source/NoiseShape.h`, no JUCE: ITU-R BS.468-4's table, the weighting read
+  off it, the autocorrelation of that weighting integrated directly rather than
+  through a transform, Levinson-Durbin over it, the Gerzon-Craven bound, the
+  six shipped designs, the rate lookup, and the loop's own state.
+- `Tests/NoiseShapeTest.cpp`: the weighting, the designer, the table against
+  the designer, the lookup, and the shaper's arithmetic against a convolution
+  computed in the test.
+- `Tests/DitherTest.cpp`: the quantiser and the loop, including the error
+  spectrum measured against `(q^2 / 4) |NTF|^2` band by band, which is the only
+  check that can tell error feedback from a filter applied to the dither alone.
+- `Tests/NoiseShapeProbe.cpp`, not run by the suite: the order sweep, the gain
+  at DC by order, the cross rate matrix, the two ways of extending the
+  weighting, the grid convergence, the shipped designs' response across the
+  band, and the published sets measured.
+- `Source/Dither.h`, `Source/ExportJob.h`, `Source/Preferences.h` and
+  `Source/PreferencesWindow.h`: the third mode, the policy, and the words.
+- `Research/noise-shape-mutations.py`: the deliberate mistakes, each run against
+  both tests.
+
+### What is deliberately not built
+
+- **No loudness normalisation on export**, which is still first in the queue and
+  still held by `MainComponent.cpp`. It would sit naturally beside this.
+- **No shaping above 16 bit**, which matches the field.
+- **No second shaping amount.** The references ship three graded ones; the
+  argument against is in the rejected list above.
+- **No auto-blank**, for the reason in the rejected list: a dither that stops is
+  signal dependent noise, which is what dither exists to remove.
+
+
 ## 2026-11-28: how an audio clip is read, which was the cheapest interpolator there is
 
 ### What was looked at

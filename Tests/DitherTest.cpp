@@ -35,6 +35,31 @@
 //     out. GCC's -fsanitize=undefined does not include float-cast-overflow,
 //     so nothing raises: only asserting which rail can see it.
 //
+// The shaped mode adds a loop around that quantiser, and its own list of ways
+// to be plausibly wrong is longer rather than shorter:
+//
+//   * The error fed back with the wrong sign, which pushes noise into the band
+//     the ear hears best instead of out of it. The filter is still monic and
+//     its unweighted penalty is unchanged to the last bit. It is not still
+//     minimum phase, which NoiseShapeTest measures: the flipped sets read +9.4
+//     to +12.9 dB of log integral where a correct one reads zero. From here
+//     the gain at direct current is what sees it.
+//   * The dither left outside the loop, which is a published alternative
+//     rather than a slip: Zoelzer prints both forms side by side. It gives
+//     almost the same spectrum and almost the same total power, and it
+//     unflattens the second moment, so the noise modulation Theorem 8 exists
+//     to kill comes back at the level the filter leaves it.
+//   * The history shifted the wrong way, off by one, or not at all, each of
+//     which is a different transfer function out of the same coefficients.
+//   * The written code's error fed back rather than the quantiser's own,
+//     which is identical on every sample that is not clipped and turns a
+//     passage above full scale into a loop driving itself at the rail.
+//   * A shaper not reset between files, which puts the end of the last one
+//     into the first few samples of the next.
+//   * A rate with no design shaped anyway, which `shippedFor` answers with an
+//     inert filter, so the file is flat dithered and the export says it was
+//     shaped.
+//
 // So the properties below are the theory's, measured, and not the header's
 // formulas restated. The figures come from Lipshitz, Wannamaker and
 // Vanderkooy, "Quantization and Dither: A Theoretical Survey", JAES vol 40,
@@ -45,6 +70,17 @@
 //     total error power of (n + 1) q^2 / 12. So two draws give q^2 / 4, flat.
 //   * Equation (11): an undithered quantiser's error power is q^2 / 12.
 //   * Section 5.3: one draw leaves the variance "clearly signal dependent".
+//
+// and, for the loop, from the Gerzon and Craven noise shaping theorem as
+// NoiseShape.h assembles it:
+//
+//   * The written error is the quantiser's own error passed through
+//     NTF(z) = 1 - sum_j c[j] z^-(j+1), so its spectrum is (q^2 / 4) |NTF|^2
+//     and its total power is (q^2 / 4) sum_k h_k^2, which is the dither's
+//     power times `Filter::unweightedPenaltyDb`.
+//   * That penalty is strictly positive for any monic transfer function with
+//     its zeros inside the unit circle. The noise cannot be reduced, only
+//     moved, and the whole feature is that trade.
 //
 // Randomised and swept rather than hand picked, because the whole claim is
 // about what happens for every input rather than for some of them.
@@ -125,6 +161,135 @@ static double errorInSteps (Dither::Quantiser& q, double sampleInSteps, double s
     return (double) code - sampleInSteps;
 }
 
+// The averaged periodogram of a sequence, in units of q^2 / 12 per bin, so
+// that an error of the dithered quantiser's own power, spread flat, reads 3.0
+// in every one of them.
+//
+// Averaged over many blocks because one periodogram of a noise process has as
+// much spread as it has size, which is the lesson TiltTest records for the
+// same job. The normalisation is the one the flat check below derives: the
+// transform is unscaled, so a real signal's n/2 + 1 distinct bins each carry
+// an expected n * v rather than n * v / 2.
+//
+// **Windowed, and that is a correction rather than a refinement.** The flat
+// check further down takes its periodogram raw, which is right for a flat
+// spectrum. The shaped error's is not flat: it covers 24 dB between its
+// quietest and loudest band at 44.1 kHz and 48 dB at 192 kHz, and a
+// rectangular periodogram of a process that steep leaks the loud end into the
+// quiet one by more than the quiet end is worth. Measured over the six shipped
+// designs, the worst band of a plain periodogram reads out by 0.17, 0.28,
+// 8.76, 10.57, 8.28 and 9.93 dB at a block of 8192, and lengthening the block
+// to 65536 only halves that. Every one of those is the measurement rather than
+// the loop.
+//
+// So this is the hazard CLAUDE.md records about an oversampling probe reading
+// -55 dB whatever it measured, met in a second place, and the remedy carries
+// the same requirement: know the window's own floor before believing a number.
+// Blackman-Harris, four terms, whose sidelobes are 92 dB down, which is a long
+// way below the 48 dB of range in the steepest of these spectra. Its main lobe
+// is eight bins wide and the narrowest band here is 256, so the smearing it
+// costs is at the edges of a band and is immaterial.
+//
+// Windowed, the worst band over the same six designs reads 0.14, 0.22, 0.15,
+// 0.14, 0.35 and 0.14 dB, which is estimation spread and no longer a floor.
+//
+// Normalised by the sum of the squared window rather than by the block length,
+// which is what makes a white error of variance v read 12v whatever window is
+// used: a windowed bin of white noise has an expected power of v times that
+// sum.
+template <typename Next>
+static std::vector<double> averagedSpectrum (Next next, int n, int blocks)
+{
+    RealFFT fft (n);
+    const int bins = fft.getNumBins();
+
+    std::vector<double> window ((size_t) n);
+    double windowPower = 0.0;
+
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = 2.0 * 3.14159265358979323846 * (double) i / (double) n;
+
+        window[(size_t) i] = 0.35875 - 0.48829 * std::cos (t)
+                                     + 0.14128 * std::cos (2.0 * t)
+                                     - 0.01168 * std::cos (3.0 * t);
+
+        windowPower += window[(size_t) i] * window[(size_t) i];
+    }
+
+    std::vector<double> psd ((size_t) bins, 0.0);
+    std::vector<float>  block ((size_t) n);
+    std::vector<std::complex<double>> spectrum ((size_t) bins);
+
+    for (int b = 0; b < blocks; ++b)
+    {
+        for (int i = 0; i < n; ++i)
+            block[(size_t) i] = (float) (next() * window[(size_t) i]);
+
+        fft.forward (block.data(), spectrum.data());
+
+        for (int k = 0; k < bins; ++k)
+        {
+            const double mag = std::abs (spectrum[(size_t) k]);
+            psd[(size_t) k] += mag * mag;
+        }
+    }
+
+    for (int k = 0; k < bins; ++k)
+        psd[(size_t) k] *= 12.0 / ((double) blocks * windowPower);
+
+    return psd;
+}
+
+static double bandAverage (const std::vector<double>& psd, int from, int to)
+{
+    double sum = 0.0;
+    int    count = 0;
+
+    for (int k = std::max (0, from); k < to && k < (int) psd.size(); ++k)
+    {
+        sum += psd[(size_t) k];
+        ++count;
+    }
+
+    return count > 0 ? sum / (double) count : 0.0;
+}
+
+// What the theory says the shaped mode's error spectrum is, bin by bin: the
+// dithered quantiser's own error power, q^2 / 4 by Theorem 8, times the
+// squared magnitude of the noise transfer function.
+//
+// Taken from the transfer function's own closed form rather than from a second
+// run of the loop. That is the distinction CLAUDE.md draws, and here it is the
+// only thing that can tell an error feedback loop from a filter laid over the
+// dither: both put the same shape on the spectrum, and only the loop also
+// shapes the rounding error.
+//
+// Averaged over the bins of a band rather than evaluated at the band's centre,
+// because |NTF|^2 moves by more than 20 dB across the lowest few bands and the
+// value at the middle of one is not the average over it.
+static std::vector<double> closedFormSpectrum (const NoiseShape::Filter& f, double rate, int n)
+{
+    std::vector<double> expected ((size_t) (n / 2 + 1));
+
+    for (int k = 0; k < (int) expected.size(); ++k)
+        expected[(size_t) k] = 3.0 * std::pow (10.0, f.ntfDb ((double) k * rate / (double) n, rate) / 10.0);
+
+    return expected;
+}
+
+// The sum of the magnitudes of a filter's feedback coefficients, which is what
+// bounds the correction the loop can ask for.
+static double sumOfMagnitudes (const NoiseShape::Filter& f)
+{
+    double sum = 0.0;
+
+    for (int j = 0; j < f.order; ++j)
+        sum += std::abs (f.c[j]);
+
+    return sum;
+}
+
 int main()
 {
     using namespace Dither;
@@ -175,21 +340,34 @@ int main()
                     "an unrecognised index should reach depthAt's default, "
                     "which has to be the default depth");
 
-    // A known gap, written down so it cannot quietly become a lie, the way
-    // VoiceTest writes down the destinations nothing reaches yet.
+    // A known gap, still open, written down so it cannot quietly become a lie.
     //
-    // The bound in modeFromStored is unobservable from outside while there
-    // are exactly two modes and the default is the second of them: an out of
-    // range id that fell through the guard would land on the ternary's else
-    // branch, which is the default anyway. Removing the guard, or taking it
-    // off by one, is a genuine no-op today and the mutation pass found it so.
-    // It stops being one the moment a third mode is added or the default
-    // moves to Mode::none, and this assertion is what fails on that day and
-    // sends whoever did it back to this comment.
-    static_assert (numModes == 2,
-                   "a third mode makes modeFromStored's bound observable: give it a case");
-    static_assert (modeToStored (defaultMode) == numModes - 1,
-                   "a default that is not the ternary's else branch makes the bound observable");
+    // It used to say the bound in modeFromStored was unobservable from outside
+    // while there were exactly two modes and the default was the second of
+    // them, because an out of range id falling through the guard would land on
+    // the ternary's else branch, which was the default anyway, and that the day
+    // a third mode arrived was the day it would stop being true. **The third
+    // mode has arrived and it is still not true**, which is worth more than the
+    // prediction was: the ternary became modeAt, modeAt has its own default
+    // answering with the default mode, so removing modeFromStored's range
+    // guard altogether is still a genuine no-op and an audit confirmed it by
+    // doing exactly that and watching this file and PreferencesTest both pass.
+    // The first draft of this comment claimed the gap had closed. It had not;
+    // it had moved one function along, which is precisely what the depth side
+    // already records about depthFromStored.
+    //
+    // So the check is the depth side's check, for the reason given there: a
+    // function that is only right by virtue of another function's default is a
+    // trap for whoever edits the other function, and this is what fails on the
+    // day somebody gives modeAt a different default.
+    for (int stored : { -1000, -1, numModes, 99999 })
+        checkExact (modeToStored (modeAt (stored)), modeToStored (defaultMode),
+                    "an unrecognised index should reach modeAt's default, "
+                    "which has to be the default mode");
+
+    static_assert (numModes == 3,
+                   "a new mode needs adding to everyMode below, and to modeAt, name "
+                   "and modeToStored, none of which the compiler forces");
 
     // Every id the list really has has to survive a round trip, or a setting
     // somebody chose turns into a different one on the next launch.
@@ -248,6 +426,159 @@ int main()
         // somebody would notice least.
         checkExact ((double) (int) modeFor (d, Mode::none), (double) (int) Mode::none,
                     std::string ("asking for no dither should give none at ") + name (d));
+
+        // The shaped mode is bound by the same depth policy as the flat one,
+        // and at a rate that does have a design, so that this is the depth
+        // half of the policy on its own. A 24 bit or float export asking for
+        // shaping gets no dither at all rather than the flat dither: there is
+        // no word length reduction worth linearising at 24 bit, and shaping
+        // noise into a file that is going to be worked on further is the one
+        // thing every vendor read says not to do.
+        checkExact ((double) (int) resolve (d, Mode::shaped, 44100.0),
+                    (double) (int) (d == Depth::int16 ? Mode::shaped : Mode::none),
+                    std::string ("only 16 bit should be shaped, and ") + name (d) + " disagrees");
+
+        // **And the two halves composed**, which neither of the checks above
+        // nor anything in the rate section below asks for: a depth that must
+        // not be dithered, at a rate that has no design, with shaping
+        // selected. The answer has to be the depth policy's, because the rate
+        // policy is only ever a fallback from shaping to flat dither and has
+        // no business turning dither on for a depth that must not have it.
+        //
+        // This is here because the obvious way to write `resolve` gets it
+        // wrong and nothing else notices. Guarding on `asked` rather than on
+        // the depth resolved answer sends a 24 bit export at 64 kHz to
+        // triangular, and then `describeFormat` prints "24 bit, triangular
+        // dither" over a file the policy says must not be dithered. It is one
+        // word different in the source, it survived the whole suite, and an
+        // audit found it rather than a test.
+        checkExact ((double) (int) resolve (d, Mode::shaped, 64000.0),
+                    (double) (int) (d == Depth::int16 ? Mode::triangular : Mode::none),
+                    std::string ("an undesigned rate may not dither ") + name (d));
+    }
+
+    // =====================================================================
+    // The rate half of the policy
+    // =====================================================================
+    //
+    // A shaping filter is designed for one sample rate, and the studio runs at
+    // whatever the interface is set to. A rate with no design falls back to
+    // flat triangular dither rather than borrowing the nearest filter, and the
+    // reason that is a policy and not caution is measured in NoiseShape.h: two
+    // octaves away a shaper does not merely work less well, it works
+    // backwards, pushing noise into the midrange.
+    //
+    // Asserted through `resolve`, which is what both the export and the
+    // quantiser call, rather than through `availableAt`, which is what a menu
+    // calls. The two agreeing is the point.
+    {
+        // Every rate the table ships a design for keeps the shaping, including
+        // the two at the top where the designs look least like each other.
+        for (int i = 0; i < NoiseShape::numEntries; ++i)
+        {
+            const double rate = NoiseShape::table[i].rate;
+
+            checkExact ((double) (int) resolve (Depth::int16, Mode::shaped, rate),
+                        (double) (int) Mode::shaped,
+                        "a designed rate should keep the shaping: "
+                            + std::to_string ((long) rate));
+
+            check (NoiseShape::availableAt (rate),
+                   "a designed rate should be available: " + std::to_string ((long) rate));
+        }
+
+        // Inside the tolerance, which is five per cent and is FFmpeg's own
+        // rule. 46500 is 3.1 per cent from 48000, so it keeps the 48 kHz
+        // design: a device running a hair off its nominal rate is not a reason
+        // to drop a feature.
+        checkExact ((double) (int) resolve (Depth::int16, Mode::shaped, 46500.0),
+                    (double) (int) Mode::shaped,
+                    "a rate inside the tolerance should keep the shaping");
+
+        // And the window is five per cent **of the designed rate**, which is
+        // what NoiseShape.h says it is measured against and is a different
+        // window from five per cent of the running rate. The two differ only
+        // in a sliver at each edge, about a quarter of a per cent wide, so
+        // nothing in the middle of the band can see which one is in force: the
+        // edges are where it is observable at all.
+        //
+        // Checked at the outside edges of the table, where no neighbouring
+        // entry's window overlaps and the answer is therefore one entry's
+        // alone. The lowest design is 44100, whose window reaches down to
+        // 41895, and the highest is 192000, whose window reaches up to 201600.
+        // Measured against the running rate instead, the first of those
+        // becomes 42000 and the second 202105.
+        check (NoiseShape::availableAt (41896.0),
+               "a rate just inside the bottom of the lowest design's window should be "
+               "available");
+        check (! NoiseShape::availableAt (41894.0),
+               "a rate just outside the bottom of the lowest design's window should not be "
+               "available");
+        check (NoiseShape::availableAt (201599.0),
+               "a rate just inside the top of the highest design's window should be available");
+        check (! NoiseShape::availableAt (201601.0),
+               "a rate just outside the top of the highest design's window should not be "
+               "available");
+
+        // And outside it the fallback is flat dither rather than no dither,
+        // because the word length reduction still needs linearising. 64000 is
+        // between two designs and close to neither, 8000 is below the lowest.
+        for (double rate : { 8000.0, 22050.0, 32000.0, 64000.0, 384000.0 })
+        {
+            checkExact ((double) (int) resolve (Depth::int16, Mode::shaped, rate),
+                        (double) (int) Mode::triangular,
+                        "an undesigned rate should fall back to flat dither: "
+                            + std::to_string ((long) rate));
+
+            check (! NoiseShape::availableAt (rate),
+                   "an undesigned rate should not be available: " + std::to_string ((long) rate));
+        }
+
+        // The rate never reaches past the shaped mode. Asking for flat dither
+        // at a rate with no design must not turn it off, which is the error a
+        // guard written one level too high would make.
+        for (double rate : { 8000.0, 44100.0, 64000.0 })
+        {
+            checkExact ((double) (int) resolve (Depth::int16, Mode::triangular, rate),
+                        (double) (int) Mode::triangular,
+                        "the rate policy should not reach flat dither");
+
+            checkExact ((double) (int) resolve (Depth::int16, Mode::none, rate),
+                        (double) (int) Mode::none,
+                        "the rate policy should not turn dither on");
+        }
+
+        // And the quantiser reports what it applied rather than what it was
+        // asked for, which is what the export's status line reads.
+        for (auto [rate, expected] : { std::pair<double, Mode> { 44100.0, Mode::shaped },
+                                       { 46500.0, Mode::shaped },
+                                       { 64000.0, Mode::triangular },
+                                       {  8000.0, Mode::triangular } })
+        {
+            Quantiser q (Depth::int16, Mode::shaped, 1ull, rate);
+
+            checkExact ((double) (int) q.getMode(), (double) (int) expected,
+                        "a quantiser should report the mode it applied at "
+                            + std::to_string ((long) rate));
+
+            // The filter it holds has to agree with the mode it reports.
+            // Shaping with an inert filter is the shape of fault this whole
+            // header exists to prevent: the status line says the file was
+            // shaped and the file carries flat dither, with nothing anywhere
+            // to say which.
+            checkExact ((double) q.getShaper().getOrder(),
+                        expected == Mode::shaped ? (double) NoiseShape::order : 0.0,
+                        "a quantiser's filter should agree with its mode at "
+                            + std::to_string ((long) rate));
+        }
+
+        for (auto d : { Depth::int24, Depth::float32 })
+        {
+            Quantiser q (d, Mode::shaped, 1ull, 44100.0);
+
+            checkExact ((double) q.getShaper().getOrder(), 0.0,
+                        std::string ("nothing should be shaped at ") + name (d));
+        }
     }
 
     // The dither mode's name has to identify the mode for the same reason,
@@ -258,6 +589,25 @@ int main()
            std::string ("the dithered mode should name its density: ") + name (Mode::triangular));
     check (std::string (name (Mode::none)).find ("triangular") == std::string::npos,
            std::string ("the undithered mode should not name a density: ") + name (Mode::none));
+
+    // The shaped mode has to say that it is shaped, and the flat one has to
+    // not. Asserted as the property rather than against the literal string so
+    // that the wording can be improved without failing, and asserted at all
+    // because nothing did: returning "triangular dither" from the shaped arm
+    // survived the whole suite, and it is not a cosmetic fault. The
+    // preferences menu is built by looping `name (modeFromStored (i))`, so it
+    // would offer two entries reading "triangular dither" and no way to tell
+    // which was which, and `ExportJob::describeFormat` would report a shaped
+    // file as triangular in the status bar, in every progress tick and in the
+    // completion message. Both that header and this one say in as many words
+    // that what the status line says is what the file carries, and this is the
+    // check that holds them to it.
+    check (std::string (name (Mode::shaped)).find ("shap") != std::string::npos,
+           std::string ("the shaped mode should say it is shaped: ") + name (Mode::shaped));
+    check (std::string (name (Mode::triangular)).find ("shap") == std::string::npos,
+           std::string ("the flat mode should not claim shaping: ") + name (Mode::triangular));
+    check (std::string (name (Mode::none)).find ("shap") == std::string::npos,
+           std::string ("the undithered mode should not claim shaping: ") + name (Mode::none));
 
     // Every entry the enum has must be reachable from some stored id, which
     // is a different claim from the round trips above and from the out of
@@ -309,7 +659,11 @@ int main()
                    std::string ("two depths share a name: ") + name (a));
         }
 
-    for (auto m : { Mode::none, Mode::triangular })
+    // Written out by hand for the reason everyDepth is, and kept honest by the
+    // count assertion above rather than by anybody remembering.
+    const Mode everyMode[] = { Mode::none, Mode::triangular, Mode::shaped };
+
+    for (auto m : everyMode)
     {
         bool reachable = false;
 
@@ -497,8 +851,8 @@ int main()
             // quantiser can look better behaved than it is.
             const double x = 1000.0 + (double) p / (double) positions;
 
-            Quantiser dithered   (Depth::int16, Mode::triangular, 0xabcdef00ull + (std::uint64_t) p);
-            Quantiser undithered (Depth::int16, Mode::none,       0xabcdef00ull + (std::uint64_t) p);
+            Quantiser dithered   (Depth::int16, Mode::triangular, 0xabcdef00ull + (std::uint64_t) p, 44100.0);
+            Quantiser undithered (Depth::int16, Mode::none,       0xabcdef00ull + (std::uint64_t) p, 44100.0);
 
             Moments d, u;
 
@@ -592,7 +946,7 @@ int main()
     {
         for (auto d : { Depth::int16, Depth::int24 })
         {
-            Quantiser q (d, Mode::none, 0ull);
+            Quantiser q (d, Mode::none, 0ull, 44100.0);
             const double scale = scaleFor (d);
 
             for (int code : { -4, -3, -2, -1, 0, 1, 2, 3 })
@@ -635,8 +989,8 @@ int main()
         {
             const double amp = std::pow (10.0, db / 20.0) * scale;
 
-            Quantiser dithered   (Depth::int16, Mode::triangular, 0x5eed'0001ull);
-            Quantiser undithered (Depth::int16, Mode::none,       0x5eed'0001ull);
+            Quantiser dithered   (Depth::int16, Mode::triangular, 0x5eed'0001ull, 44100.0);
+            Quantiser undithered (Depth::int16, Mode::none,       0x5eed'0001ull, 44100.0);
 
             Moments d, u;
 
@@ -704,8 +1058,8 @@ int main()
         const long   count  = cycles * 48;
         const double w      = 2.0 * 3.14159265358979323846 * 1000.0 / 48000.0;
 
-        Quantiser dithered   (Depth::int16, Mode::triangular, 0xfeed'0002ull);
-        Quantiser undithered (Depth::int16, Mode::none,       0xfeed'0002ull);
+        Quantiser dithered   (Depth::int16, Mode::triangular, 0xfeed'0002ull, 44100.0);
+        Quantiser undithered (Depth::int16, Mode::none,       0xfeed'0002ull, 44100.0);
 
         double dSin = 0.0, dCos = 0.0, uSin = 0.0, uCos = 0.0;
         bool undCodeVaried = false;
@@ -808,7 +1162,7 @@ int main()
         // both relative to the fundamental.
         auto measure = [&] (double amp, Mode mode)
         {
-            Quantiser q (Depth::int16, mode, 0xbeef'0003ull);
+            Quantiser q (Depth::int16, mode, 0xbeef'0003ull, 44100.0);
 
             for (int i = 0; i < n; ++i)
                 out[(size_t) i] = (float) q.code ((float) (amp * std::sin (w * (double) i) / scale));
@@ -923,7 +1277,7 @@ int main()
         std::vector<float>  block ((size_t) n);
         std::vector<std::complex<double>> spectrum ((size_t) bins);
 
-        Quantiser q (Depth::int16, Mode::triangular, 0xc0ff'ee04ull);
+        Quantiser q (Depth::int16, Mode::triangular, 0xc0ff'ee04ull, 44100.0);
 
         // A slow sine under it rather than silence, so the quantiser is
         // actually working: with a constant input the error would be the
@@ -1017,9 +1371,9 @@ int main()
     {
         const double scale = scaleFor (Depth::int16);
 
-        Quantiser left  (Depth::int16, Mode::triangular, 1);
-        Quantiser right (Depth::int16, Mode::triangular, 2);
-        Quantiser same  (Depth::int16, Mode::triangular, 1);
+        Quantiser left  (Depth::int16, Mode::triangular, 1, 44100.0);
+        Quantiser right (Depth::int16, Mode::triangular, 2, 44100.0);
+        Quantiser same  (Depth::int16, Mode::triangular, 1, 44100.0);
 
         Moments independent, identical;
 
@@ -1055,7 +1409,7 @@ int main()
     {
         for (auto d : { Depth::int16, Depth::int24 })
         {
-            Quantiser q (d, Mode::triangular, 0xdead'0005ull);
+            Quantiser q (d, Mode::triangular, 0xdead'0005ull, 44100.0);
 
             // The rails are asserted undithered, because they are a claim
             // about the quantiser rather than about the dither. Dithered, full
@@ -1063,7 +1417,7 @@ int main()
             // draw goes that way, which is the linearisation working and not
             // a rail moving.
             {
-                Quantiser plain (d, Mode::none, 0ull);
+                Quantiser plain (d, Mode::none, 0ull, 44100.0);
 
                 checkExact ((double) plain.code (-1.0f), (double) lowestCode (d),
                             std::string ("full scale negative should be the lowest code at ") + name (d));
@@ -1127,7 +1481,7 @@ int main()
             // quantiser linear, and it is also why a file exported from
             // silence is not bit for bit empty. Asserted in that direction so
             // nobody later "fixes" it.
-            Quantiser quiet (d, Mode::triangular, 0x1111ull);
+            Quantiser quiet (d, Mode::triangular, 0x1111ull, 44100.0);
             bool anyNonZero = false;
 
             for (int i = 0; i < 1000; ++i)
@@ -1173,7 +1527,7 @@ int main()
         // no headroom is worth reserving against it.
         for (double peakSteps : { 1.0, 100.0, scale / 2.0, scale - 2.0, scale })
         {
-            Quantiser q (Depth::int16, Mode::triangular, 0x9999ull);
+            Quantiser q (Depth::int16, Mode::triangular, 0x9999ull, 44100.0);
             double worst = 0.0;
 
             for (long i = 0; i < count; ++i)
@@ -1207,7 +1561,7 @@ int main()
         {
             for (auto d : { Depth::int16, Depth::int24 })
             {
-                Quantiser q (d, Mode::none, 0ull);
+                Quantiser q (d, Mode::none, 0ull, 44100.0);
 
                 for (float over : { 1.0001f, 1.5f, 2.0f, 1000.0f, 1.0e20f, 1.0e30f,
                                     std::numeric_limits<float>::max() })
@@ -1225,7 +1579,7 @@ int main()
         // And with the dither on, so that a draw cannot carry a clamped sample
         // back off the rail in the wrong direction.
         {
-            Quantiser q (Depth::int16, Mode::triangular, 0xaaaaull);
+            Quantiser q (Depth::int16, Mode::triangular, 0xaaaaull, 44100.0);
             long offRail = 0;
 
             for (long i = 0; i < count; ++i)
@@ -1235,6 +1589,1021 @@ int main()
             checkExact ((double) offRail, 0.0,
                         "a dithered sample well above full scale should still clamp to the rail");
         }
+    }
+
+    // =====================================================================
+    // The shaped mode: the error spectrum is (q^2 / 4) |NTF(f)|^2
+    // =====================================================================
+    //
+    // The single most important check in here, and the only one that can tell
+    // an error feedback loop from a filter laid over the dither. The written
+    // code is the input plus the quantiser's own error passed through
+    // NTF(z) = 1 - sum_j c[j] z^-(j+1), so the error's power spectral density
+    // is the flat q^2 / 4 that Theorem 8 gives, multiplied by |NTF(f)|^2.
+    //
+    // Compared against that closed form, computed from the coefficients
+    // through `Filter::ntfDb`, rather than against a second run of the loop.
+    // Three different things all produce a spectrum of roughly this shape and
+    // only one of them is this loop:
+    //
+    //   * The dither filtered and the quantiser's error left flat, which is
+    //     what feeding back `rounded - dithered` gives. The dither is then
+    //     outside the loop in Zoelzer's sense, the shaped part is the rounding
+    //     error alone, and the spectrum comes out as a flat q^2 / 6 with a
+    //     shaped q^2 / 12 on top of it: 2.6 where this expects 1.6 at the
+    //     bottom of the band and 143 where it expects 423 at the top.
+    //   * The error fed back with the wrong sign, which gives |NTF(f)|^2 with
+    //     the coefficients negated: 1.7 dB up at the bottom of the band rather
+    //     than 2.3 dB down. Still monic, and not still minimum phase, which is
+    //     NoiseShapeTest's to see rather than this measurement's.
+    //   * The history shifted the wrong way or not at all, which gives a
+    //     different transfer function out of the same coefficients.
+    //
+    // What this does not check is the coefficients themselves. They come out
+    // of `shippedFor`, which is also what `ntfDb` is asked about, so a wrong
+    // table satisfies both sides of this comparison. That is NoiseShapeTest's
+    // job, and the two figures pinned below as literals from NoiseShape.h's
+    // own published table are what makes a wrong table visible from here as
+    // well.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const double rate  = 44100.0;
+
+        // Long blocks and a window, for the measurement floor recorded above
+        // averagedSpectrum. Without the window the quiet bands here read 0.3
+        // dB high from the loud end of the same spectrum leaking into them,
+        // and at the higher rates the same reading is out by 10 dB.
+        const int n      = 1 << 14;
+        const int blocks = 48;
+
+        Quantiser onDc   (Depth::int16, Mode::shaped, 0x5a9e'0001ull, rate);
+        Quantiser onSine (Depth::int16, Mode::shaped, 0x5a9e'0002ull, rate);
+
+        const NoiseShape::Filter filter = onDc.getShaper().getFilter();
+
+        checkExact ((double) filter.order, (double) NoiseShape::order,
+                    "the shaped mode at 44.1 kHz should hold the shipped order");
+
+        // Mid scale direct current, which is the cleanest input there is for
+        // this: the quantiser is working on every sample, the loop is the only
+        // thing moving the decision point, and nothing of the input itself
+        // lands anywhere in the error spectrum to be mistaken for noise. The
+        // half step keeps it off a code, where an undithered quantiser would
+        // have no error at all.
+        auto dcError = [&] { return errorInSteps (onDc, 1000.5, scale); };
+
+        // And a low level sine as well, because direct current is also the one
+        // input for which every sample's correction comes from the same place.
+        // 997 Hz is prime against the block length, so the error record does
+        // not repeat.
+        long sample = 0;
+        const double w = 2.0 * 3.14159265358979323846 * 997.0 / rate;
+        auto sineError = [&]
+        {
+            const double x = 1000.5 + 3000.0 * std::sin (w * (double) sample++);
+            return errorInSteps (onSine, x, scale);
+        };
+
+        const auto dcPsd   = averagedSpectrum (dcError,   n, blocks);
+        const auto sinePsd = averagedSpectrum (sineError, n, blocks);
+        const auto expected = closedFormSpectrum (filter, rate, n);
+
+        const int bins = (int) dcPsd.size();
+
+        // Sixteen bands from direct current to Nyquist. Bin zero is kept
+        // rather than skipped, which it has to be for this input: the error of
+        // a direct current input has no fundamental in it to contaminate the
+        // bottom of the band, and the gain at direct current is the one figure
+        // the sign of the whole design turns on.
+        double worstDc = 0.0, worstSine = 0.0;
+
+        for (int band = 0; band < 16; ++band)
+        {
+            const int from = (int) ((double) bins * (double) band / 16.0);
+            const int to   = (int) ((double) bins * (double) (band + 1) / 16.0);
+
+            const double want = bandAverage (expected, from, to);
+            const double gotDc   = 10.0 * std::log10 (bandAverage (dcPsd,   from, to) / want);
+            const double gotSine = 10.0 * std::log10 (bandAverage (sinePsd, from, to) / want);
+
+            worstDc   = std::max (worstDc,   std::abs (gotDc));
+            worstSine = std::max (worstSine, std::abs (gotSine));
+        }
+
+        // Measured at 0.074 dB on the direct current input and 0.094 dB on
+        // the sine, over 786432 samples a side. A threshold of 0.5 dB is five
+        // times that and a long way under the smallest of the errors listed
+        // above, the quietest of which moves a band by 2 dB.
+        check (worstDc < 0.5,
+               "the shaped error spectrum should be (q^2 / 4) |NTF|^2 on a direct current "
+               "input: the worst band was out by " + std::to_string (worstDc) + " dB");
+
+        check (worstSine < 0.5,
+               "the shaped error spectrum should be (q^2 / 4) |NTF|^2 under a sine: "
+               "the worst band was out by " + std::to_string (worstSine) + " dB");
+
+        // The two figures NoiseShape.h publishes for this rate, pinned as
+        // literals rather than read back out of the filter, so that a
+        // coefficient set which is not the one the designer produces is
+        // visible from here and not only from NoiseShapeTest.
+        //
+        // The gain at direct current is also the one place the sign convention
+        // shows: written with the other sign the published five tap set is 5.4
+        // dB up here rather than down, and every structural property of it
+        // still holds.
+        const double atDc  = 10.0 * std::log10 (bandAverage (dcPsd, 0, 17) / 3.0);
+        const double atNyq = 10.0 * std::log10 (bandAverage (dcPsd, bins - 48, bins) / 3.0);
+
+        // Measured at -2.317 and 21.484. Both are band averages over bins
+        // next to the two rails rather than readings at them, so each sits a
+        // few hundredths of a decibel off the point figure before any
+        // estimation spread, which is what the tolerance is for. The breakages
+        // it is there to see are a long way outside it: the sign flipped reads
+        // +1.81 dB at direct current and one coefficient zeroed reads +5.58.
+        checkClose (atDc, -2.2534, 0.4,
+                    "the shaped error should sit at the published gain at direct current");
+        checkClose (atNyq, 21.5131, 0.4,
+                    "the shaped error should sit at the published gain at Nyquist");
+
+        check (atDc < 0.0,
+               "the shaping must take noise out of the bottom of the band, not add it: "
+               "it measured " + std::to_string (atDc) + " dB there");
+
+        // The measurement pointed at something known, in both directions,
+        // because a band comparison that cannot fail proves nothing. White
+        // noise of the same total power as the dithered quantiser's error is
+        // what the triangular mode produces and what every one of the
+        // breakages above tends towards, and it has to be rejected; the same
+        // noise convolved with the transfer function has to be accepted.
+        {
+            std::uint64_t flatState = 0x7e57'0003ull;
+
+            // Uniform over plus or minus sqrt(3)/2, so its variance is q^2 / 4
+            // exactly: the point is that the shape is wrong, not the level.
+            auto white = [&] { return uniformDraw (flatState) * std::sqrt (3.0); };
+
+            std::uint64_t shapedState = 0x7e57'0004ull;
+            double history[NoiseShape::maxOrder] = {};
+
+            auto throughNtf = [&]
+            {
+                const double e = uniformDraw (shapedState) * std::sqrt (3.0);
+                double y = e;
+
+                for (int j = 0; j < filter.order; ++j)
+                    y -= filter.c[j] * history[j];
+
+                for (int j = filter.order - 1; j > 0; --j)
+                    history[j] = history[j - 1];
+
+                history[0] = e;
+                return y;
+            };
+
+            const auto flatPsd   = averagedSpectrum (white,      n, blocks);
+            const auto shapedPsd = averagedSpectrum (throughNtf, n, blocks);
+
+            double worstFlat = 0.0, worstShaped = 0.0;
+
+            for (int band = 0; band < 16; ++band)
+            {
+                const int from = (int) ((double) bins * (double) band / 16.0);
+                const int to   = (int) ((double) bins * (double) (band + 1) / 16.0);
+                const double want = bandAverage (expected, from, to);
+
+                worstFlat   = std::max (worstFlat,
+                                        std::abs (10.0 * std::log10 (bandAverage (flatPsd,   from, to) / want)));
+                worstShaped = std::max (worstShaped,
+                                        std::abs (10.0 * std::log10 (bandAverage (shapedPsd, from, to) / want)));
+            }
+
+            // Measured, the flat error is rejected by 21.4 dB and the
+            // convolution is accepted to 0.10 dB.
+            check (worstFlat > 10.0,
+                   "the band comparison should reject a flat error of the right power: it was "
+                   "out by only " + std::to_string (worstFlat) + " dB");
+
+            check (worstShaped < 0.5,
+                   "the band comparison should accept the right spectrum from a plain "
+                   "convolution, or its own floor is what it is measuring: it was out by "
+                       + std::to_string (worstShaped) + " dB");
+        }
+    }
+
+    // =====================================================================
+    // Every shipped design, through the loop
+    // =====================================================================
+    //
+    // The same claim at every rate the table carries, because a design that
+    // reaches the loop at one rate and not at another is the fault the whole of
+    // NoiseShape.h is about. Coarser than the 44.1 kHz check above, four bands
+    // and a quarter of the record, because what it is looking for is a
+    // transfer function that is not the one the entry declares rather than a
+    // tenth of a decibel.
+    //
+    // The two highest rates are the ones worth having here. Their designs look
+    // nothing like the 44.1 kHz one, 36 dB down at direct current against 2.3,
+    // and they are the ones where a loop that quietly used the wrong entry
+    // would still produce a plausibly shaped file.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const int n = 1 << 13, blocks = 24;
+
+        for (int e = 0; e < NoiseShape::numEntries; ++e)
+        {
+            const double rate = NoiseShape::table[e].rate;
+
+            Quantiser q (Depth::int16, Mode::shaped, 0x4a7e'0000ull + (std::uint64_t) e, rate);
+            const NoiseShape::Filter filter = q.getShaper().getFilter();
+
+            auto next = [&] { return errorInSteps (q, 1000.5, scale); };
+
+            const auto psd      = averagedSpectrum (next, n, blocks);
+            const auto expected = closedFormSpectrum (filter, rate, n);
+            const int  bins     = (int) psd.size();
+
+            double worst = 0.0;
+
+            for (int band = 0; band < 4; ++band)
+            {
+                const int from = (int) ((double) bins * (double) band / 4.0);
+                const int to   = (int) ((double) bins * (double) (band + 1) / 4.0);
+
+                worst = std::max (worst, std::abs (10.0 * std::log10 (bandAverage (psd, from, to)
+                                                                      / bandAverage (expected, from, to))));
+            }
+
+            // Measured, the worst of the four bands over the six designs
+            // runs from 0.079 to 0.116 dB.
+            check (worst < 0.6,
+                   "the loop should realise the design shipped for "
+                       + std::to_string ((long) rate) + " Hz: the worst band was out by "
+                       + std::to_string (worst) + " dB");
+
+            // And the total, which is the trade this feature makes, against
+            // the figure the entry itself declares. Measured over the same
+            // record as the spectrum.
+            double sumSq = 0.0;
+            long   count = 0;
+
+            Quantiser again (Depth::int16, Mode::shaped, 0x4a7e'1000ull + (std::uint64_t) e, rate);
+
+            for (long i = 0; i < (1L << 19); ++i)
+            {
+                const double err = errorInSteps (again, 1000.5, scale);
+                sumSq += err * err;
+                ++count;
+            }
+
+            const double penaltyDb = 10.0 * std::log10 (12.0 * sumSq / (double) count / 3.0);
+
+            checkClose (penaltyDb, filter.unweightedPenaltyDb(), 0.1,
+                        "the shaped error's total power should be the dither's times the "
+                        "filter's unweighted penalty at " + std::to_string ((long) rate) + " Hz");
+        }
+    }
+
+    // =====================================================================
+    // What the whole trade costs, and what it buys
+    // =====================================================================
+    //
+    // Theorem 8 gives the dithered quantiser's error a power of q^2 / 4, and
+    // Parseval turns the filter into a factor of sum_k h_k^2 on top of it,
+    // which is 1 + sum_j c[j]^2 because the transfer function is monic. So the
+    // total is (q^2 / 4) (1 + sum c^2), and NoiseShape.h publishes that for
+    // 44.1 kHz as 13.253 dB.
+    //
+    // Pinned against the published literal as well as against the filter's own
+    // figure, for the reason the spectrum section gives: the filter's figure
+    // comes from the same coefficients the loop is using, so the two agree
+    // whatever the coefficients are.
+    //
+    // By the Gerzon and Craven theorem this number cannot be negative, and
+    // that is worth asserting rather than assuming: a shaped export is louder
+    // on a meter than a flat dithered one, always, and somebody reading a mix
+    // report has to be able to find out why.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const double rate  = 44100.0;
+        const long   count = 1L << 21;
+
+        Quantiser shaped (Depth::int16, Mode::shaped,     0x70'7a1ull, rate);
+        Quantiser flat   (Depth::int16, Mode::triangular, 0x70'7a1ull, rate);
+
+        const NoiseShape::Filter filter = shaped.getShaper().getFilter();
+
+        Moments s, t;
+
+        const double w = 2.0 * 3.14159265358979323846 * 311.0 / rate;
+
+        for (long i = 0; i < count; ++i)
+        {
+            const double x = 1000.5 + 2000.0 * std::sin (w * (double) i);
+            s.add (errorInSteps (shaped, x, scale));
+            t.add (errorInSteps (flat,   x, scale));
+        }
+
+        // The flat mode is the reference and has to still read what the rest
+        // of this file says it reads, or the comparison means nothing.
+        checkClose (t.powerTimes12(), 3.0, 0.05,
+                    "the flat mode's error power should still be q^2 / 4");
+
+        const double measuredPenalty = 10.0 * std::log10 (s.powerTimes12() / t.powerTimes12());
+
+        // Measured at 13.255 dB over two million samples, against the 13.253
+        // the table publishes.
+        checkClose (measuredPenalty, 13.253, 0.1,
+                    "the shaped mode should cost the published 13.253 dB of flat noise at "
+                    "44.1 kHz");
+
+        checkClose (measuredPenalty, filter.unweightedPenaltyDb(), 0.1,
+                    "the shaped mode's cost should be the filter's own unweighted penalty");
+
+        check (filter.unweightedPenaltyDb() > 0.0,
+               "the noise cannot be reduced, only moved: the unweighted penalty must be "
+               "positive");
+
+        // And the mean is still nothing, which is the first moment of
+        // Theorem 8 surviving the loop. A shaper that leaked a constant would
+        // put direct current into the file under the noise, which is what the
+        // truncation this header replaced did.
+        check (std::abs (s.mean()) < 0.01,
+               "the shaped error should have no mean: it was " + std::to_string (s.mean()));
+    }
+
+    // =====================================================================
+    // The user facing claim, in the terms a musician would state it
+    // =====================================================================
+    //
+    // Everything above is about transfer functions. This is the sentence the
+    // feature exists to make true: in the few kilohertz the ear hears best,
+    // the shaped file is quieter than the flat dithered one, and the price is
+    // that it is louder overall.
+    //
+    // Both halves have to be asserted. Each one on its own is satisfied by
+    // something useless: a filter that simply attenuated everything would pass
+    // the first, and flat dither at a higher level would pass the second.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const double rate  = 44100.0;
+        const int    n     = 1 << 14;
+        const int    blocks = 48;
+
+        Quantiser shaped (Depth::int16, Mode::shaped,     0xea9'0001ull, rate);
+        Quantiser flat   (Depth::int16, Mode::triangular, 0xea9'0002ull, rate);
+
+        auto shapedError = [&] { return errorInSteps (shaped, 1000.5, scale); };
+        auto flatError   = [&] { return errorInSteps (flat,   1000.5, scale); };
+
+        const auto shapedPsd = averagedSpectrum (shapedError, n, blocks);
+        const auto flatPsd   = averagedSpectrum (flatError,   n, blocks);
+
+        // 2 to 8 kHz, which is where ITU-R BS.468-4 puts its maximum and where
+        // Logic quotes POW-r 3's own figure.
+        const int from = (int) (2000.0 * (double) n / rate);
+        const int to   = (int) (8000.0 * (double) n / rate) + 1;
+
+        const double quieterDb = 10.0 * std::log10 (bandAverage (flatPsd,   from, to)
+                                                  / bandAverage (shapedPsd, from, to));
+
+        // Measured at 11.70 dB, against a closed form of 11.62 for the band.
+        // Logic documents POW-r 2 at 5 to 10 dB and POW-r 3 at about 20 dB in
+        // the 2 to 4 kHz region, and Waves document 6, 12 and 18 dB for their
+        // three amounts, so this sits in the middle of the published range for
+        // one shaping amount and the threshold below is deliberately well
+        // under it rather than fitted to it.
+        check (quieterDb > 8.0,
+               "the shaped mode should be materially quieter than the flat one between 2 and "
+               "8 kHz: it was " + std::to_string (quieterDb) + " dB quieter");
+
+        checkClose (quieterDb, 11.7, 0.4,
+                    "the shaped mode's suppression between 2 and 8 kHz");
+
+        // And the price, over the whole band. Measured from the same two
+        // spectra so that the two halves of the claim are the same
+        // measurement read two ways.
+        const double louderDb = 10.0 * std::log10 (bandAverage (shapedPsd, 0, (int) shapedPsd.size())
+                                                 / bandAverage (flatPsd,   0, (int) flatPsd.size()));
+
+        check (louderDb > 8.0,
+               "the shaped mode should be louder than the flat one across the whole band, "
+               "which is what the theorem says it must be: it was "
+                   + std::to_string (louderDb) + " dB louder");
+
+        // Measured at 13.284, against the 13.253 the table publishes. Read
+        // off the spectrum rather than from the total power above, which is
+        // the same quantity by Parseval and a differently noisy estimate of
+        // it.
+        checkClose (louderDb, 13.253, 0.4,
+                    "the shaped mode's cost across the whole band");
+    }
+
+    // =====================================================================
+    // Theorem 8 with the loop closed
+    // =====================================================================
+    //
+    // The same sweep the flat mode gets above, over a direct current input
+    // across one quantisation step, which is the worst case for noise
+    // modulation. The mean and the variance of the total error must not depend
+    // on where in the step the input sits.
+    //
+    // This is what fails if the dither ends up outside the loop. The quantiser
+    // error is the dither plus the rounding error and only the sum of those
+    // two has moments the theorem flattens: the rounding error on its own is
+    // as signal dependent as an undithered quantiser's, so shaping it alone
+    // and adding flat dither on top puts the modulation straight back, at the
+    // level the filter leaves it.
+    {
+        const int    positions = 32;
+        const long   perPos    = 1 << 18;
+        const double scale     = scaleFor (Depth::int16);
+
+        double worstMean = 0.0, lowestVar = 1.0e9, highestVar = -1.0e9;
+
+        for (int p = 0; p < positions; ++p)
+        {
+            const double x = 1000.0 + (double) p / (double) positions;
+
+            // A different stream per position, so a flat reading cannot come
+            // from every position seeing the same draws.
+            Quantiser q (Depth::int16, Mode::shaped, 0x5eed'0000ull + 7919ull * (std::uint64_t) p, 44100.0);
+
+            Moments m;
+
+            for (long i = 0; i < perPos; ++i)
+                m.add (errorInSteps (q, x, scale));
+
+            worstMean  = std::max (worstMean, std::abs (m.mean()));
+            lowestVar  = std::min (lowestVar,  m.powerTimes12());
+            highestVar = std::max (highestVar, m.powerTimes12());
+        }
+
+        check (worstMean < 0.01,
+               "the shaped error's mean should be zero at every position in the step: worst "
+               "was " + std::to_string (worstMean));
+
+        const double movedDb = 10.0 * std::log10 (highestVar / lowestVar);
+
+        // 0.3 dB rather than the 0.25 the flat mode gets, and the difference is
+        // the measurement's own spread rather than a weaker claim. The shaped
+        // error is correlated over the length of the filter, so a variance
+        // taken over the same number of samples is a noisier estimate of it:
+        // measured, this sweep moves by 0.11 dB at 2^18 samples a position,
+        // 0.08 at 2^19 and 0.06 at 2^20, which is an estimate converging
+        // rather than an input dependence.
+        check (movedDb < 0.3,
+               "the shaped error's power should not move across the sweep: it moved by "
+                   + std::to_string (movedDb) + " dB");
+
+        // At the level the penalty says, so a sweep that was flat at the wrong
+        // level could not pass.
+        checkClose (0.5 * (lowestVar + highestVar), 3.0 * std::pow (10.0, 13.253 / 10.0), 1.0,
+                    "the shaped error's power should sit at the published penalty at every "
+                    "position in the step");
+    }
+
+    // =====================================================================
+    // The error the loop feeds back is the quantiser's own, and bounded
+    // =====================================================================
+    //
+    // The claim at `NoiseShape::Shaper::largestError`, measured rather than
+    // argued. What the loop feeds back is `round(d + v) - d`, the dither plus
+    // the rounding error, which is bounded by one and a half steps for every
+    // input there is. Feeding back the written code's error instead would put
+    // thousands of steps in there on a clipped sample.
+    //
+    // Recovered from the written file rather than read out of the loop, which
+    // is what makes it a check on the loop rather than on a copy of it. The
+    // total error is NTF applied to the fed back error, so running that
+    // relation forward,
+    //
+    //   e[n] = t[n] + sum_j c[j] e[n-1-j]
+    //
+    // gives the error back from the total. It is a stable recursion exactly
+    // because every zero of the transfer function lies inside the unit circle,
+    // which is the guarantee Levinson-Durbin is chosen for and which nothing
+    // downstream of the designer could otherwise notice the absence of. So
+    // this also fails, by diverging, on a loop whose history is shifted the
+    // wrong way or whose sign is reversed: the recursion then inverts
+    // something other than what produced the record.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const double rate  = 44100.0;
+
+        for (int which = 0; which < 3; ++which)
+        {
+            Quantiser q (Depth::int16, Mode::shaped, 0xb0'0'd5ull + (std::uint64_t) which, rate);
+            const NoiseShape::Filter filter = q.getShaper().getFilter();
+
+            const long count = 1L << 19;
+            std::vector<double> recovered ((size_t) count, 0.0);
+
+            Moments m;
+            double worst = 0.0;
+
+            const double w = 2.0 * 3.14159265358979323846 * 997.0 / rate;
+
+            for (long i = 0; i < count; ++i)
+            {
+                const double x = which == 0 ? 1000.5
+                               : which == 1 ? 3000.0 * std::sin (w * (double) i)
+                                            : 0.0;
+
+                const double t = errorInSteps (q, x, scale);
+
+                double e = t;
+
+                for (int j = 0; j < filter.order; ++j)
+                {
+                    const long k = i - 1 - j;
+
+                    if (k >= 0)
+                        e += filter.c[j] * recovered[(size_t) k];
+                }
+
+                recovered[(size_t) i] = e;
+                worst = std::max (worst, std::abs (e));
+                m.add (e);
+            }
+
+            const std::string at = which == 0 ? " on direct current"
+                                 : which == 1 ? " under a sine"
+                                              : " on silence";
+
+            // One step of dither plus half a step of rounding, and nothing
+            // ever reaches it: measured, the worst over half a million samples
+            // is 1.4897 steps.
+            check (worst <= NoiseShape::Shaper::largestError,
+                   "the fed back error should never exceed one and a half steps" + at
+                       + ": worst was " + std::to_string (worst));
+
+            // And it is the dithered quantiser's own error, so Theorem 8's
+            // figure holds for it: q^2 / 4, flat, with no mean. This is the
+            // check that the dither is inside the loop rather than beside it.
+            // Feeding back `rounded - dithered` leaves the rounding error in
+            // here instead, whose power is nearer q^2 / 12 and which this
+            // recursion no longer inverts, so it reads neither the right level
+            // nor within the bound.
+            checkClose (m.powerTimes12(), 3.0, 0.05,
+                        "the fed back error should have the dithered quantiser's own power"
+                            + at);
+
+            check (std::abs (m.mean()) < 0.005,
+                   "the fed back error should have no mean" + at + ": it was "
+                       + std::to_string (m.mean()));
+
+            // Strictly inside the clamp in `accept`, on every one of those
+            // samples, which is the other half of what that clamp claims: it
+            // is protecting the loop from a caller and not from the quantiser,
+            // so an ordinary export never reaches it. Were it reached, the
+            // spectrum and the power checks above would both be measuring a
+            // clipped loop.
+            check (worst < NoiseShape::Shaper::largestError,
+                   "the clamp in accept should never fire in ordinary operation" + at);
+        }
+    }
+
+    // =====================================================================
+    // The loop is bounded for every input there is
+    // =====================================================================
+    //
+    // Nothing a plugin can hand the engine may push the written code out of
+    // range or the loop out of its bound, and that includes samples far above
+    // full scale, a NaN and an infinity, mixed into ordinary material so that
+    // the loop carries state across them rather than meeting each one fresh.
+    //
+    // The bound is a property of the structure: the correction is at most the
+    // sum of the coefficient magnitudes times the largest error the loop can
+    // hold, and the sample itself adds a step of dither and half a step of
+    // rounding, which is `Filter::peakExcursionSteps`. 17.88 steps for the
+    // 44.1 kHz design, which at 16 bit is -65 dBFS.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const double rate  = 44100.0;
+
+        Quantiser q (Depth::int16, Mode::shaped, 0x7'71'dull, rate);
+        const NoiseShape::Filter filter = q.getShaper().getFilter();
+
+        const double excursionBound  = filter.peakExcursionSteps (NoiseShape::Shaper::largestError);
+        const double correctionBound = sumOfMagnitudes (filter) * NoiseShape::Shaper::largestError;
+
+        checkClose (excursionBound, 17.8785, 0.001,
+                    "the 44.1 kHz design's peak excursion");
+
+        std::mt19937 rng (424242u);
+        std::uniform_real_distribution<float> ordinary (-0.9f, 0.9f);
+
+        double worstExcursion = 0.0, worstCorrection = 0.0;
+        long   outOfRange = 0;
+
+        for (long i = 0; i < 400000; ++i)
+        {
+            // Mostly ordinary material, with nonsense and absurd levels woven
+            // through it at intervals that are coprime, so every combination
+            // of a wild sample landing on a loop that is already excited comes
+            // up.
+            const float s = (i % 97 == 0)  ? std::numeric_limits<float>::quiet_NaN()
+                          : (i % 101 == 0) ? std::numeric_limits<float>::infinity()
+                          : (i % 103 == 0) ? -std::numeric_limits<float>::infinity()
+                          : (i % 31 == 0)  ? ordinary (rng) * 1.0e6f
+                          : (i % 37 == 0)  ? ordinary (rng) * 2.0f
+                          : (i % 41 == 0)  ? std::numeric_limits<float>::max()
+                          : (i % 43 == 0)  ? -std::numeric_limits<float>::max()
+                                           : ordinary (rng);
+
+            const int code = q.code (s);
+
+            if (code < lowestCode (Depth::int16) || code > highestCode (Depth::int16))
+                ++outOfRange;
+
+            // The excursion is a claim about an input the file can hold.
+            // Outside full scale the clamp is what happens and the distance
+            // from the code to the input is the clipping, which is the
+            // subject of the next section rather than this one. Inside it,
+            // the clamp can only move the written code towards the input, so
+            // the bound covers the rails as well.
+            const double x = std::isfinite (s) ? (double) s * scale : 0.0;
+
+            if (x >= (double) lowestCode (Depth::int16) && x <= (double) highestCode (Depth::int16))
+                worstExcursion = std::max (worstExcursion, std::abs ((double) code - x));
+
+            worstCorrection = std::max (worstCorrection, std::abs (q.getShaper().correction()));
+        }
+
+        checkExact ((double) outOfRange, 0.0,
+                    "a shaped code left the range the file can hold");
+
+        // Measured at 10.20 steps against a bound of 17.88, which is the
+        // ordinary gap between a sum of magnitudes and what a random walk
+        // through them actually reaches.
+        check (worstExcursion <= excursionBound,
+               "the shaped error should stay inside the design's peak excursion: it reached "
+                   + std::to_string (worstExcursion) + " of " + std::to_string (excursionBound)
+                   + " steps");
+
+        check (worstCorrection <= correctionBound,
+               "the correction should stay inside the sum of the coefficient magnitudes: it "
+               "reached " + std::to_string (worstCorrection) + " of "
+                   + std::to_string (correctionBound));
+
+        // And it really does get most of the way there, so the bound is not
+        // passing by being nowhere near anything.
+        check (worstExcursion > 0.25 * excursionBound,
+               "this stress should drive the loop somewhere near its bound: it only reached "
+                   + std::to_string (worstExcursion) + " steps");
+    }
+
+    // =====================================================================
+    // Clipping, and coming back from it
+    // =====================================================================
+    //
+    // The decision in NoiseShape.h is to feed back the quantiser's own error
+    // rather than the written code's, so clipping behaves exactly as it did
+    // before the shaper existed, and the error stays bounded by a property of
+    // the structure rather than by a constant.
+    //
+    // **What the rejected alternative actually does was measured, and it is
+    // not what the first draft of this comment said.** That draft said a
+    // clipped sample's error of thousands of steps, through coefficients whose
+    // magnitudes sum to 10.9, would move the next sample by tens of thousands
+    // and clip it in turn, so that a passage above full scale would become a
+    // square wave at the rail and stay one. An audit built it both ways and
+    // measured the loop self limiting: as the correction grows the clipped
+    // error grows the other way, and `accept`'s clamp holds the correction
+    // under 16.4 steps in any case, so the codes sit at the rail exactly as
+    // they do here and recovery takes under nine samples either way.
+    //
+    // That has a consequence for the three checks below on where the codes
+    // sit, and it is worth being plain about it rather than leaving them
+    // looking stronger than they are: at 0.3 of full scale the input is 22937
+    // steps from the rail and no version of this loop can reach it, so those
+    // three cannot fail under the design they were written to exclude. They
+    // are kept as cheap invariants. **The one that distinguishes the two
+    // designs is the spread of the correction while codes are pinned**, which
+    // reads 2.21 here against 0.08 for the alternative, because the
+    // alternative saturates its history against the clamp and stops moving.
+    // That is the check with something to say.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const double rate  = 44100.0;
+
+        Quantiser q (Depth::int16, Mode::shaped, 0xc11'9'5ull, rate);
+        const NoiseShape::Filter filter = q.getShaper().getFilter();
+        const double excursionBound = filter.peakExcursionSteps (NoiseShape::Shaper::largestError);
+
+        // Ordinary material first, so the loop is already carrying state.
+        for (int i = 0; i < 400; ++i)
+            q.code (0.3f);
+
+        // First: the rail, and only the rail. Not oscillating between the two
+        // of them, which is what a loop chasing its own clipped error does.
+        long notAtRail = 0, atTheOtherRail = 0;
+        Moments duringClip;
+
+        for (int i = 0; i < 4000; ++i)
+        {
+            const int code = q.code (1.5f);
+
+            if (code != highestCode (Depth::int16))
+                ++notAtRail;
+
+            if (code == lowestCode (Depth::int16))
+                ++atTheOtherRail;
+
+            duringClip.add (q.getShaper().correction());
+        }
+
+        checkExact ((double) notAtRail, 0.0,
+                    "a passage above full scale should sit at the rail");
+        checkExact ((double) atTheOtherRail, 0.0,
+                    "a passage above full scale should never reach the other rail");
+
+        // Second, and this is the one that distinguishes the two designs while
+        // the clipping is going on rather than afterwards. The loop is being
+        // fed `rounded - wanted`, which is still the dither plus the rounding
+        // error even while every written code is pinned to the rail, so the
+        // correction keeps moving exactly as much as it does in ordinary
+        // material. A loop fed the clipped code's error instead sees a figure
+        // thousands of steps out, which `accept` clamps to its own limit, so
+        // its correction stops moving and sits at a constant.
+        Quantiser quiet (Depth::int16, Mode::shaped, 0xc11'9'5ull, rate);
+        Moments ordinary;
+
+        for (int i = 0; i < 400; ++i)
+            quiet.code (0.3f);
+
+        for (int i = 0; i < 4000; ++i)
+        {
+            quiet.code (0.3f);
+            ordinary.add (quiet.getShaper().correction());
+        }
+
+        const double clipSpread = std::sqrt (std::max (0.0, duringClip.power()
+                                                            - duringClip.mean() * duringClip.mean()));
+        const double plainSpread = std::sqrt (std::max (0.0, ordinary.power()
+                                                             - ordinary.mean() * ordinary.mean()));
+
+        // Measured at 2.211 against 2.234, so the ratio is well inside a
+        // hundredth. The threshold is a quarter, and the failure it is there
+        // for reads zero.
+        check (clipSpread > 0.75 * plainSpread,
+               "the loop should still see its own dither while the output is clipped: the "
+               "correction moved by " + std::to_string (clipSpread) + " against "
+                   + std::to_string (plainSpread) + " in ordinary material");
+
+        // Third: coming back. Within the order of the filter, which is how
+        // many samples of history there are, the output has to be ordinary
+        // again. The hazard is the loop holding a clipped sample's error and
+        // re-clipping from it, which would keep the output at the rail long
+        // after the music came down.
+        double worstAfter = 0.0;
+        long   railsAfter = 0;
+        Moments after;
+
+        for (int i = 0; i < 60000; ++i)
+        {
+            const double x = 0.3 * scale;
+            const int code = q.code (0.3f);
+
+            if (i < NoiseShape::order)
+                continue;
+
+            const double err = (double) code - x;
+
+            worstAfter = std::max (worstAfter, std::abs (err));
+            after.add (err);
+
+            if (code == highestCode (Depth::int16) || code == lowestCode (Depth::int16))
+                ++railsAfter;
+        }
+
+        checkExact ((double) railsAfter, 0.0,
+                    "the output should not still be at a rail after the level comes down");
+
+        check (worstAfter <= excursionBound,
+               "the error should be inside the design's bound within "
+                   + std::to_string (NoiseShape::order) + " samples of the level coming down: "
+                   "worst was " + std::to_string (worstAfter));
+
+        // And ordinary rather than merely bounded: the error power is back at
+        // the penalty the design costs, which a loop still ringing from the
+        // clipping would not be. Measured at 64.09 against the 63.45 the
+        // penalty predicts, over sixty thousand samples.
+        checkClose (after.powerTimes12(), 3.0 * std::pow (10.0, filter.unweightedPenaltyDb() / 10.0), 4.0,
+                    "the error power should be ordinary again after the clipping");
+    }
+
+    // =====================================================================
+    // What `accept` promises about an absurd error, and that nothing uses it
+    // =====================================================================
+    //
+    // `accept` is public, and the one thing a caller could do with it that the
+    // quantiser cannot is hand it the clipped code's error, which is the
+    // design NoiseShape.h rejects. So it clamps, and the clamp is a promise to
+    // a caller rather than a part of the loop: the section above measures the
+    // loop never reaching it.
+    {
+        const NoiseShape::Filter filter = NoiseShape::shippedFor (44100.0);
+        const double bound = sumOfMagnitudes (filter) * NoiseShape::Shaper::largestError;
+
+        for (double absurd : { 1.0e9, -1.0e9, 32768.0, -32768.0, 1.6, -1.6,
+                               std::numeric_limits<double>::max() })
+        {
+            NoiseShape::Shaper s (filter);
+            s.accept (absurd);
+
+            // Clamped to the limit exactly, which is the contract stated.
+            // Asserted as an identity rather than as a bound, because a clamp
+            // made tighter satisfies every bound there is while quietly
+            // clipping the loop in ordinary operation.
+            const double wanted = -filter.c[0] * (absurd > 0.0 ? NoiseShape::Shaper::largestError
+                                                               : -NoiseShape::Shaper::largestError);
+
+            checkExact (s.correction(), wanted,
+                        "accept should clamp an absurd error to the loop's own limit: "
+                            + std::to_string (absurd));
+
+            check (std::abs (s.correction()) <= bound,
+                   "an absurd error should not drive the correction past the bound: "
+                       + std::to_string (absurd));
+        }
+
+        // The value that defeated the clamp, which an audit found and which
+        // the list above had left out. std::clamp hands a NaN straight back,
+        // because both of its comparisons are false, so the one thing a caller
+        // can pass that the clamp would not bound was the one thing with no
+        // sign to bound it towards. It reads as nothing now, and the check is
+        // that it does not become sticky: a NaN in the history would make
+        // every correction after it a NaN, then the rounded value, and the
+        // cast of that to an integer is undefined rather than merely wrong,
+        // which this file's own header already records about float casts and
+        // the sanitizers.
+        for (double notANumber : { std::numeric_limits<double>::quiet_NaN(),
+                                   -std::numeric_limits<double>::quiet_NaN() })
+        {
+            NoiseShape::Shaper s (filter);
+            s.accept (notANumber);
+
+            checkExact (s.correction(), 0.0, "a NaN error should read as nothing");
+
+            s.accept (0.5);
+            s.accept (-0.25);
+
+            check (std::isfinite (s.correction()),
+                   "and should not make every correction after it a NaN");
+        }
+
+        // An error inside the limit passes through untouched, which is what
+        // says the clamp is a clamp and not an attenuation.
+        for (double ordinary : { 0.0, 0.5, -0.5, 1.4999, -1.4999 })
+        {
+            NoiseShape::Shaper s (filter);
+            s.accept (ordinary);
+
+            checkExact (s.correction(), -filter.c[0] * ordinary,
+                        "accept should pass an ordinary error through untouched: "
+                            + std::to_string (ordinary));
+        }
+
+        // A shaper with nothing in it yet asks for no correction, which is
+        // what a quantiser starting on a new file has to be. A loop that
+        // carried history over from the last file would put the end of it into
+        // the first few samples of the next.
+        for (double rate : { 44100.0, 96000.0, 192000.0 })
+        {
+            Quantiser fresh (Depth::int16, Mode::shaped, 99ull, rate);
+
+            checkExact (fresh.getShaper().correction(), 0.0,
+                        "a new quantiser should ask for no correction at "
+                            + std::to_string ((long) rate));
+
+            // And so the first sample it writes is within the rounding and the
+            // dither alone, with none of the design's excursion on it.
+            const double scale = scaleFor (Depth::int16);
+
+            check (std::abs (errorInSteps (fresh, 1000.5, scale)) <= NoiseShape::Shaper::largestError,
+                   "a new quantiser's first sample should carry no history at "
+                       + std::to_string ((long) rate));
+        }
+
+        // The modes that do not shape hold an inert shaper rather than a
+        // special case, which is what lets `code` have one path through it.
+        for (auto m : { Mode::none, Mode::triangular })
+        {
+            Quantiser q (Depth::int16, m, 5ull, 44100.0);
+
+            checkExact ((double) q.getShaper().getOrder(), 0.0,
+                        std::string ("the ") + name (m) + " mode should hold an inert shaper");
+            checkExact (q.getShaper().correction(), 0.0,
+                        std::string ("the ") + name (m) + " mode should ask for no correction");
+        }
+    }
+
+    // =====================================================================
+    // The fallback is flat dither, really and not nominally
+    // =====================================================================
+    //
+    // A rate with no design gets the flat mode, and what that has to mean is
+    // the error spectrum of the flat mode rather than the word triangular in a
+    // status line. The failure it excludes is a policy that ignored the rate:
+    // `shippedFor` then hands back an inert filter, the mode still reads
+    // shaped, and the file is flat dithered with the export saying it was
+    // shaped.
+    {
+        const double scale = scaleFor (Depth::int16);
+        const int n = 1 << 13, blocks = 24;
+
+        for (double rate : { 64000.0, 8000.0 })
+        {
+            Quantiser q (Depth::int16, Mode::shaped, 0xfa11'0000ull, rate);
+
+            checkExact ((double) (int) q.getMode(), (double) (int) Mode::triangular,
+                        "an undesigned rate should report flat dither at "
+                            + std::to_string ((long) rate));
+
+            auto next = [&] { return errorInSteps (q, 1000.5, scale); };
+
+            const auto psd  = averagedSpectrum (next, n, blocks);
+            const int  bins = (int) psd.size();
+
+            double lowest = 1.0e9, highest = -1.0e9;
+
+            for (int band = 0; band < 6; ++band)
+            {
+                const int from = (int) ((double) bins * (double) band / 6.0);
+                const int to   = (int) ((double) bins * (double) (band + 1) / 6.0);
+                const double density = bandAverage (psd, from, to);
+
+                lowest  = std::min (lowest, density);
+                highest = std::max (highest, density);
+
+                checkClose (density, 3.0, 0.25,
+                            "the fallback's error spectrum should be the flat mode's at "
+                                + std::to_string ((long) rate) + " Hz, band "
+                                + std::to_string (band));
+            }
+
+            const double tiltDb = 10.0 * std::log10 (highest / lowest);
+
+            check (tiltDb < 1.0,
+                   "the fallback's error spectrum should not be tilted at "
+                       + std::to_string ((long) rate) + " Hz: it tilted by "
+                       + std::to_string (tiltDb) + " dB");
+        }
+    }
+
+    // =====================================================================
+    // Two exports of an unchanged mix are the same file
+    // =====================================================================
+    //
+    // Dither.h claims this out loud, and it is load bearing: it is the only
+    // way to tell a change in the mix from a change in the noise. The shaped
+    // mode has to be as deterministic as the others, which is also the reason
+    // the coefficients are a table rather than designed at export time, since
+    // no two C libraries agree in the last bits of `pow` and `cos`.
+    {
+        const long count = 20000;
+
+        auto render = [&] (Mode mode, std::uint64_t seed, double rate)
+        {
+            Quantiser q (Depth::int16, mode, seed, rate);
+            std::vector<int> codes ((size_t) count);
+            const double w = 2.0 * 3.14159265358979323846 * 997.0 / 44100.0;
+
+            for (long i = 0; i < count; ++i)
+                codes[(size_t) i] = q.code ((float) (0.4 * std::sin (w * (double) i)
+                                                     + 0.0001 * std::sin (w * 7.0 * (double) i)));
+
+            return codes;
+        };
+
+        for (auto m : everyMode)
+        {
+            check (render (m, 12345ull, 44100.0) == render (m, 12345ull, 44100.0),
+                   std::string ("two exports with the same seed should be the same file in ")
+                       + name (m));
+        }
+
+        // Two channels of one file, seeded differently, must not carry the
+        // same noise, or a stereo export images it in the centre instead of
+        // spreading it. Checked here for the shaped mode specifically: the
+        // shaper is per channel and a shared one would correlate them however
+        // the dither was seeded.
+        check (render (Mode::shaped, 1ull, 44100.0) != render (Mode::shaped, 2ull, 44100.0),
+               "two channels' shaped noise should differ");
+
+        // And the rate is part of what decides the file, because the filter
+        // is. 44.1 and 48 kHz are 0.4 dB apart in weighted gain and their
+        // coefficients are nothing like each other.
+        check (render (Mode::shaped, 1ull, 44100.0) != render (Mode::shaped, 1ull, 48000.0),
+               "the shaped mode's output should depend on the rate it was designed for");
+
+        // The flat mode does not depend on the rate at all, which is the other
+        // half of that: a rate reaching the dither rather than the filter
+        // would make a flat dithered export of the same mix differ between two
+        // devices.
+        check (render (Mode::triangular, 1ull, 44100.0) == render (Mode::triangular, 1ull, 96000.0),
+               "the flat mode's output should not depend on the sample rate");
     }
 
     // =====================================================================

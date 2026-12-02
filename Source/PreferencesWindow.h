@@ -490,7 +490,7 @@ public:
         };
 
         refreshFromSettings();
-        setSize (560, 420);
+        setSize (560, 490);
     }
 
     void resized() override
@@ -510,7 +510,24 @@ public:
 
         ditherLabel.setBounds (row (20, 2));
         ditherBox  .setBounds (row (26).removeFromLeft (220));
-        ditherNote .setBounds (row (104, 18));
+
+        // 170 rather than the 104 this was, because the note grew by two
+        // thirds when the shaped mode arrived and an audit worked out that
+        // none of the new text would have been visible.
+        //
+        // Worth the comment because of how it hides. A juce::Label fits its
+        // text to its bounds, so a note that is slightly too long is squashed
+        // or ellipsised and looks wrong; but drawFittedText has a separate
+        // branch for text containing a newline, taken before any of the
+        // fitting, which word wraps and lets the component's bounds clip
+        // whatever is left over. The draft of this note had a blank line in
+        // it, which put it on that branch, so everything from the second
+        // paragraph onward was drawn outside the label and silently lost,
+        // including the only place the interface says the shaping needs a
+        // filter for the sample rate. There is no newline in it now, so the
+        // ordinary fitting applies and the failure mode is visible rather
+        // than invisible, and there is room for it either way.
+        ditherNote .setBounds (row (170, 18));
     }
 
 private:
@@ -569,7 +586,14 @@ private:
                             "of noise floor, which at 16 bit puts it at -96 dBFS, and in exchange the "
                             "noise stops moving with the music. Turn it off only if this mix is going "
                             "to be mastered somewhere else, since dithering the same audio twice is "
-                            "worse than doing it once.")
+                            "worse than doing it once. "
+                            "Noise shaped is the same dither with its noise moved out of the few "
+                            "kilohertz the ear hears best and up near the top of the band, worth "
+                            "about 9 dB of audible noise at 44.1 kHz and more at higher rates. It "
+                            "costs a measurably noisier file to buy that, so it belongs on a "
+                            "finished master rather than on anything that will be edited or dithered "
+                            "again, and at a sample rate it has no filter for, the export falls back "
+                            "to triangular and the status bar says so.")
             : juce::String ("Nothing to dither at ") + Dither::name (depth) + ". "
                 + (depth == Dither::Depth::int24
                        ? juce::String ("The quantisation noise of a 24 bit file sits around "
