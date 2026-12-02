@@ -644,6 +644,23 @@ fix is a fixed summation order with contraction off rather than a rewording.
 - `Research/noise-shape-mutations.py`: the deliberate mistakes, each run against
   both tests.
 
+### How it closed
+
+Merged as #100 with `tests`, `windows-latest` and `ubuntu-latest` green, which
+is this project's merge rule, and **macOS came green on the branch head
+afterwards, so all four jobs passed on the tree that was merged.** Checked
+rather than assumed, because "two of three is enough" is a rule about when to
+merge and not a reason to stop looking. On merged `main` the same three are
+green with macOS still building.
+
+Two runs of this task worked on it, a night apart, and the second found the
+draft pull request exactly as the instructions intend. Worth one note for
+whoever reads this next: for a while both were pushing to the same branch, which
+produced two independent audits and two independent mutation passes, and that
+turned out to be worth more than it cost. The merge kept both accounts. The cost
+was one duplicated fix and a four file conflict; the gain was five findings the
+first audit did not have, including the only user visible defect in the change.
+
 ### What is deliberately not built
 
 - **No loudness normalisation on export**, which is still first in the queue and
