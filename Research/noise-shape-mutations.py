@@ -415,6 +415,25 @@ def run_one(index):
         return (index, name, breaks, "SURVIVED", "")
 
 
+# A survivor that is a proof rather than a gap, with the proof.
+#
+# Kept here rather than in a comment beside the mutation, so that the harness
+# can tell the two apart and its exit code can mean something. The other
+# direction matters as much: if one of these is ever caught, the run says so,
+# because a reason that has stopped being true is worse than no reason.
+EXPECTED_SURVIVORS = {
+    'autocorrelation left unnormalised':
+        'Levinson-Durbin is scale invariant, so dropping the division by the '
+        'point count leaves every coefficient bit for bit identical and scales '
+        'only the residual, by exactly the point count. Measured that way at '
+        'all six rates, comparing bit patterns. The residual is used only as '
+        'the ratio r[0] / residual, in which the constant cancels, so there is '
+        'nothing for a test to see. The remedy is the sentence on design '
+        'saying the residual is meaningful only as that ratio, because the '
+        'fault it invites is somebody reading it later as an absolute level.',
+}
+
+
 def main():
     wanted = [int(a) for a in sys.argv[1:]] or list(range(len(MUTATIONS)))
 
@@ -436,13 +455,41 @@ def main():
     print("%d of %d caught, %d did not build, %d survived, %d anchors missed"
           % (caught, len(results), nobuild, len(survived), len(anchor)))
 
+    # A survivor is a failure unless this file already knows why it survives
+    # and the reason is a proof rather than a shrug. That distinction is the
+    # one Research/clip-resample-mutations.py already draws, and without it the
+    # exit code says nothing: one documented no-op would make every run red and
+    # whoever ran it would stop reading the number.
+    unexpected = [r for r in survived if r[1] not in EXPECTED_SURVIVORS]
+
     for index, name, breaks, _, _ in survived:
-        print("  SURVIVED %d %s: %s" % (index, name, breaks))
+        if name in EXPECTED_SURVIVORS:
+            print("  expected survivor  %2d  %s" % (index, name))
+            print("                         because %s" % EXPECTED_SURVIVORS[name])
+        else:
+            print("  UNEXPECTED SURVIVOR  %2d  %s (%s)" % (index, name, breaks))
+
+    # And the other direction, which is how a reason in here stops being true:
+    # an expected survivor that is now caught means either the test grew to
+    # cover it or the code changed under it, and either way the reason above it
+    # is out of date.
+    ran = {MUTATIONS[r[0]][0] for r in results}
+    caught_names = {r[1] for r in results if r[3] == "CAUGHT"}
+    stale = sorted(n for n in EXPECTED_SURVIVORS if n in ran and n in caught_names)
+
+    for name in stale:
+        print("  NO LONGER A NO-OP    %s" % name)
+        print("                       it was expected to survive because %s"
+              % EXPECTED_SURVIVORS[name])
 
     for index, name, breaks, _, detail in anchor:
         print("  ANCHOR   %d %s: %s" % (index, name, detail))
 
-    return 1 if (survived or anchor) else 0
+    if not unexpected and not anchor and not stale:
+        print()
+        print("Every mutation was caught, or survived for a reason this file records.")
+
+    return 1 if (unexpected or anchor or stale) else 0
 
 
 if __name__ == "__main__":
