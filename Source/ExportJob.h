@@ -20,13 +20,18 @@
 // The depth it writes at, whether the reduction to that depth is dithered, and
 // whether that dither has its noise shaped are all chosen, in Preferences.
 // What those choices mean, why only 16 bit is dithered, and why the quantiser
-// is in Dither.h rather than left to JUCE are all in that header. The shaping
-// is the one of the three that can be asked for and not got: its filter is
-// designed for a sample rate, so a device running at one with no design gets
-// flat dither instead, and getDither is what says which the file carries. The short version of the last one, because it is the
-// reason this file writes integers rather than floats: JUCE's
-// writeFromFloatArrays narrows with an arithmetic right shift, which is floor
-// division rather than rounding, and leaves half an LSB of DC in the file.
+// is in Dither.h rather than left to JUCE are all in that header. The short
+// version of the last one, because it is the reason this file writes integers
+// rather than floats: JUCE's writeFromFloatArrays narrows with an arithmetic
+// right shift, which is floor division rather than rounding, and leaves half
+// an LSB of DC in the file.
+//
+// The shaping is the one of the three choices that can be asked for and not
+// got. Its filter is designed for a sample rate, so a device running at one
+// with no design gets flat triangular dither instead. That is resolved once in
+// the constructor rather than at each use, and getDither and describeFormat
+// both read the resolved answer, so what the status line says is what the file
+// carries.
 class ExportJob : public juce::Thread
 {
 public:
