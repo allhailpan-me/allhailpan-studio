@@ -534,13 +534,19 @@ void checkIndicesOutOfRange()
 {
     std::printf ("an out of range channel index reports no signal and still clears\n");
 
+    // Two of these are the channel count exactly, which is the one index an
+    // off by one bound admits and the only one that distinguishes `<` from
+    // `<=`. The first version of this check tried 5 and 9 against a device
+    // with 2 channels, so both bounds could be loosened and nothing noticed.
     const struct { int out, in; const char* what; } cases[]
     {
-        {  5,  0, "output index past the end" },
-        {  0,  9, "input index past the end"  },
-        { -1,  0, "negative output index"     },
-        {  0, -1, "negative input index"      },
-        { -1, -1, "both negative"             }
+        {  2,  0, "output index exactly the channel count" },
+        {  0,  2, "input index exactly the channel count"  },
+        {  5,  0, "output index past the end"              },
+        {  0,  9, "input index past the end"               },
+        { -1,  0, "negative output index"                  },
+        {  0, -1, "negative input index"                   },
+        { -1, -1, "both negative"                          }
     };
 
     for (const auto& c : cases)
@@ -569,7 +575,7 @@ void checkIndicesOutOfRange()
         }
     }
 
-    std::printf ("  five out of range pairings, all no signal, all still counting time\n");
+    std::printf ("  seven out of range pairings including the count itself, all no signal\n");
 }
 
 //==============================================================================
@@ -710,19 +716,24 @@ void checkChannelPairing()
             device.outputNames.push_back ("Out " + std::to_string (i + 1));
         }
 
-        std::vector<int> active;
+        // The two directions get independently chosen sets, so that taking
+        // the names from one direction and the enabled set from the other is
+        // a mistake this can see. With one set for both it is invisible.
+        std::vector<int> activeIn, activeOut;
 
         for (int i = 0; i < count; ++i)
-            if (rng() % 2 == 0)
-                active.push_back (i);
+        {
+            if (rng() % 2 == 0) activeIn.push_back (i);
+            if (rng() % 2 == 0) activeOut.push_back (i);
+        }
 
         // A bit set past the end of the name array, which a backend that
         // enabled a channel it has no name for would produce. It must be
         // ignored rather than indexed.
         const bool stray = (rng() % 4) == 0;
 
-        device.activeInputs  = active;
-        device.activeOutputs = active;
+        device.activeInputs  = activeIn;
+        device.activeOutputs = activeOut;
 
         if (stray)
         {
@@ -732,6 +743,7 @@ void checkChannelPairing()
 
         for (bool input : { true, false })
         {
+            const auto& active = input ? activeIn : activeOut;
             const auto result = LatencyCalibration::activeChannels (device, input);
 
             if (result.size() != (int) active.size())
@@ -921,10 +933,16 @@ void checkStartingAgainDropsWhatWasLearned()
         return;
     }
 
-    // The cable is moved to another pair of sockets and shortened.
+    // The cable is moved to another pair of sockets, shortened, and turned
+    // down a long way. The level matters as much as the delay: the probe's
+    // input peak is taken and cleared by each read, so a measurement that was
+    // not emptied publishes the previous cable's loudness as the new cable's,
+    // and the panel decides "too hot" and "hearing something that is not the
+    // tone" from exactly that figure.
     rig.cableOut = 3;
     rig.cableIn  = 0;
     rig.cableDelay = 512;
+    rig.cableGain  = 0.02f;
     rig.played.clear();
     rig.position = 0;
 
@@ -936,7 +954,49 @@ void checkStartingAgainDropsWhatWasLearned()
         return;
     }
 
-    rig.run (0.8, 256);
+    // Every reading along the way, not just the one at the end. A demodulator
+    // that was not emptied still converges on the new cable eventually, so
+    // checking only the final answer cannot tell a measurement that was
+    // retaken from one that was carried over and then overtaken.
+    const long long total = (long long) (0.8 * rig.device.rate);
+    const auto before = rig.calibration.latest();
+    bool seenFirstPublish = false;
+
+    for (long long done = 0; done < total; done += 256)
+    {
+        rig.block (256);
+
+        const auto now = rig.calibration.latest();
+
+        if (now.status == LatencyProbe::Status::ok
+            && std::abs (now.roundTripSamples - 1024.0) < 1.0)
+        {
+            harness::fail ("after the cable moved to a 512 sample loop the measurement "
+                           "reported the previous cable's 1024 samples, so what the "
+                           "demodulator had learned was not dropped");
+            return;
+        }
+
+        if (! seenFirstPublish && differs (before, now))
+        {
+            seenFirstPublish = true;
+
+            // The new cable peaks around 0.006 and the old one around 0.145.
+            if (now.inputPeak > 0.05f)
+            {
+                harness::fail ("the first reading of the new cable reports a peak of "
+                               + std::to_string (now.inputPeak)
+                               + ", which is the previous cable's level and not this one's");
+                return;
+            }
+        }
+    }
+
+    if (! seenFirstPublish)
+    {
+        harness::fail ("nothing was published at all after the measurement was retaken");
+        return;
+    }
 
     const auto second = rig.calibration.latest();
 
@@ -1106,6 +1166,93 @@ void checkAnAbsurdRateDoesNotResolveEveryBlock()
 }
 
 //==============================================================================
+/** The clock counts samples and not blocks.
+
+    The panel waits a second on it before it stops saying "listening for the
+    signal coming back" and starts saying to check the cable, which is the only
+    actionable message of the two. A clock counting blocks runs a few hundred
+    times slow, so that advice never arrives, and the first version of this
+    file only asked whether the clock was moving at all.
+*/
+void checkTheClockCountsSamples()
+{
+    std::printf ("the elapsed clock counts samples at the device's rate\n");
+
+    for (double rate : { 44100.0, 48000.0, 96000.0 })
+        for (int block : { 64, 256, 512 })
+        {
+            Rig rig;
+            rig.device.rate = rate;
+            rig.calibration.start (0, 0);
+
+            const int blocks = 40;
+
+            for (int b = 0; b < blocks; ++b)
+                rig.block (block);
+
+            const double expected = (double) (blocks * block) / rate;
+            const double seen = rig.calibration.elapsedSeconds();
+
+            if (std::abs (seen - expected) > 1.0e-9)
+            {
+                harness::fail ("after " + std::to_string (blocks) + " blocks of "
+                               + std::to_string (block) + " at " + std::to_string ((int) rate)
+                               + " the clock reads " + std::to_string (seen)
+                               + " seconds where " + std::to_string (expected) + " elapsed");
+                return;
+            }
+        }
+
+    std::printf ("  three rates, three block sizes, exact to a part in a billion\n");
+}
+
+//==============================================================================
+/** The reading is published on the interval and not a block later.
+
+    Checked at a block size that divides the interval exactly, because that is
+    the only place a `>` in the place of a `>=` shows: everywhere else the
+    counter steps over the boundary rather than landing on it.
+*/
+void checkThePublishBoundary()
+{
+    std::printf ("the reading is published on the eighth of a second, not after it\n");
+
+    Rig rig;
+    rig.device.rate = 48000.0;      // an interval of exactly 6000 samples
+    rig.cableOut    = 0;
+    rig.cableIn     = 0;
+    rig.cableDelay  = 1024;
+
+    rig.calibration.start (0, 0);
+
+    const int block = 500;          // 12 of them are the interval exactly
+    const auto initial = rig.calibration.latest();
+
+    for (int b = 1; b <= 12; ++b)
+    {
+        rig.block (block);
+
+        const bool published = differs (initial, rig.calibration.latest());
+
+        if (published && b < 12)
+        {
+            harness::fail ("the reading was published after " + std::to_string (b * block)
+                           + " samples, before the interval of 6000");
+            return;
+        }
+
+        if (! published && b == 12)
+        {
+            harness::fail ("6000 samples have passed, which is the interval exactly, "
+                           "and nothing has been published");
+            return;
+        }
+    }
+
+    std::printf ("  nothing at 5500 samples, published at 6000\n");
+}
+
+//==============================================================================
 int main()
 {
     std::printf ("LatencyCalibration: the device side of the loopback measurement\n\n");
@@ -1119,6 +1266,8 @@ int main()
     checkOnlyTheChosenPairIsMeasured();
     checkPublishRate();
     checkAnAbsurdRateDoesNotResolveEveryBlock();
+    checkTheClockCountsSamples();
+    checkThePublishBoundary();
     checkARestartDropsTheReading();
     checkStartingAgainDropsWhatWasLearned();
     checkLifecycle();
