@@ -124,9 +124,15 @@ public:
     }
 
     /** How long the measurement has been going, which the panel needs to tell
-        "no cable" from "not settled yet". Approximate on purpose: it is
-        counted in whole blocks on the audio thread and read without
-        synchronising, because nothing is decided from it. */
+        "no cable" from "not settled yet".
+
+        Approximate on purpose: it is counted in whole blocks on the audio
+        thread and read without synchronising. What is decided from it is
+        which of two messages to show once a second has passed, in
+        `AudioSettingsPanel::measurementText` and twice over, and a block of
+        error either way cannot change that answer. An earlier version of this
+        comment said nothing was decided from it, which was never true.
+    */
     double elapsedSeconds() const noexcept
     {
         const double rate = sampleRate.load (std::memory_order_relaxed);
@@ -186,15 +192,35 @@ private:
         sampleRate.store (rate, std::memory_order_relaxed);
         elapsed.store (0, std::memory_order_relaxed);
 
+        // The reading goes with the demodulator, which is about to be
+        // emptied. A device closing and reopening is how a sample rate or a
+        // buffer size change arrives, and a figure measured through the
+        // previous configuration is not a figure about this one. Left behind,
+        // the clock says the measurement has only just begun while `latest()`
+        // hands the panel a settled number to write down, and those two
+        // cannot both be true. `start` clears it for the same reason.
+        published.store (LatencyProbe::pack ({}), std::memory_order_relaxed);
+
         probe.reset (rate);
         sinceResolve = 0;
 
         // The resolve interval, in samples: eight times a second, which is
         // often enough that the panel reads as live and rare enough that
-        // thirteen arctangents on the audio thread do not matter. Never zero,
-        // because a device can report no rate at all and a zero interval
-        // would resolve every sample.
-        resolveInterval = rate > 0.0 ? (int) (rate / 8.0) : 1 << 20;
+        // thirteen arctangents on the audio thread do not matter.
+        //
+        // The bound is `rate >= 8.0` rather than `rate > 0.0` because the
+        // property wanted here is that the interval is never zero, and the
+        // division does not give it: any rate under 8 truncates to zero, the
+        // same as a device reporting no rate at all. A zero interval resolves
+        // on every block, the test being outside the sample loop, and `read()`
+        // takes and clears the input peak, so the clipping guard would be
+        // deciding from one block of audio instead of an eighth of a second.
+        // Nothing a real device reports lands under 8 Hz, so this costs
+        // nothing; it is here so the guarantee holds rather than nearly
+        // holds. An earlier version said "never zero" above an expression
+        // that was zero for any rate in between, and said a zero interval
+        // would resolve every sample rather than every block.
+        resolveInterval = rate >= 8.0 ? (int) (rate / 8.0) : 1 << 20;
     }
 
     void audioDeviceStopped() override
