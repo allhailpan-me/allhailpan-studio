@@ -7,6 +7,36 @@ Newest first.
 
 ---
 
+## 2026-12-02: the device side of the loopback measurement, which nothing tests
+
+`Source/LatencyCalibration.h`, 265 lines with no test at all. Picked because
+PR #78's own audit said where the risk was and then left it there: "both
+serious ones were in the JUCE side, which is the part nothing tests". That is
+this file. Everything it claims about itself is a comment and nothing in the
+tree reproduces any of it.
+
+What it decides is the round trip figure, which `RecordAlign.h` turns into the
+place every recorded take is written down. A wrong figure here is not an error,
+it is every take sitting a few milliseconds from where it was played, which is
+the fault CLAUDE.md says this calculation is least able to announce.
+
+The claims to pin, each of which is a comment today:
+
+- Every output channel is cleared, not just the one the probe plays down. A
+  second callback on an `AudioDeviceManager` is handed a scratch buffer that
+  nothing cleared, so a channel left alone is stale audio summed into the mix
+  at full scale.
+- The `numSamples <= 0` guard runs before the clear. An audit moved it there
+  once, because a block length of -4 was a memset of eighteen exabytes, and
+  nothing would notice it moving back.
+- The channel pairing is the active channels compacted in ascending order,
+  which is what makes the name somebody picks the channel that gets measured.
+- The resolve interval is never zero when the device reports no rate.
+
+Status: in progress.
+
+---
+
 ## 2026-11-28: the send tap, the cut it meets twice, and the button that said the opposite
 
 ### What is being looked at
