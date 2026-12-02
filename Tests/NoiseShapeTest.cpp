@@ -11,13 +11,14 @@
 // Every one of the following produces a filter that runs, shapes, and is
 // wrong:
 //
-//   * The whole coefficient vector negated. Still monic, still minimum phase,
-//     still a zero log integral: every structural property below holds. It
-//     boosts noise into the band the ear hears best by 5.4 dB, and the only
-//     check that sees it is the gain at DC. That is measured here on the
-//     published five tap set, with the flipped copy shown to pass the
-//     structural checks, so the reason this file asserts a sign is in the file
-//     rather than only in a comment.
+//   * The whole coefficient vector negated. It boosts noise into the band the
+//     ear hears best by 5.4 dB, and it keeps the filter monic and keeps its
+//     unweighted penalty to the last bit. It does NOT keep minimum phase, and
+//     that was measured rather than assumed: the brief this file was written
+//     from said the flipped filter keeps a zero log integral so that only the
+//     gain at DC could see it, and the flipped sets measure +9.4 to +12.9 dB.
+//     So two checks see it, and both are kept, because a positive log integral
+//     says only that something is wrong where a lift at DC says what.
 //   * A design truncated from a cepstral factorisation, which can push zeros
 //     outside the unit circle. The filter still high passes, and the log
 //     integral goes positive, which is the theorem saying the filter is
@@ -433,11 +434,28 @@ int main()
                "a designed rate should pick its own entry");
     }
 
-    // Inside the window, and picking the nearer of two overlapping ones.
+    // Inside one window.
     check (entryFor (45000.0) != nullptr && entryFor (45000.0)->rate == 44100.0,
-           "45 kHz is nearer 44.1 than 48");
+           "45 kHz should take the 44.1 design");
     check (entryFor (46500.0) != nullptr && entryFor (46500.0)->rate == 48000.0,
-           "46.5 kHz is nearer 48 than 44.1");
+           "46.5 kHz should take the 48 design");
+
+    // Inside both, which is the only place the nearest wins rather than the
+    // first. Neither rate above is in an overlap: 44.1's window ends at 46305
+    // and 48's begins at 45600, so 45000 and 46500 each qualify at exactly one
+    // entry and the tie break is never exercised by them. An audit found that
+    // out by replacing "nearest" with "first match" and watching both tests
+    // pass, which is the comment this replaces claiming a property its inputs
+    // could not see.
+    //
+    // 46100 is in both, and the nearer is 48000 at 1900 Hz against 44100 at
+    // 2000. The table is in ascending order, so a first match wins
+    // implementation answers 44100 here and nothing else in either test file
+    // would notice.
+    check (entryFor (46100.0) != nullptr && entryFor (46100.0)->rate == 48000.0,
+           "a rate inside two windows should take the nearer design");
+    check (entryFor (184700.0) != nullptr && entryFor (184700.0)->rate == 192000.0,
+           "and the same at the top of the table");
 
     // The outside edges of the table, which is the only place the tolerance
     // being five per cent of the designed rate rather than of the running one

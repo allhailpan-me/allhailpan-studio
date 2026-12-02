@@ -59,9 +59,11 @@ public:
 
     Dither::Depth getDepth() const noexcept  { return bitDepth; }
 
-    /** The dither actually used, which is not always the one asked for: the
-        policy in Dither.h turns it off above 16 bit. Reported rather than
-        recomputed by the caller, so what the status line says is what the
+    /** The dither actually used, which is not always the one asked for, and
+        there are two reasons for that rather than one: the policy in Dither.h
+        turns dither off above 16 bit, and it turns the shaping back into flat
+        dither at a sample rate NoiseShape.h has no design for. Reported rather
+        than recomputed by the caller, so what the status line says is what the
         file got. */
     Dither::Mode  getDither() const noexcept { return ditherMode; }
 

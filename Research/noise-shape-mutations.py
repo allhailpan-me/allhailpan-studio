@@ -18,13 +18,21 @@ checks are weaker than they look, and the other way round means the measurement
 is.
 
 Why it matters more than usual here. **Nothing in this feature can announce
-that it is wrong.** A shaper with the wrong sign still runs, is still monic,
-is still minimum phase and still has a zero log integral: every structural
-property this file could check holds, and the only thing that sees it is the
-gain at DC, where it pushes noise into the band the ear hears best. CLAUDE.md
-calls that shape of fault "a number that is present, plausible, and wrong", and
-notes that the true peak meter shipped with exactly it. The whole reason the
-coefficients are a table checked against its own designer is this hazard.
+that it is wrong.** A shaper with the wrong sign still runs, is still monic and
+has the same unweighted noise penalty to the last bit, and it pushes noise into
+the band the ear hears best instead of out of it. CLAUDE.md calls that shape of
+fault "a number that is present, plausible, and wrong", and notes that the true
+peak meter shipped with exactly it. The whole reason the coefficients are a
+table checked against its own designer is this hazard.
+
+One correction to the version of that argument this file was written with, since
+it is the kind of thing a harness is for. The claim was that a sign flip keeps
+minimum phase and a zero log integral too, so that nothing structural could see
+it. Measured, it does not: the flipped sets read +9.4 to +12.9 dB of log
+integral where a correct one reads zero, so NoiseShapeTest's structural check
+sees a sign flip as well as its gain at DC does. Which of the two notices is
+exactly what this harness reports, so the mutations below are the way that
+claim got checked rather than repeated.
 
 The broken copies are compiled WITH THE SANITIZERS, with exactly the flags
 Tests/run.sh uses. That is not a detail. CLAUDE.md records that four deliberate
@@ -118,8 +126,30 @@ MUTATIONS = [
     ('clamp removed',
      'a caller feeding back a clipped code can drive the correction to the rail',
      'NoiseShape.h',
-     '                history[0] = std::clamp (error, -largestError, largestError);',
+     '''                history[0] = std::isfinite (error)
+                                 ? std::clamp (error, -largestError, largestError)
+                                 : 0.0;''',
      '                history[0] = error;'),
+
+    # The guard this mutation removes was added after an audit pointed out that
+    # std::clamp hands a NaN straight back, both of its comparisons being
+    # false, so the one value a caller could pass that the clamp did not bound
+    # was the one with no sign to bound it towards. Unreachable from the
+    # quantiser, which cannot produce one; reachable from a caller, which is
+    # who the clamp is for.
+    ('NaN guard removed',
+     'a NaN from a caller becomes sticky and every correction after it is a NaN',
+     'NoiseShape.h',
+     '''                history[0] = std::isfinite (error)
+                                 ? std::clamp (error, -largestError, largestError)
+                                 : 0.0;''',
+     '                history[0] = std::clamp (error, -largestError, largestError);'),
+
+    ('NaN read as the limit rather than as nothing',
+     'a NaN gets a sign it does not have',
+     'NoiseShape.h',
+     '                                 : 0.0;',
+     '                                 : largestError;'),
 
     # ---- the weighting --------------------------------------------------
     ('weighting read as amplitude not power',

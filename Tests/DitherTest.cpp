@@ -38,11 +38,12 @@
 // The shaped mode adds a loop around that quantiser, and its own list of ways
 // to be plausibly wrong is longer rather than shorter:
 //
-//   * The error fed back with the wrong sign, which is NoiseShape.h's own
-//     warning about the one mistake in there that nothing structural would
-//     catch. The filter is still monic, still minimum phase, still has a zero
-//     log integral, and it pushes noise into the band the ear hears best
-//     instead of out of it. Only a gain at direct current sees it.
+//   * The error fed back with the wrong sign, which pushes noise into the band
+//     the ear hears best instead of out of it. The filter is still monic and
+//     its unweighted penalty is unchanged to the last bit. It is not still
+//     minimum phase, which NoiseShapeTest measures: the flipped sets read +9.4
+//     to +12.9 dB of log integral where a correct one reads zero. From here
+//     the gain at direct current is what sees it.
 //   * The dither left outside the loop, which is a published alternative
 //     rather than a slip: Zoelzer prints both forms side by side. It gives
 //     almost the same spectrum and almost the same total power, and it
@@ -339,20 +340,26 @@ int main()
                     "an unrecognised index should reach depthAt's default, "
                     "which has to be the default depth");
 
-    // The gap this comment used to record has closed, and the way it closed is
-    // worth keeping. It said the bound in modeFromStored was unobservable from
-    // outside while there were exactly two modes and the default was the
-    // second of them, because an out of range id falling through the guard
-    // would land on the ternary's else branch, which was the default anyway.
-    // It named the day a third mode arrives as the day that stops being true,
-    // and it was right to: the shaped mode is that third mode. Its arrival
-    // turned the ternary into modeAt, whose own default answers with the
-    // default mode, so the bound is observable in exactly the way the depth
-    // side's already was and no further.
+    // A known gap, still open, written down so it cannot quietly become a lie.
     //
-    // So the check is now the depth side's check, for the same reason given
-    // there: a function that is only right by virtue of another function's
-    // default is a trap for whoever edits the other function.
+    // It used to say the bound in modeFromStored was unobservable from outside
+    // while there were exactly two modes and the default was the second of
+    // them, because an out of range id falling through the guard would land on
+    // the ternary's else branch, which was the default anyway, and that the day
+    // a third mode arrived was the day it would stop being true. **The third
+    // mode has arrived and it is still not true**, which is worth more than the
+    // prediction was: the ternary became modeAt, modeAt has its own default
+    // answering with the default mode, so removing modeFromStored's range
+    // guard altogether is still a genuine no-op and an audit confirmed it by
+    // doing exactly that and watching this file and PreferencesTest both pass.
+    // The first draft of this comment claimed the gap had closed. It had not;
+    // it had moved one function along, which is precisely what the depth side
+    // already records about depthFromStored.
+    //
+    // So the check is the depth side's check, for the reason given there: a
+    // function that is only right by virtue of another function's default is a
+    // trap for whoever edits the other function, and this is what fails on the
+    // day somebody gives modeAt a different default.
     for (int stored : { -1000, -1, numModes, 99999 })
         checkExact (modeToStored (modeAt (stored)), modeToStored (defaultMode),
                     "an unrecognised index should reach modeAt's default, "
@@ -1570,7 +1577,8 @@ int main()
     //     bottom of the band and 143 where it expects 423 at the top.
     //   * The error fed back with the wrong sign, which gives |NTF(f)|^2 with
     //     the coefficients negated: 1.7 dB up at the bottom of the band rather
-    //     than 2.3 dB down, and still monic, still minimum phase.
+    //     than 2.3 dB down. Still monic, and not still minimum phase, which is
+    //     NoiseShapeTest's to see rather than this measurement's.
     //   * The history shifted the wrong way or not at all, which gives a
     //     different transfer function out of the same coefficients.
     //
@@ -2214,15 +2222,30 @@ int main()
     //
     // The decision in NoiseShape.h is to feed back the quantiser's own error
     // rather than the written code's, so clipping behaves exactly as it did
-    // before the shaper existed. The alternative is to tell the loop a sample
-    // was clipped and let it try to make up for it, and at 16 bit a clipped
-    // sample's error is thousands of steps, which through coefficients whose
-    // magnitudes sum to eleven moves the next sample by tens of thousands and
-    // clips it in turn: a passage above full scale stops being clipped and
-    // becomes a square wave at the rail, and it does not stop when the music
-    // comes back down.
+    // before the shaper existed, and the error stays bounded by a property of
+    // the structure rather than by a constant.
     //
-    // So three things, in the order they would go wrong.
+    // **What the rejected alternative actually does was measured, and it is
+    // not what the first draft of this comment said.** That draft said a
+    // clipped sample's error of thousands of steps, through coefficients whose
+    // magnitudes sum to 10.9, would move the next sample by tens of thousands
+    // and clip it in turn, so that a passage above full scale would become a
+    // square wave at the rail and stay one. An audit built it both ways and
+    // measured the loop self limiting: as the correction grows the clipped
+    // error grows the other way, and `accept`'s clamp holds the correction
+    // under 16.4 steps in any case, so the codes sit at the rail exactly as
+    // they do here and recovery takes under nine samples either way.
+    //
+    // That has a consequence for the three checks below on where the codes
+    // sit, and it is worth being plain about it rather than leaving them
+    // looking stronger than they are: at 0.3 of full scale the input is 22937
+    // steps from the rail and no version of this loop can reach it, so those
+    // three cannot fail under the design they were written to exclude. They
+    // are kept as cheap invariants. **The one that distinguishes the two
+    // designs is the spread of the correction while codes are pinned**, which
+    // reads 2.21 here against 0.08 for the alternative, because the
+    // alternative saturates its history against the clamp and stops moving.
+    // That is the check with something to say.
     {
         const double scale = scaleFor (Depth::int16);
         const double rate  = 44100.0;
@@ -2366,6 +2389,31 @@ int main()
             check (std::abs (s.correction()) <= bound,
                    "an absurd error should not drive the correction past the bound: "
                        + std::to_string (absurd));
+        }
+
+        // The value that defeated the clamp, which an audit found and which
+        // the list above had left out. std::clamp hands a NaN straight back,
+        // because both of its comparisons are false, so the one thing a caller
+        // can pass that the clamp would not bound was the one thing with no
+        // sign to bound it towards. It reads as nothing now, and the check is
+        // that it does not become sticky: a NaN in the history would make
+        // every correction after it a NaN, then the rounded value, and the
+        // cast of that to an integer is undefined rather than merely wrong,
+        // which this file's own header already records about float casts and
+        // the sanitizers.
+        for (double notANumber : { std::numeric_limits<double>::quiet_NaN(),
+                                   -std::numeric_limits<double>::quiet_NaN() })
+        {
+            NoiseShape::Shaper s (filter);
+            s.accept (notANumber);
+
+            checkExact (s.correction(), 0.0, "a NaN error should read as nothing");
+
+            s.accept (0.5);
+            s.accept (-0.25);
+
+            check (std::isfinite (s.correction()),
+                   "and should not make every correction after it a NaN");
         }
 
         // An error inside the limit passes through untouched, which is what

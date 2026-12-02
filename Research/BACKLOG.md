@@ -238,13 +238,26 @@ e_n = y_n - d_n                  the quantisation error plus the dither
 NTF(z) = 1 - (c_0 z^-1 + c_1 z^-2 + ... )
 ```
 
-**The sign is the one mistake that nothing structural catches**, which is why
-it is written out above and asserted in the test. Under the convention here the
-five tap set is -16.6 dB at DC and +19.4 dB at Nyquist, which is the point of
-the exercise. Flip the sign and it is **+5.4 dB at DC**, boosting noise into
-the ear's most sensitive band, and it is still monic, still minimum phase, and
-still has a zero log integral: every structural check passes. Only the gain at
-DC sees it.
+**The sign is the mistake worth writing out**, which is why it is above and
+asserted in the test. Under the convention here the five tap set is -16.6 dB at
+DC and +19.4 dB at Nyquist, which is the point of the exercise. Flip the sign
+and it is **+5.4 dB at DC**, boosting noise into the ear's most sensitive band.
+
+The research's claim about what a flip survives was that it stays monic, stays
+minimum phase and keeps a zero log integral, so that nothing structural could
+see it and only the gain at DC could. **Half of that is wrong, and the test
+caught it rather than anybody reasoning it out.** Negating keeps monic and keeps
+the unweighted penalty to the last bit, both being about magnitudes. It loses
+minimum phase: the flipped five tap set reads +9.62 dB of log integral and the
+designed ninth order sets +9.43 and +12.92, which is Jensen's theorem reporting
+zeros outside the unit circle, and the inverse filter diverges rather than
+decaying. So the log integral is a stronger check than it was sold as, and both
+are kept, because a reading of +9 dB says only that something is wrong where a
+lift at DC says what.
+
+Recorded in those terms because it is the shape this file keeps meeting from the
+other side: a claim about what a check cannot see is the argument somebody would
+later use for deleting that check.
 
 **The constraint that makes a design possible at all.** For `NTF = 1 - H(z)`
 with `H` strictly causal and stable, so that `NTF` is monic, Jensen's theorem
@@ -286,8 +299,17 @@ which is this job exactly, and it is the only candidate whose numbers were
 obtainable from the issuing body.
 
 **The order is nine.** That is where the industry stopped (Waves L2 and POW-r 3
-are both ninth order) and it is where the measurement stops improving: order 16
-and 32 buy under 0.2 dB more.
+are both ninth order) and it is where the measurement stops improving: order 32
+buys at most 0.236 dB more, for three and a half times the arithmetic.
+
+The order sweep also found a second reason nobody was looking for. **At 44.1 and
+48 kHz the optimum under this weighting starts lifting DC once the order passes
+nine**: 44.1 kHz reads 2.25 dB down at nine, 0.36 down at twelve, and 1.35 and
+6.08 up at sixteen and thirty two. It is the design doing as it is told, since
+468 calls 31.5 Hz 29.9 dB less audible than 1 kHz, so a filter with taps to
+spare buys midrange quiet by putting noise down there. Every shipped design cuts
+at DC and the margin at 44.1 kHz is only those 2.25 dB, so the test asserts it
+where somebody raising the order will meet it.
 
 ### The five departures from the sources, each with its reason
 
@@ -302,16 +324,26 @@ and 32 buy under 0.2 dB more.
   optimal for a low level audibility curve, so measuring them against 468
   understates them and measuring this one against theirs would understate it.
   Neither reading is the other's correction.
-- **Holding the weighting flat outside its defined range, and flooring it at
-  -60 dB, are this project's choices and not the ITU's.** 468 is defined from
-  31.5 Hz to 31.5 kHz, and at 96 or 192 kHz most of the band is outside it.
-  The bound is an arithmetic over geometric mean, so a weighting extrapolated
-  towards zero gives an unbounded and meaningless answer: extrapolating at the
-  curve's own terminal slope produced a "bound" of 53 dB at 192 kHz, which is
-  pure artefact. Held flat it is 33 dB. **Where the curve is held and where it
-  is floored is the single most consequential free parameter in the design and
-  no source specifies it**, so both are named at the table, both are tested,
-  and the probe sweeps them.
+- **Holding the weighting flat outside its defined range is this project's
+  choice and not the ITU's.** 468 is defined from 31.5 Hz to 31.5 kHz, and at
+  96 or 192 kHz most of the band is outside it. The bound is an arithmetic over
+  geometric mean, so a weighting extrapolated towards zero gives an unbounded
+  and meaningless answer: continued at the curve's own terminal slope it
+  produces a "bound" of 53.06 dB at 192 kHz against 33.09 held flat, which is
+  an artefact of the extrapolation rather than a property of hearing. Flat is
+  also the conservative direction, crediting the design with less inaudible
+  space than it has. **How the curve is extended past its table is the single
+  most consequential free parameter in the design and no source specifies it**,
+  so it is named at the table, it is tested, and the probe prints both.
+
+  The research recommended a -60 dB floor as well, and **there is no floor
+  constant: the hold is the floor.** With the curve held flat its lowest value
+  is its own endpoint of -42.7 dB, so a -60 dB floor can never be reached and
+  would be a constant that looks load bearing and does nothing. The draft of
+  this entry described one anyway, and said it was tested and swept, which an
+  audit caught: two parameters where there is one, and the second of them
+  imaginary. One documented choice is worth more than two, one of which is
+  there to be wrong.
 - **The coefficients are a shipped table, not computed at export time**, and
   this is the one place the research's recommendation was followed over the
   instinct. `Dither.h` claims that two exports of an unchanged mix are the same
@@ -404,6 +436,151 @@ and 32 buy under 0.2 dB more.
 - **ISO 226:2003's equations**, which were garbled in the preview and which one
   published critique says carry a misprinted constant. Table 1 was obtained and
   is cited as the alternative weighting.
+
+### What is in the tree
+
+- `Source/NoiseShape.h`, no JUCE: ITU-R BS.468-4's table, the weighting read
+  off it, the autocorrelation of that weighting integrated directly rather than
+  through a transform, Levinson-Durbin over it, the Gerzon-Craven bound, the
+  six shipped designs, the rate lookup, and the loop's own state.
+- `Tests/NoiseShapeTest.cpp`: the weighting, the designer, the table against
+  the designer, the lookup, and the shaper's arithmetic against a convolution
+  computed in the test.
+- `Tests/DitherTest.cpp`: the quantiser and the loop, including the error
+  spectrum measured against `(q^2 / 4) |NTF|^2` band by band, which is the only
+  check that can tell error feedback from a filter applied to the dither alone.
+- `Tests/NoiseShapeProbe.cpp`, not run by the suite: the order sweep, the gain
+  at DC by order, the cross rate matrix, the two ways of extending the
+  weighting, the grid convergence, the shipped designs' response across the
+  band, and the published sets measured.
+- `Source/Dither.h`, `Source/ExportJob.h`, `Source/Preferences.h` and
+  `Source/PreferencesWindow.h`: the third mode, the policy, and the words.
+- `Research/noise-shape-mutations.py`: 36 deliberate mistakes, each run against
+  both tests.
+
+### Mutation testing, and the thing running it against both tests found
+
+Every mutation is run against `NoiseShapeTest` and `DitherTest` rather than
+against the one that owns the header, because the two overlap on purpose: the
+designer's properties and the measured spectrum see different mistakes, and
+which of them notices says which half is weaker than it looks.
+
+Three passes in all, by three different readers, which is worth recording
+because they did not overlap as much as expected. The `test-author` agent ran 33
+against the loop, 32 caught. The `auditor` ran 9 of its own, 8 caught, and the
+one that survived was a real gap rather than a no-op. The harness in the tree
+runs 36.
+
+What the survivors were, since they are the useful part:
+
+- **`accept`'s order zero guard removed** is a genuine no-op. With an order of
+  zero the write lands in the first element of a 32 element array that nothing
+  reads, which `Dither.h`'s own comment already calls "a store into an array
+  nothing reads". Confirmed under the sanitizers and `_GLIBCXX_ASSERTIONS`,
+  which is the combination `CLAUDE.md` warns about for exactly this class.
+- **The autocorrelation left unnormalised** is also a no-op, and for a reason
+  worth knowing rather than a shrug: Levinson-Durbin is scale invariant, and so
+  is the gain, which is a ratio to `r[0]`. Dividing by the point count makes the
+  numbers readable and changes no answer.
+- **The acceptance window measured against the running rate rather than the
+  designed one** survived the first pass and was a real gap. The two forms
+  differ only in a sliver a quarter of a per cent wide at each edge of each
+  window, and none of the rates being tested fell in one. Fixed by asserting
+  both outside edges of the table.
+- **The nearest of two overlapping windows** survived the auditor's pass, and
+  the comment above the check claimed exactly the property the check could not
+  see: 45000 and 46500 each qualify at one entry only, so the tie break was
+  never exercised. 46100 is in both windows and is nearer 48000, and the table
+  is in ascending order, so a first match wins implementation now fails.
+
+### What the audit found, which was again mostly in the sentences
+
+Thirteen findings. The design survived: the auditor verified the sign
+convention end to end, the bound, all 21 rows of the weighting against its own
+copy of the recommendation, the wiring, the stored index, the rate edge cases,
+and that nothing new touches the audio thread or the two paths. What it found
+was a defect in the interface, a broken measurement record, and nine numbers or
+claims that the repository's own code contradicts when you run it.
+
+The two that were faults rather than wording:
+
+- **None of the new text in the preferences note would have been visible.** The
+  note went from 539 characters to 1051 in a box that was never resized, and
+  worse than that: a `juce::Label` fits text to its bounds, so a note slightly
+  too long is squashed and looks wrong, but `drawFittedText` has a separate
+  branch for text containing a newline, taken before any of the fitting, which
+  word wraps and lets the bounds clip the remainder. The draft had a blank line
+  in it. So everything from the second paragraph on was drawn outside the label
+  and silently lost, including the only place the interface says the shaping
+  needs a filter for the sample rate. The newline is gone, the box is 170 high
+  rather than 104, and the reason is written at the layout.
+- **`Tests/DitherProbe.cpp` had stopped compiling** when the quantiser took a
+  sample rate, and nothing would ever have said so: `run.sh` deliberately does
+  not run a probe and nothing else builds one. What was lost is the measurement
+  record behind every figure in `Dither.h`'s own header, in the feature whose
+  header is about numbers nothing can recheck. Fixed, and the probe now says at
+  the top that it broke and why, because the gap that let it break is still
+  there: **nothing in CI compiles a probe.** Worth a later night, with the
+  caveat that `WarpStretcherProbe.cpp` needs Rubber Band and so a blanket
+  compile check would be red from the first day.
+
+The rest were numbers, and they are the same shape every time: a figure
+measured in one configuration and written down as a general property. "Around
+13 dB" for the unweighted penalty, which runs 8.7 to 17.5 across the six
+designs. "Roughly 9 to 11 dB" of gain, which runs 8.8 to 32.8. "About 18 steps"
+of excursion, which runs 9.2 to 26.0. "Nineteen twentieths" of the band above
+20 kHz at 192 kHz, which is four fifths. Coefficient magnitudes summing "to
+about twelve", which sum to 10.9. A grid convergence figure quoted two decades
+looser than the measurement. And **the order 32 figure that the commit message
+said had been corrected and had not**, because the edit that was meant to fix
+it matched nothing and the script reported success anyway: the lesson there is
+the one `CLAUDE.md` keeps teaching from the other direction, which is that an
+edit nobody verified is not an edit.
+
+Two claims were argued rather than mis-stated, and both were weakened:
+
+- **The square wave at the rail does not happen.** The argument for feeding
+  back the quantiser's own error said that the alternative would re-clip every
+  sample and sit at the rail. The auditor built it both ways and measured the
+  loop self limiting: as the correction grows the clipped error grows the other
+  way, and the clamp holds it under 16.4 steps regardless. What the alternative
+  really does is saturate the history and stop it moving, 0.08 of correction
+  spread against 2.23. The decision is still right, on the bound and on
+  matching the references; the reason was dramatised, and three of the four
+  checks dressed as its guard cannot fail at the level they test. They are
+  labelled as invariants now and the one that distinguishes the designs is
+  named.
+- **`Dither.h`'s bit identity claim no longer covered its own arithmetic.** The
+  shaped correction is a sum of nine products, which GCC and Clang both
+  contract into fused multiply-adds by default, and the macOS build is a
+  universal binary whose two slices therefore disagree. Measured at 7.3e-12 of
+  divergence at 44.1 kHz, which is about one chance in five hundred of a single
+  differing code over an hour long export, and the loop reconverges within a
+  couple of hundred samples because the error is bounded and the filter is
+  minimum phase. Said rather than fixed: the fix is a compiler flag on one
+  translation unit and the claim is not what the shaping is for. The two older
+  modes are exact and unaffected.
+
+And one of the findings was a claim this file had made about itself: the draft
+said the recorded gap in `modeFromStored` had closed because a third mode had
+arrived, which is what the old comment predicted would close it. The audit
+removed the range guard and watched both tests pass. **The gap did not close; it
+moved one function along**, to `modeAt`'s own default, which is exactly what the
+depth side already records about `depthFromStored`. It is recorded as still open
+rather than as closed.
+
+### What is deliberately not built
+
+- **No loudness normalisation on export**, which is still first in the queue and
+  still held by `MainComponent.cpp`. It would sit naturally beside this.
+- **No shaping above 16 bit**, which matches the field.
+- **No second shaping amount.** The references ship three graded ones; the
+  argument against is in the rejected list above.
+- **No auto-blank**, for the reason in the rejected list: a dither that stops is
+  signal dependent noise, which is what dither exists to remove.
+- **No probe compiled by CI**, which is the gap that let `DitherProbe.cpp` break
+  unnoticed. Named above rather than fixed here, because `run.sh` belongs to
+  nobody tonight and one of the ten probes cannot build in the sandbox at all.
 
 ## 2026-11-28: how an audio clip is read, which was the cheapest interpolator there is
 
