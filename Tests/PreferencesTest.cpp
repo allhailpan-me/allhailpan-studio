@@ -254,6 +254,12 @@ static void theExportDepthIsTheOneThatWasChosen()
 
     check (Prefs::exportDitherFor (1) == Dither::Mode::none,       "the first dither entry is not off");
     check (Prefs::exportDitherFor (2) == Dither::Mode::triangular, "the second dither entry is not triangular");
+    // Third, and third is the whole point of it: the shaped mode was appended
+    // rather than inserted so that every settings file written before it
+    // existed keeps its meaning. Pinned here by name alongside the other two
+    // so that the next entry is appended as well, because the position is
+    // what a settings file holds and the name is what the menu shows.
+    check (Prefs::exportDitherFor (3) == Dither::Mode::shaped,     "the third dither entry is not noise shaped");
 
     // The fallback is what somebody who has never opened the Export tab
     // gets, and it has to be the 24 bit the studio wrote before there was a

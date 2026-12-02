@@ -437,6 +437,24 @@ int main()
         checkExact ((double) (int) resolve (d, Mode::shaped, 44100.0),
                     (double) (int) (d == Depth::int16 ? Mode::shaped : Mode::none),
                     std::string ("only 16 bit should be shaped, and ") + name (d) + " disagrees");
+
+        // **And the two halves composed**, which neither of the checks above
+        // nor anything in the rate section below asks for: a depth that must
+        // not be dithered, at a rate that has no design, with shaping
+        // selected. The answer has to be the depth policy's, because the rate
+        // policy is only ever a fallback from shaping to flat dither and has
+        // no business turning dither on for a depth that must not have it.
+        //
+        // This is here because the obvious way to write `resolve` gets it
+        // wrong and nothing else notices. Guarding on `asked` rather than on
+        // the depth resolved answer sends a 24 bit export at 64 kHz to
+        // triangular, and then `describeFormat` prints "24 bit, triangular
+        // dither" over a file the policy says must not be dithered. It is one
+        // word different in the source, it survived the whole suite, and an
+        // audit found it rather than a test.
+        checkExact ((double) (int) resolve (d, Mode::shaped, 64000.0),
+                    (double) (int) (d == Depth::int16 ? Mode::triangular : Mode::none),
+                    std::string ("an undesigned rate may not dither ") + name (d));
     }
 
     // =====================================================================
@@ -571,6 +589,25 @@ int main()
            std::string ("the dithered mode should name its density: ") + name (Mode::triangular));
     check (std::string (name (Mode::none)).find ("triangular") == std::string::npos,
            std::string ("the undithered mode should not name a density: ") + name (Mode::none));
+
+    // The shaped mode has to say that it is shaped, and the flat one has to
+    // not. Asserted as the property rather than against the literal string so
+    // that the wording can be improved without failing, and asserted at all
+    // because nothing did: returning "triangular dither" from the shaped arm
+    // survived the whole suite, and it is not a cosmetic fault. The
+    // preferences menu is built by looping `name (modeFromStored (i))`, so it
+    // would offer two entries reading "triangular dither" and no way to tell
+    // which was which, and `ExportJob::describeFormat` would report a shaped
+    // file as triangular in the status bar, in every progress tick and in the
+    // completion message. Both that header and this one say in as many words
+    // that what the status line says is what the file carries, and this is the
+    // check that holds them to it.
+    check (std::string (name (Mode::shaped)).find ("shap") != std::string::npos,
+           std::string ("the shaped mode should say it is shaped: ") + name (Mode::shaped));
+    check (std::string (name (Mode::triangular)).find ("shap") == std::string::npos,
+           std::string ("the flat mode should not claim shaping: ") + name (Mode::triangular));
+    check (std::string (name (Mode::none)).find ("shap") == std::string::npos,
+           std::string ("the undithered mode should not claim shaping: ") + name (Mode::none));
 
     // Every entry the enum has must be reachable from some stored id, which
     // is a different claim from the round trips above and from the out of

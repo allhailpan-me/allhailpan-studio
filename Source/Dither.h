@@ -574,25 +574,42 @@ namespace Dither
         // the same file, which is the only way to tell a change in the mix
         // from a change in the noise.
         //
-        // **The shaped mode holds that claim one step less firmly, and the
-        // difference is in the build rather than in the arithmetic.** Its
-        // correction is a sum of nine products, which a compiler is permitted
-        // to contract into fused multiply-adds, and both GCC and Clang do by
-        // default. The macOS build is a universal binary, so its two slices
-        // disagree: the arm64 one fuses and the x86_64 one does not. An audit
-        // measured what that is worth by running the loop both ways over
-        // twenty million samples a rate: the correction diverges by at most
-        // 7.3e-12 at 44.1 kHz and 1.6e-10 at 192 kHz, which puts a differing
-        // written code at roughly one sample in 1e12, or about one chance in
-        // five hundred over an hour long stereo export. When one does differ
-        // the loop reconverges within a couple of hundred samples rather than
-        // diverging, because the fed back error is bounded and the filter is
+        // **Those three reasons were exhaustive before the shaper existed and
+        // are not any more, which is said here rather than left for somebody
+        // to find.** `shaper.correction()` is a nine term dot product in
+        // double. It is not exact, and a compiler may contract it into fused
+        // multiply-adds: GCC and Clang do by default, MSVC under /fp:precise
+        // does not, and the macOS build is a universal binary whose arm64
+        // slice fuses while its x86_64 slice does not. So the three platforms,
+        // and one macOS binary with itself, genuinely can compute different
+        // last bits of it.
+        //
+        // The exposure was measured twice, by two readers, and **the two
+        // measurements disagree by three orders of magnitude for a reason
+        // worth keeping.** Comparing a contracted sum against an uncontracted
+        // one from the same history, sample by sample, over 52,920,000 samples
+        // of a two tone signal, the largest difference is 3.55e-15 of a step,
+        // the closest any `dithered + 0.5` comes to a rounding tie is 4.18e-8,
+        // and two builds of the same export, one forced to contract and one
+        // forbidden to, write identical codes. Running two whole loops instead,
+        // each feeding back its own error, the divergence accumulates through
+        // the feedback rather than staying at the dot product's own error, and
+        // the largest difference reaches 7.3e-12 of a step at 44.1 kHz and
+        // 1.6e-10 at 192 kHz.
+        //
+        // The second is the experiment that matches what a build does, so it
+        // is the figure to quote: about one chance in 1e12 per sample of a
+        // differing code, or one in a few hundred over an hour long stereo
+        // export. Neither run produced one. When one does differ the loop
+        // reconverges within a couple of hundred samples rather than running
+        // away, because the fed back error is bounded and the filter is
         // minimum phase.
         //
-        // Said rather than fixed, because the fix is a flag on this
-        // translation unit and the claim is not what the shaping is for. The
-        // two older modes are exact and unaffected: nothing in them multiplies
-        // anything by anything.
+        // So the honest form of the claim: the undithered and the triangular
+        // modes are bit identical by construction, and the shaped mode is bit
+        // identical by a measured margin rather than by proof. If it ever has
+        // to be a proof again, the fix is to sum the correction in a fixed
+        // order with contraction off, not to reword this comment.
 
         /** The dither this quantiser is actually applying, which is not
             always the one it was asked for: the depth policy and the rate

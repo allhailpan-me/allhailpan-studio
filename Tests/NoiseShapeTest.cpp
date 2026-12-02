@@ -457,6 +457,33 @@ int main()
     check (entryFor (184700.0) != nullptr && entryFor (184700.0)->rate == 192000.0,
            "and the same at the top of the table");
 
+    // **Nearest, inside the overlap**, which neither of those two asks for and
+    // which is where the choice actually lives. The windows are
+    // [41895, 46305] and [45600, 50400], so only 45600 to 46305 is claimed by
+    // both, and 45000 and 46500 each sit in exactly one of them: a shaper that
+    // took the first match rather than the nearest would answer both of the
+    // checks above correctly. These two are inside the overlap and they
+    // disagree, so they pin the rule in both directions. The same gap exists
+    // in the other two overlaps, hence 184.5 kHz.
+    //
+    // It matters because the two designs are different filters, not two
+    // roundings of one: 44.1 and 48 kHz differ by 0.45 dB of weighted gain and
+    // in every coefficient, so this decides the noise spectrum of the file.
+    check (entryFor (46200.0) != nullptr && entryFor (46200.0)->rate == 48000.0,
+           "46.2 kHz is inside both windows and nearer 48");
+    check (entryFor (45800.0) != nullptr && entryFor (45800.0)->rate == 44100.0,
+           "45.8 kHz is inside both windows and nearer 44.1");
+    check (entryFor (184500.0) != nullptr && entryFor (184500.0)->rate == 192000.0,
+           "184.5 kHz is inside both windows and nearer 192");
+
+    // And the one rate that is exactly equidistant, where there is no nearer
+    // and the answer is whichever the scan reached first. Pinned so that it is
+    // a decision rather than whatever the loop happens to do: a device sitting
+    // exactly between two designs gets the lower one, deterministically, on
+    // every platform.
+    check (entryFor (46050.0) != nullptr && entryFor (46050.0)->rate == 44100.0,
+           "exactly between two designs should take the lower one, every time");
+
     // The outside edges of the table, which is the only place the tolerance
     // being five per cent of the designed rate rather than of the running one
     // is observable. A mutation of exactly that survived DitherTest's first
@@ -465,6 +492,15 @@ int main()
     check (! availableAt (44100.0 * 0.95 - 0.5), "just outside the low edge should not be");
     check (availableAt (192000.0 * 1.05 - 0.5),  "just inside the high edge should be available");
     check (! availableAt (192000.0 * 1.05 + 0.5), "just outside the high edge should not be");
+
+    // **The edges exactly**, which the half hertz either side above cannot
+    // see: the rule is `distance <= tolerance * rate`, and turning that into a
+    // strict `<` moves only the single point at each end. Both are exactly
+    // representable, 0.05 * 44100 being 2205 and 0.05 * 192000 being 9600 with
+    // no rounding at all, so this is a clean distinction rather than a
+    // coincidence of the arithmetic, and the boundary belongs to the design.
+    check (availableAt (41895.0), "the low edge itself is inside the window");
+    check (availableAt (201600.0), "the high edge itself is inside the window");
 
     // The gap between 48 and 88.2 kHz is real and intended: a device at 64 kHz
     // gets flat dither rather than a filter designed two thirds of an octave
@@ -665,6 +701,43 @@ int main()
 
             s.accept (error);
             mine.push_back (error);
+        }
+
+        // **The loop driven at the largest order this file will design**,
+        // which is a bounds check and not an arithmetic one, so it is here
+        // rather than with the numbers. `Filter::c` and `Shaper::history` are
+        // both `maxOrder` long, so at any shipped order a loop running one
+        // past the end reads a zero that happens to be sitting there and the
+        // sum is unchanged. At `maxOrder` the same loop reads off the end of
+        // both arrays, which address sanitizer and `_GLIBCXX_ASSERTIONS` see
+        // and plain arithmetic does not.
+        //
+        // Worth knowing why it was missing: nothing in the studio designs
+        // above nine and the probe only measures filters, so a `Shaper` had
+        // never been built at 32 anywhere. An off by one in `correction`'s
+        // bound therefore survived the whole sanitized suite as a genuine
+        // no-op, and would have become a real out of bounds read the first
+        // time anybody raised the order. This is the cheapest possible guard
+        // against that: one shaper, a few samples, no new assertion.
+        {
+            const auto widest = design (44100.0, maxOrder);
+            checkClose ((double) widest.order, (double) maxOrder, 0.0,
+                        "the designer should reach its own maximum");
+
+            Shaper wide (widest);
+            std::uint64_t widestate = 99991;
+
+            for (int n = 0; n < 4 * maxOrder; ++n)
+            {
+                const double asked = wide.correction();
+                check (std::isfinite (asked), "the widest loop should stay finite");
+
+                widestate = widestate * 6364136223846793005ull + 1442695040888963407ull;
+                wide.accept (((double) (widestate >> 11) * 0x1.0p-53 - 0.5) * 2.9);
+            }
+
+            checkClose ((double) wide.getOrder(), (double) maxOrder, 0.0,
+                        "and should still report its order after running");
         }
 
         // The clamp is the public contract, and a clamp made tighter satisfies

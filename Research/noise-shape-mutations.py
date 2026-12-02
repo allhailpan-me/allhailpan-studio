@@ -300,7 +300,55 @@ MUTATIONS = [
      'Dither.h',
      '            shaper.accept (rounded - wanted);',
      '            shaper.accept (std::clamp (rounded, (double) lowest, (double) highest) - wanted);'),
+
+    # ---- the five the audit of 12-02 found, kept so they stay closed ------
+    #
+    # Every one of these SURVIVED the suite as it stood when the audit ran.
+    # Four are closed by tests added that night and are here as the regression
+    # record; the fifth is a genuine no-op and is kept with its proof. A
+    # mutation that is removed once it is caught leaves nothing to notice the
+    # test being weakened again.
+
+    ('resolve guards on the asked mode',
+     'a 24 bit export at an undesigned rate is dithered where the policy says it must not be',
+     'Dither.h',
+     '        if (byDepth == Mode::shaped && ! NoiseShape::availableAt (sampleRate))',
+     '        if (asked == Mode::shaped && ! NoiseShape::availableAt (sampleRate))'),
+
+    ('the shaped mode is named triangular',
+     'the menu offers two identical entries and the status line calls a shaped file flat',
+     'Dither.h',
+     '            case Mode::shaped:     return "noise shaped dither";',
+     '            case Mode::shaped:     return "triangular dither";'),
+
+    ('the window edge is excluded',
+     'the single rate at each end of the table loses its design, which no half hertz probe sees',
+     'NoiseShape.h',
+     '            if (distance <= rateTolerance * table[i].rate',
+     '            if (distance < rateTolerance * table[i].rate'),
+
+    ('correction runs one tap past the order',
+     'a no-op at every shipped order and an out of bounds read of both arrays at maxOrder',
+     'NoiseShape.h',
+     '            for (int j = 0; j < filter.order; ++j)\n                sum -= filter.c[j] * history[j];',
+     '            for (int j = 0; j <= filter.order; ++j)\n                sum -= filter.c[j] * history[j];'),
 ]
+
+# Mutations that are genuinely no-ops rather than gaps, with what establishes
+# it. Listed rather than deleted so nobody goes looking for the test that
+# should have caught them.
+#
+#   15, autocorrelation left unnormalised. Levinson-Durbin is scale invariant:
+#       scaling every lag by a constant leaves the coefficients bit for bit
+#       identical and scales the residual with it. Measured rather than
+#       argued, by designing at all six rates with and without the division
+#       and comparing the coefficient bit patterns: all identical, residual
+#       exactly 4096 times larger, which is `gridPoints` and is a power of two
+#       so the division is exact. The residual's only use is the ratio
+#       r[0]/residual, in which the constant cancels. `NoiseShape.h`'s comment
+#       on `design` now says the residual is meaningful only as that ratio,
+#       which is the real remedy: the fault this invites is somebody later
+#       reading it as an absolute level.
 
 
 def run_one(index):
