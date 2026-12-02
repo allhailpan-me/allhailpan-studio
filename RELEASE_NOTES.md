@@ -2,6 +2,53 @@ You can hear the mix in mono now, and find out what it costs you: under the mast
 
 ## Since v0.9.0
 
+**There is a noise shaped option for 16 bit exports now, which is the one thing
+every mastering tool has and this one did not.** Preferences > Export, third
+entry in the dither box. The default has not changed.
+
+What it is for. When you export at 16 bit, the studio has to throw eight bits
+off every sample, and dither is what stops that becoming distortion that follows
+the music. That part has been here since October. What was missing is a say in
+**where the noise it costs ends up.** Flat dither spreads it evenly across the
+spectrum, including straight across the few kilohertz your ears are best at.
+Noise shaping moves most of it up near the top of the band where you can barely
+hear it, and takes it out of the middle where you can.
+
+Worth about **9 dB less noise you can actually hear** on a 44.1 or 48 kHz
+export, and a great deal more than that if you work at a higher rate: 24 dB at
+88.2, 26 at 96, 33 at 192. The deepest part of the cut sits between 4 and 8 kHz,
+which is exactly where your hearing is sharpest, and nothing anywhere in the
+audible band comes out worse than it did.
+
+**One thing will look wrong and is not.** A shaped file measures noisier than an
+unshaped one, by about 13 dB at 44.1 kHz. That is not a fault and it is not
+avoidable: moving noise out of one part of the spectrum has to put it in
+another, and the arithmetic only lets you trade what you hear against what a
+meter reads. So if you measure the noise floor of a shaped master and find it
+higher, that is the feature working.
+
+**When not to use it.** Anything that is going somewhere else to be mastered, or
+that you will edit, equalise or export again. Six manufacturers say the same
+thing in their own manuals: do not process after dithering and do not dither
+twice, and a doubly shaped file is worse than a doubly dithered one. For those,
+leave it on triangular or turn it off. Shaped is for the file that is finished.
+
+Two smaller things about it. It only applies at 16 bit, because 24 bit and 32
+bit float are not dithered here at all and do not need to be. And the filter has
+to be designed for the sample rate you are running at, so if you are on an
+unusual one, 64 kHz say, the export quietly uses triangular instead and the
+status bar tells you which it wrote. The six ordinary rates, 44.1, 48, 88.2, 96,
+176.4 and 192, all have their own.
+
+Why that last bit matters more than it sounds. The filters in circulation for
+this are a handful of numbers that get copied from one program to the next, and
+nobody can say which sample rate they were made for; the two best known sources
+for them disagree about it. A filter designed for 96 kHz, used at 44.1, measured
+**worse than no shaping at all** here: it pushes noise into the midrange instead
+of out of it. So this studio designs its own for each rate from a published
+hearing curve, and the test rebuilds them from scratch every time it runs and
+checks they are what shipped.
+
 **Audio clips are read properly now, and the old way was quietly dulling your
 takes.** This one has no button and nothing to set. Every audio clip in the
 playlist, every bounce, and the preview when you click a file in the browser,
