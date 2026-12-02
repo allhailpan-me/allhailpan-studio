@@ -1,53 +1,6 @@
-You can hear the mix in mono now, and find out what it costs you: under the master in the mixer there is a control room panel with mono, dim, a cut per speaker and a polarity flip per speaker, which is the check that finds two mics fighting each other before a phone or a club PA finds it for you. None of it reaches your bounce, your meters or your takes, and none of the buttons is saved, so you never open a session that is quietly folded to mono. If you play with a sustain pedal, the note that used to hang when you switched channels with your foot down is gone, and pressing Stop now releases what the pedal was holding instead of hoping the plugin understands a catch all message. Notes you play in on a keyboard now land where you played them instead of a few milliseconds behind, and a guitar and a keyboard recorded in one pass line up with each other. A send can sit still while you ride the fader: each send has a post or pre button next to its amount, so a reverb you want a fixed amount of stops following the part it is on. You can leave a track armed without hearing yourself over the song: right click a mixer strip, pick Input monitoring, and choose to hear your input only while recording, or the way a tape machine did, which is stopped and recording but not during playback. Moving a fader, a pan knob or a send while something is playing no longer puts a faint crackle on it, and neither does a volume or pan automation curve: the level travels to where you put it now instead of jumping there once a buffer. You can measure what your audio interface really costs you: patch a cable from an output back into an input, press Measure the round trip in Preferences > Audio, and the studio works out the true figure and corrects your recordings by it, instead of taking the driver's word for something plenty of drivers get wrong or will not answer at all. You can lift the feel off a part you played and put it on a part you programmed: play a bar of hats the way it should sit, press Feel from a part in the channel rack, and what you step in from then on sits that way too, with the accents as well if you want them. The studio has a time signature at last: type 3/4 or 6/8 into the Sig field next to the tempo and every bar line, click, snap and readout follows it, without moving a note you have already played. You can punch in now too: loop the line you want to redo, press Punch, and the new performance replaces that line and nothing else, with your original kept underneath to go back to. There is a tuner too, on Ctrl+T, so tuning a guitar no longer means reaching for something that is not this studio. You can pick up more than one note in the piano roll at last: drag a rectangle round a chord or a riff and move, transpose, stretch or duplicate the lot in one gesture, and a group always keeps its shape. You can tidy a part you played in too: there is a Quantise button on the piano roll, with a strength so it does not have to be an all or nothing snap. Your faders have a real scale, with 0 dB three quarters of the way up and silence at the bottom, and every mix you have saved comes back at the level you left it. Exports can be 16 bit now, dithered properly, so a file you send somewhere is not a conversion done in another program. PAN One is a much bigger instrument than it was: two wavetable oscillators, a wavefolder, a low pass gate, four LFOs and a modulation matrix that wires any of it to anything, sixty seven presets, and a Grow button that breeds a new sound out of the one you are playing. The mixer has a solo, and soloing a vocal keeps the reverb it is sending to. Every audio clip has a fade in and a fade out you can drag, and a short fade at every edge so trimming a take does not click. A short sound in the playlist plays once a bar rather than over and over. Below that, from v0.7.1: panning a mono track no longer makes it quieter, takes land where you played them, which they did not quite before, and the app icon is visible again. Below that again, every mixer strip taking its own input and all of them recording at once, a mono input heard in the middle, and ASIO, which is what makes an audio interface playable on Windows at all. Then the instrument as it first shipped, two fixes found by playing v0.3.0, and everything that went into v0.3.0.
+Every audio clip in the playlist is read properly now, and the old way was quietly taking the top off your takes: trimmed anywhere other than exactly on a sample, which is almost every clip, a take was losing 2 dB at 10 kHz, 5 dB at 15 kHz and 12 dB at 20 kHz, with nothing on screen to tell you. There is nothing to switch on and nothing to set, and the same read goes into every bounce as into playback, so what you export is what you heard. It does cost more processor than the old way, which you will only meet on a very large session at a very small buffer. You can see where your mix sits across the spectrum now too: the Mix report tab draws a bar for every third of an octave from 20 Hz to 20 kHz, which is the check that finds the rumble these speakers cannot play and the resonance this room is flattering. And a 16 bit export can be noise shaped, in Preferences > Export, which is worth about 9 dB less noise you can actually hear on a finished master and a good deal more than that at a higher sample rate, with the filter designed for the rate you are running at rather than borrowed from somewhere else. Below that, from v0.9.0, you can hear the mix in mono now, and find out what it costs you: under the master in the mixer there is a control room panel with mono, dim, a cut per speaker and a polarity flip per speaker, which is the check that finds two mics fighting each other before a phone or a club PA finds it for you. None of it reaches your bounce, your meters or your takes, and none of the buttons is saved, so you never open a session that is quietly folded to mono. If you play with a sustain pedal, the note that used to hang when you switched channels with your foot down is gone, and pressing Stop now releases what the pedal was holding instead of hoping the plugin understands a catch all message. Notes you play in on a keyboard now land where you played them instead of a few milliseconds behind, and a guitar and a keyboard recorded in one pass line up with each other. A send can sit still while you ride the fader: each send has a post or pre button next to its amount, so a reverb you want a fixed amount of stops following the part it is on. You can leave a track armed without hearing yourself over the song: right click a mixer strip, pick Input monitoring, and choose to hear your input only while recording, or the way a tape machine did, which is stopped and recording but not during playback. Moving a fader, a pan knob or a send while something is playing no longer puts a faint crackle on it, and neither does a volume or pan automation curve: the level travels to where you put it now instead of jumping there once a buffer. You can measure what your audio interface really costs you: patch a cable from an output back into an input, press Measure the round trip in Preferences > Audio, and the studio works out the true figure and corrects your recordings by it, instead of taking the driver's word for something plenty of drivers get wrong or will not answer at all. You can lift the feel off a part you played and put it on a part you programmed: play a bar of hats the way it should sit, press Feel from a part in the channel rack, and what you step in from then on sits that way too, with the accents as well if you want them. The studio has a time signature at last: type 3/4 or 6/8 into the Sig field next to the tempo and every bar line, click, snap and readout follows it, without moving a note you have already played. You can punch in now too: loop the line you want to redo, press Punch, and the new performance replaces that line and nothing else, with your original kept underneath to go back to. There is a tuner too, on Ctrl+T, so tuning a guitar no longer means reaching for something that is not this studio. You can pick up more than one note in the piano roll at last: drag a rectangle round a chord or a riff and move, transpose, stretch or duplicate the lot in one gesture, and a group always keeps its shape. You can tidy a part you played in too: there is a Quantise button on the piano roll, with a strength so it does not have to be an all or nothing snap. Your faders have a real scale, with 0 dB three quarters of the way up and silence at the bottom, and every mix you have saved comes back at the level you left it. Exports can be 16 bit now, dithered properly, so a file you send somewhere is not a conversion done in another program. PAN One is a much bigger instrument than it was: two wavetable oscillators, a wavefolder, a low pass gate, four LFOs and a modulation matrix that wires any of it to anything, sixty seven presets, and a Grow button that breeds a new sound out of the one you are playing. The mixer has a solo, and soloing a vocal keeps the reverb it is sending to. Every audio clip has a fade in and a fade out you can drag, and a short fade at every edge so trimming a take does not click. A short sound in the playlist plays once a bar rather than over and over. Below that, from v0.7.1: panning a mono track no longer makes it quieter, takes land where you played them, which they did not quite before, and the app icon is visible again. Below that again, every mixer strip taking its own input and all of them recording at once, a mono input heard in the middle, and ASIO, which is what makes an audio interface playable on Windows at all. Then the instrument as it first shipped, two fixes found by playing v0.3.0, and everything that went into v0.3.0.
 
 ## Since v0.9.0
-
-**There is a noise shaped option for 16 bit exports now, which is the one thing
-every mastering tool has and this one did not.** Preferences > Export, third
-entry in the dither box. The default has not changed.
-
-What it is for. When you export at 16 bit, the studio has to throw eight bits
-off every sample, and dither is what stops that becoming distortion that follows
-the music. That part has been here since October. What was missing is a say in
-**where the noise it costs ends up.** Flat dither spreads it evenly across the
-spectrum, including straight across the few kilohertz your ears are best at.
-Noise shaping moves most of it up near the top of the band where you can barely
-hear it, and takes it out of the middle where you can.
-
-Worth about **9 dB less noise you can actually hear** on a 44.1 or 48 kHz
-export, and a great deal more than that if you work at a higher rate: 24 dB at
-88.2, 26 at 96, 33 at 192. The deepest part of the cut sits between 4 and 8 kHz,
-which is exactly where your hearing is sharpest, and nothing anywhere in the
-audible band comes out worse than it did.
-
-**One thing will look wrong and is not.** A shaped file measures noisier than an
-unshaped one, by about 13 dB at 44.1 kHz. That is not a fault and it is not
-avoidable: moving noise out of one part of the spectrum has to put it in
-another, and the arithmetic only lets you trade what you hear against what a
-meter reads. So if you measure the noise floor of a shaped master and find it
-higher, that is the feature working.
-
-**When not to use it.** Anything that is going somewhere else to be mastered, or
-that you will edit, equalise or export again. Six manufacturers say the same
-thing in their own manuals: do not process after dithering and do not dither
-twice, and a doubly shaped file is worse than a doubly dithered one. For those,
-leave it on triangular or turn it off. Shaped is for the file that is finished.
-
-Two smaller things about it. It only applies at 16 bit, because 24 bit and 32
-bit float are not dithered here at all and do not need to be. And the filter has
-to be designed for the sample rate you are running at, so if you are on an
-unusual one, 64 kHz say, the export quietly uses triangular instead and the
-status bar tells you which it wrote. The six ordinary rates, 44.1, 48, 88.2, 96,
-176.4 and 192, all have their own.
-
-Why that last bit matters more than it sounds. The filters in circulation for
-this are a handful of numbers that get copied from one program to the next, and
-nobody can say which sample rate they were made for; the two best known sources
-for them disagree about it. A filter designed for 96 kHz, used at 44.1, measured
-**worse than no shaping at all** here: it pushes noise into the midrange instead
-of out of it. So this studio designs its own for each rate from a published
-hearing curve, and the test rebuilds them from scratch every time it runs and
-checks they are what shipped.
 
 **Audio clips are read properly now, and the old way was quietly dulling your
 takes.** This one has no button and nothing to set. Every audio clip in the
@@ -165,6 +118,53 @@ tool uses, taken from the standard that defines them rather than from memory,
 and the frequencies on the axis are the standard's own preferred ones: 31.5,
 63, 125 and so on. So a reading here means the same thing as a reading from
 anything else that measures in third octaves, which is the point of using them.
+
+**There is a noise shaped option for 16 bit exports now, which is the one thing
+every mastering tool has and this one did not.** Preferences > Export, third
+entry in the dither box. The default has not changed.
+
+What it is for. When you export at 16 bit, the studio has to throw eight bits
+off every sample, and dither is what stops that becoming distortion that follows
+the music. That part has been here since October. What was missing is a say in
+**where the noise it costs ends up.** Flat dither spreads it evenly across the
+spectrum, including straight across the few kilohertz your ears are best at.
+Noise shaping moves most of it up near the top of the band where you can barely
+hear it, and takes it out of the middle where you can.
+
+Worth about **9 dB less noise you can actually hear** on a 44.1 or 48 kHz
+export, and a great deal more than that if you work at a higher rate: 24 dB at
+88.2, 26 at 96, 33 at 192. The deepest part of the cut sits between 4 and 8 kHz,
+which is exactly where your hearing is sharpest, and nothing anywhere in the
+audible band comes out worse than it did.
+
+**One thing will look wrong and is not.** A shaped file measures noisier than an
+unshaped one, by about 13 dB at 44.1 kHz. That is not a fault and it is not
+avoidable: moving noise out of one part of the spectrum has to put it in
+another, and the arithmetic only lets you trade what you hear against what a
+meter reads. So if you measure the noise floor of a shaped master and find it
+higher, that is the feature working.
+
+**When not to use it.** Anything that is going somewhere else to be mastered, or
+that you will edit, equalise or export again. Six manufacturers say the same
+thing in their own manuals: do not process after dithering and do not dither
+twice, and a doubly shaped file is worse than a doubly dithered one. For those,
+leave it on triangular or turn it off. Shaped is for the file that is finished.
+
+Two smaller things about it. It only applies at 16 bit, because 24 bit and 32
+bit float are not dithered here at all and do not need to be. And the filter has
+to be designed for the sample rate you are running at, so if you are on an
+unusual one, 64 kHz say, the export quietly uses triangular instead and the
+status bar tells you which it wrote. The six ordinary rates, 44.1, 48, 88.2, 96,
+176.4 and 192, all have their own.
+
+Why that last bit matters more than it sounds. The filters in circulation for
+this are a handful of numbers that get copied from one program to the next, and
+nobody can say which sample rate they were made for; the two best known sources
+for them disagree about it. A filter designed for 96 kHz, used at 44.1, measured
+**worse than no shaping at all** here: it pushes noise into the midrange instead
+of out of it. So this studio designs its own for each rate from a published
+hearing curve, and the test rebuilds them from scratch every time it runs and
+checks they are what shipped.
 
 ## Since v0.8.0
 
