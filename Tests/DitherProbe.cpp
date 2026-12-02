@@ -3,6 +3,18 @@
 //
 //   g++ -std=c++20 -O2 -I Source -o probe Tests/DitherProbe.cpp && ./probe
 //
+// The 44100.0 handed to every Quantiser below is the sample rate the shaping
+// filter would be designed for, and it is irrelevant to everything measured
+// here: nothing in this file uses the shaped mode, and the two older modes do
+// not read the rate at all, which DitherTest asserts in both directions. The
+// shaping has its own measurements in Tests/NoiseShapeProbe.cpp.
+//
+// Worth knowing that this file stopped compiling for a day when the quantiser
+// took that argument, and nothing said so: run.sh deliberately does not run a
+// probe, and nothing else compiles one either. An audit found it. The figures
+// below are what Dither.h's own header quotes, so a probe that does not build
+// is a header full of numbers nothing can recheck.
+//
 // The decision: what figures Dither.h and DitherTest.cpp are allowed to
 // quote for the distortion an undithered word length reduction produces, and
 // at what amplitude the test should look for it.
@@ -72,7 +84,7 @@ namespace
         const double w     = 2.0 * pi * (double) bin / (double) n;
 
         std::vector<float> out ((size_t) n);
-        Quantiser q (Depth::int16, mode, seed);
+        Quantiser q (Depth::int16, mode, seed, 44100.0);
 
         for (int i = 0; i < n; ++i)
             out[(size_t) i] = (float) q.code ((float) (amp * std::sin (w * (double) i) / scale));
@@ -304,7 +316,7 @@ int main()
 
             oldSum += (double) oldPathCode ((float) x, d) - codePosition;
 
-            Quantiser plain (d, Mode::none, 1);
+            Quantiser plain (d, Mode::none, 1, 44100.0);
             newSum += (double) plain.code ((float) x) - codePosition;
         }
 
@@ -319,7 +331,7 @@ int main()
         {
             const double x = anywhere (rng);
 
-            Quantiser plain (d, Mode::none, 1);
+            Quantiser plain (d, Mode::none, 1, 44100.0);
             const int gap = plain.code ((float) x) - oldPathCode ((float) x, d);
 
             if (gap != 0)

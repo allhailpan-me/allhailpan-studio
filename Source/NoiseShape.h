@@ -85,14 +85,21 @@
     `dither_template.c` feeds back its quantiser output minus its pre dither
     value, which is the same thing.
 
-    The second decision is the **sign**, and it is the one mistake in here that
-    nothing structural would catch. Under the convention above the published
-    five tap set is 16.6 dB down at DC and 19.4 dB up at Nyquist, which is the
-    point of the exercise. Written with the other sign it is **5.4 dB up at
-    DC**, pushing noise into the ear's most sensitive band, and it is still
-    monic, still minimum phase, and still has a zero log integral: every
-    structural property holds. Only the gain at DC sees it, which is why
-    `NoiseShapeTest` asserts that and not only the properties.
+    The second decision is the **sign**. Under the convention above the
+    published five tap set is 16.6 dB down at DC and 19.4 dB up at Nyquist,
+    which is the point of the exercise. Written with the other sign it is
+    **5.4 dB up at DC**, pushing noise into the ear's most sensitive band.
+
+    What the sign does and does not survive was measured rather than reasoned
+    about, because the first draft of this comment had it wrong. Negating every
+    coefficient keeps the filter monic and keeps its unweighted noise penalty
+    to the last bit, both being about magnitudes. It does **not** keep minimum
+    phase: the flipped five tap set's log integral comes out at +9.6 dB and the
+    designed ninth order sets at +9.4 and +12.9, which is Jensen's theorem
+    below reporting zeros outside the unit circle, and the inverse filter
+    diverges instead of decaying. So the log integral does see a sign flip.
+    `NoiseShapeTest` keeps both checks anyway: a log integral of +9 dB says
+    only that something is wrong, where a lift at DC says what.
 
     ### Why a design is possible at all
 
@@ -195,10 +202,18 @@ namespace NoiseShape
 
     /** How audible noise at this frequency is, in decibels, with 1 kHz as zero.
 
-        Linearly interpolated in decibels against the logarithm of frequency,
-        which is how the recommendation itself says to read between its points:
+        Linearly interpolated in decibels against the logarithm of frequency.
+
+        The recommendation does not say to do that for the response, and the
+        sentence that looks as though it does is about something else: its
         "intermediate tolerances by linear interpolation on a logarithmic
-        frequency graph".
+        frequency graph" is a rule for the tolerance band rather than for the
+        curve. The curve itself it specifies as "the theoretical response of
+        the passive network shown in Fig. 1a", which is not reproduced here. So
+        reading between the points in log frequency is a choice, made because
+        the table's own spacing is geometric and a weighting curve is an
+        acoustic quantity, and it is named as a choice rather than attributed
+        to the ITU.
 
         **Held flat outside the table, and that is this project's choice rather
         than the ITU's.** The recommendation stops at 31.5 Hz and 31.5 kHz, and
@@ -259,10 +274,22 @@ namespace NoiseShape
         **Nine, which is both where the industry stopped and where the
         measurement stops improving.** Waves' L2 is documented as ninth order
         and POW-r 3 is a ninth order filter, so it is the shipped high water
-        mark of the field. Measured here, order 9 lands within 0.4 dB of the
-        theoretical bound at every rate, and orders 16 and 32 buy under 0.2 dB
-        more for twice and four times the arithmetic. The sweep is in
+        mark of the field. Measured here, order 9 lands within 0.35 dB of the
+        theoretical bound at every rate, and order 32 buys at most 0.24 dB more
+        for three and a half times the arithmetic. The sweep is in
         `NoiseShapeProbe`.
+
+        There is a second reason for stopping there, and the order sweep found
+        it rather than anybody reasoning it out. **At 44.1 and 48 kHz the
+        optimum under this weighting starts lifting DC once the order passes
+        nine.** At 44.1 kHz the gain at DC reads 2.25 dB down at order 9, 0.36
+        down at 12, and 1.35 and 6.08 **up** at 16 and 32. That is the design
+        doing as it is told rather than a fault: ITU-R 468 calls 31.5 Hz 29.9 dB
+        less audible than 1 kHz, so a filter with taps to spare buys midrange
+        quiet by putting noise down there. It is still an argument for nine,
+        because every shipped design cuts at DC and the margin at 44.1 kHz is
+        only those 2.25 dB. `NoiseShapeTest` asserts it where somebody raising
+        the order will meet it.
 
         The maximum is larger than the shipped order only so the probe can show
         where the curve flattens. Nothing in the studio designs above `order`.
@@ -274,9 +301,11 @@ namespace NoiseShape
 
         The autocorrelation and the bound are both integrals of the weighting
         over the band, and the weighting is piecewise linear in log frequency,
-        so a midpoint rule converges quickly. Measured in the probe: the
-        designed coefficients move by under 1e-6 between this and four times
-        it, and the weighted gain by under 0.001 dB.
+        so a midpoint rule converges quickly. Measured in the probe: between
+        this and sixteen times it the designed coefficients move by 1.4e-11 and
+        the weighted gain does not move in the sixth decimal place. Quoted as
+        measured rather than as a round number, because what matters is how far
+        it sits from the tolerance the test asserts, which is 1e-5.
     */
     inline constexpr int gridPoints = 4096;
 
@@ -323,14 +352,25 @@ namespace NoiseShape
 
             The sum of the squared transfer function coefficients, which by
             Parseval is the unweighted noise power gain. **It is always
-            positive**, by the theorem above, and for the shipped designs it is
-            around 13 dB. That is the trade stated as a number: a shaped 16 bit
-            export is about 13 dB noisier on a meter than a dithered one, in
-            exchange for roughly 9 to 11 dB less noise to listen to.
+            positive**, by the theorem above, and for the shipped designs it
+            runs from 8.7 dB at 192 kHz through 13.3 at 44.1 kHz to 17.5 at
+            88.2 kHz. That is the trade stated as a number: a shaped 16 bit
+            export is that much noisier on a meter than a dithered one, in
+            exchange for between 8.8 and 32.8 dB less noise to listen to,
+            depending on the rate.
 
-            Worth knowing before concluding that something has regressed, and
-            worth knowing before reading anything the mix report says about a
-            noise floor.
+            Given per rate rather than as one figure, deliberately. Both halves
+            of the trade move by a great deal across the six designs, and a
+            number measured in one configuration and written down as a general
+            property is this project's most repeated fault. The table beside
+            the shipped designs carries all six.
+
+            Worth knowing before concluding that something has regressed: a
+            shaped file measures louder than an unshaped one on anything that
+            reads a noise floor flat, and that is the shaping working rather
+            than failing. Nothing in the studio reports such a figure today,
+            since the mix report measures the mix rather than the written file
+            and so never sees the dither at all.
         */
         double unweightedPenaltyDb() const noexcept
         {
@@ -347,10 +387,11 @@ namespace NoiseShape
             The sum of the magnitudes of the transfer function's coefficients
             times the largest error the loop can hold, which with 2 LSB peak to
             peak dither is one step of dither plus half a step of rounding.
-            About 18 steps for the shipped designs, which at 16 bit is -65
-            dBFS, so the peak does rise and it only matters against material
-            already pinned at full scale. Audacity publish the comparable
-            figure for their own gentler shaper as plus or minus 3.
+            9.2 steps for the shipped 192 kHz design, 17.9 at 44.1 kHz and
+            26.0 at 88.2 kHz, which at 16 bit is between -68 and -62 dBFS. So
+            the peak does rise, and it only matters against material already
+            pinned at full scale. Audacity publish the comparable figure for
+            their own gentler shaper as plus or minus 3.
         */
         double peakExcursionSteps (double largestError) const noexcept
         {
@@ -613,9 +654,10 @@ namespace NoiseShape
 
         **The gain grows enormously with the rate**, from 8.8 dB at 44.1 kHz to
         32.8 dB at 192 kHz, for the obvious reason once it is said: at 192 kHz
-        the band above 20 kHz is nineteen twentieths of the spectrum, so there
-        is somewhere vast to put the noise. It is the same filter design doing
-        the same thing with more room.
+        the band above 20 kHz is four fifths of the spectrum against a tenth of
+        it at 44.1 kHz, so there is somewhere vast to put the noise. The six
+        fractions are 0.09, 0.17, 0.55, 0.58, 0.77 and 0.79. It is the same
+        filter design doing the same thing with more room.
 
         **Nothing in the audible band is made worse at any rate.** At 44.1 kHz
         the response does not rise above unity until 12.9 kHz, and its deepest
@@ -686,8 +728,16 @@ namespace NoiseShape
         return best;
     }
 
-    /** True when a rate has a design, which is what a user interface needs to
-        know to say whether asking for shaping will get it. */
+    /** True when a rate has a design.
+
+        Only `Dither::resolve` asks, and that is worth saying rather than
+        implying a user interface that does not exist: the preferences window
+        has no access to whatever rate the device is running at, so the shaped
+        mode is offered there whatever is open, and the export is where it is
+        settled. The export reports which dither the file got rather than which
+        was asked for, which is the honest version of that and is why
+        `ExportJob::getDither` exists at all.
+    */
     inline bool availableAt (double sampleRate) noexcept
     {
         return entryFor (sampleRate) != nullptr;
@@ -745,19 +795,33 @@ namespace NoiseShape
             That is a real fork and it is worth the paragraph. The error is
             `round(d + v) - d`, which is the dither plus the rounding error, and
             that is bounded by one and a half steps for every input there is,
-            including one far above full scale. The alternative is to feed back
-            the clamped code minus `d`, so that the loop knows a sample was
-            clipped and tries to make up for it. Rejected, on two grounds. At 16
-            bit a clipped sample's error is thousands of steps, which through
-            coefficients whose magnitudes sum to about twelve moves the next
-            sample by tens of thousands, clipping it in turn: a passage sitting
-            above full scale would stop being clipped and start being a square
-            wave at the rail. And the correction it would be attempting is the
-            spreading of a clipping event across the next nine samples as shaped
-            noise, which is not obviously better than the clipping. So the
-            clipping here behaves exactly as it did before the shaper existed,
+            including one far above full scale, a NaN or an infinity. The
+            alternative is to feed back the clamped code minus `d`, so that the
+            loop knows a sample was clipped and tries to make up for it.
+
+            **The grounds for rejecting it are the bound, and not a
+            catastrophe**, and that sentence is the second draft of this
+            paragraph. The first said that a clipped sample's error of
+            thousands of steps, through coefficients whose magnitudes sum to
+            10.9, would move the next sample by tens of thousands and clip it
+            in turn, so that a passage above full scale would stop being
+            clipped and start being a square wave at the rail. An audit built
+            the rejected design both ways and measured it, and that does not
+            happen: the loop is self limiting, because as the correction grows
+            the clipped error grows the other way, and the clamp below holds it
+            under 16.4 steps in any case. What the alternative really does is
+            saturate the history against that clamp and stop it moving, which
+            measures as the spread of the correction falling from 2.23 to 0.08
+            while codes are pinned.
+
+            So the grounds are these. The error fed back here is bounded by a
+            property of the structure rather than by a constant anybody chose.
+            The clipping behaves exactly as it did before the shaper existed,
             which is what `Dither.h` already reasons about: clamped to the
-            extreme code, with no headroom reserved.
+            extreme code, with no headroom reserved. And the correction the
+            alternative attempts is the spreading of a clipping event across
+            the next nine samples as shaped noise, which is not obviously
+            better than the clipping.
 
             Worth knowing what the references do, since none of them has this
             property. FFmpeg attenuates the signal by a computed fraction so
@@ -795,8 +859,25 @@ namespace NoiseShape
             for (int j = filter.order - 1; j > 0; --j)
                 history[j] = history[j - 1];
 
+            // A NaN is taken as nothing rather than clamped, because
+            // std::clamp hands one straight back: both of its comparisons are
+            // false, so the one value a caller could pass that defeats this
+            // clamp is the one it would otherwise let through. A single NaN in
+            // the history makes every correction after it a NaN, then the
+            // rounded value, and converting that to an integer is undefined
+            // rather than merely wrong, which is the hazard
+            // Dither::Quantiser::code already guards its own input against.
+            //
+            // Zero rather than the limit, because a NaN carries no sign to
+            // clamp towards and zero is the error of a sample that came out
+            // exactly. Unreachable from the quantiser, which cannot produce
+            // one: by then the sample is finite, the history is bounded, and
+            // so their difference is finite. It is reachable from a caller,
+            // which is what this clamp is for.
             if (filter.order > 0)
-                history[0] = std::clamp (error, -largestError, largestError);
+                history[0] = std::isfinite (error)
+                                 ? std::clamp (error, -largestError, largestError)
+                                 : 0.0;
         }
 
         int getOrder() const noexcept { return filter.order; }

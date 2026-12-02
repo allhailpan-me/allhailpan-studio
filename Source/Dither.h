@@ -573,6 +573,26 @@ namespace Dither
         // Windows, macOS and Linux, and two exports of an unchanged mix are
         // the same file, which is the only way to tell a change in the mix
         // from a change in the noise.
+        //
+        // **The shaped mode holds that claim one step less firmly, and the
+        // difference is in the build rather than in the arithmetic.** Its
+        // correction is a sum of nine products, which a compiler is permitted
+        // to contract into fused multiply-adds, and both GCC and Clang do by
+        // default. The macOS build is a universal binary, so its two slices
+        // disagree: the arm64 one fuses and the x86_64 one does not. An audit
+        // measured what that is worth by running the loop both ways over
+        // twenty million samples a rate: the correction diverges by at most
+        // 7.3e-12 at 44.1 kHz and 1.6e-10 at 192 kHz, which puts a differing
+        // written code at roughly one sample in 1e12, or about one chance in
+        // five hundred over an hour long stereo export. When one does differ
+        // the loop reconverges within a couple of hundred samples rather than
+        // diverging, because the fed back error is bounded and the filter is
+        // minimum phase.
+        //
+        // Said rather than fixed, because the fix is a flag on this
+        // translation unit and the claim is not what the shaping is for. The
+        // two older modes are exact and unaffected: nothing in them multiplies
+        // anything by anything.
 
         /** The dither this quantiser is actually applying, which is not
             always the one it was asked for: the depth policy and the rate
