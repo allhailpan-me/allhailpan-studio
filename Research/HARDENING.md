@@ -7,35 +7,220 @@ Newest first.
 
 ---
 
-## 2026-12-02: the device side of the loopback measurement, which nothing tests
+## 2026-12-02: the device side of the loopback measurement, which nothing tested
 
-`Source/LatencyCalibration.h`, 265 lines with no test at all. Picked because
-PR #78's own audit said where the risk was and then left it there: "both
-serious ones were in the JUCE side, which is the part nothing tests". That is
-this file. Everything it claims about itself is a comment and nothing in the
-tree reproduces any of it.
+### What was looked at
 
-What it decides is the round trip figure, which `RecordAlign.h` turns into the
-place every recorded take is written down. A wrong figure here is not an error,
-it is every take sitting a few milliseconds from where it was played, which is
-the fault CLAUDE.md says this calculation is least able to announce.
+`Source/LatencyCalibration.h`, 265 lines with no test at all, plus the part of
+`Source/AudioSettingsPanel.h` that drives it. Picked because PR #78's own audit
+said where the risk was and then left it there: "both serious ones were in the
+JUCE side, which is the part nothing tests". That is this file.
 
-The claims to pin, each of which is a comment today:
+What it publishes is a round trip in samples, which `RecordAlign.h` turns into
+the place every recorded take is written down. Nothing here errors when it is
+wrong. Every take just sits a few milliseconds from where it was played, which
+is the fault CLAUDE.md says this calculation is least able to announce. The
+other half of the file is the output clear, where the failure is stale scratch
+memory summed into somebody's mix at full scale out of a speaker the probe is
+not even using.
 
-- Every output channel is cleared, not just the one the probe plays down. A
-  second callback on an `AudioDeviceManager` is handed a scratch buffer that
-  nothing cleared, so a channel left alone is stale audio summed into the mix
-  at full scale.
-- The `numSamples <= 0` guard runs before the clear. An audit moved it there
-  once, because a block length of -4 was a memset of eighteen exabytes, and
-  nothing would notice it moving back.
-- The channel pairing is the active channels compacted in ascending order,
-  which is what makes the name somebody picks the channel that gets measured.
-- The resolve interval is never zero when the device reports no rate.
+`LatencyProbe.h`, the arithmetic underneath, was not re-audited: PR #78 gave it
+59 mutations and two auditor runs.
 
-Status: in progress.
+### The fault, and what it would have done
 
----
+**A reading survived the device it was measured on.** `start` clears the
+published word; `audioDeviceAboutToStart` did not. A device closing and
+reopening is how a sample rate or a buffer size change arrives, and it empties
+the demodulator and restarts the clock, so for up to an eighth of a second
+afterwards `elapsedSeconds` read zero, which is the panel's "this has only just
+begun" gate, while `latest` still returned a fully settled `ok` with a number
+in it, measured through the device as it was configured before. A number
+somebody can write down and apply.
+
+Held closed in practice by the panel, which compares a device signature before
+it keeps a reading and again when the button is pressed, so no live path to a
+wrong applied figure was found. It is recorded as a fault rather than a nit
+because the class's own contract says `latest` returns "the last complete
+reading, or a reading saying nothing came back if there has not been one yet",
+and after a restart there has not been one. The reading goes with the
+demodulator now, and the test asserts the clock and the reading agree about
+whether a measurement has restarted.
+
+### Three more, two of them comments that said the opposite of the code
+
+**The resolve interval claimed a guarantee the expression did not have.** The
+comment said "Never zero, because a device can report no rate at all", above
+`rate > 0.0 ? (int) (rate / 8.0) : 1 << 20`, which truncates to zero for any
+rate under 8 Hz. The same sentence said a zero interval "would resolve every
+sample", where it would resolve every block, the test being outside the sample
+loop. That distinction is the consequence: `read()` takes and clears the input
+peak, so resolving every block leaves the clipping guard deciding from one
+block of audio instead of an eighth of a second, which is the fault
+`LatencyProbe.h` spends a paragraph warning about. The bound is `rate >= 8.0`
+now, which makes the guarantee true, and there is a check that an absurd rate
+takes the fallback rather than resolving on every block.
+
+**The elapsed clock said nothing was decided from it.** The panel decides which
+of two messages to show from it, twice. It is still approximate on purpose and
+the comment now says why that is still fine: what it decides is a message after
+a second, and a block of error cannot change that answer.
+
+**The apply button was lit in the one case where pressing it did nothing at
+all.** `measurementText` deliberately withholds "Press Use this measurement"
+when the trim is under 0.01 ms, and says "which agrees with the measurement.
+There is nothing to correct." The button's enabled state did not carry that
+condition, so a driver that reports its latency honestly lit a button over a
+message saying there was nothing to apply. Pressing it applies the correction
+through the slider, and `juce::Slider::setValue` does not notify a value that
+has not moved, so nothing happened: no text, no outcome, no response of any
+kind. `applyMeasurement`'s own comment calls that "the one failure a person
+cannot report usefully". The threshold is one named constant now, used by both
+the text and the button, because deciding the same thing from two separate
+rules is how they came apart.
+
+**And one thing the header did not say it does not handle.** `AudioEngine`
+registers its callback when it starts and removes it only when it is destroyed,
+so this is always a later callback, and a later callback's buffer is summed into
+the device output after the engine's has already applied the master fader and
+the control room. Nothing in the studio can turn the probe down. The header
+quotes Ardour's advice to turn the monitoring volume down and then passed on
+only the first half of it, which this design needs more than Ardour does rather
+than less, because it silences nothing.
+
+### The test
+
+`Tests/LatencyCalibrationTest.cpp`, with the device surface stubbed and
+deliberately stricter than JUCE: the stub knows how long each buffer really is,
+and `FloatVectorOperations::clear` is a zeromem with no check of its own, so a
+negative length is reported rather than reproduced as a memset of eighteen
+exabytes. The manager stub behaves as the real one at 9.0.3 does, which matters:
+a callback already in the list is not added twice and does not get
+`audioDeviceAboutToStart`, and getting that wrong would have made every check a
+fiction.
+
+Properties, not arithmetic:
+
+- A cable of a known delay measures that delay, over eight configurations from
+  44.1 to 192 kHz, worst error 0.0000 samples. Never channel 0 on either side,
+  with the other channels silent, so reading or writing channel 0 or swapping
+  the two indices measures nothing and fails rather than passing on a
+  measurement of the wrong socket.
+- A cable on channels it was not asked about measures nothing, three ways.
+- Every output channel comes back silent and none comes back untouched, over 1,
+  2, 4 and 8 channels, the probe at each end and the middle, blocks of 1 to 512.
+- A block of zero or less writes nothing and counts no time.
+- The pairing a name is offered against is the index the callback finds it at,
+  over 2000 random layouts of up to 16 channels, both directions chosen
+  independently, with bits set past the name array ignored.
+- The clock counts samples at the device's rate, exact to a part in a billion.
+- The reading is published about eight times a second at six rates, and on the
+  interval rather than a block after it.
+- A restart drops the reading; a retake drops the delay and the level both.
+
+### Mutation testing: 43 tried, 41 caught, 2 survivors
+
+`python3 Research/latency-calibration-mutations.py`, each mutation applied to a
+copy of the whole of `Source` and compiled with the sanitizers and exactly
+`Tests/run.sh`'s flags.
+
+**The first pass was 35 of 43, and the eight survivors were worth more than the
+score.** Four were real gaps:
+
+- **Both channel index bounds could be loosened.** Every out of range index the
+  test tried was well past the end, 5 and 9 against a device with two channels,
+  and `<=` in place of `<` admits exactly one index: the channel count itself.
+  The same shape CLAUDE.md records for the clip resampler, where every step the
+  tap count was asserted at was a whole number ratio. The count itself is now a
+  case on each side, and the out of bounds read is what the sanitizers catch.
+- **The clock was only asserted to be moving, never to be right.** Counting
+  blocks rather than samples runs it a few hundred times slow, which leaves the
+  panel on "listening for the signal coming back" instead of telling somebody
+  to check the cable, which is the only actionable message of the two.
+- **The publish boundary.** A `>` in place of a `>=` shows only at a block size
+  that divides the interval exactly, and nothing tested one, so the cadence
+  check's tolerance swallowed it.
+- **A retake that does not empty the probe.** The demodulated answer
+  reconverges in about five milliseconds, twenty five times faster than the
+  first publish, so the delay cannot see it at all. The input peak can: it is
+  taken and cleared by each read, so the first reading of a new cable carried
+  the previous cable's loudness, which is what the panel decides "too hot" and
+  "hearing something that is not the tone" from. The retake now moves the cable
+  to another pair of sockets and turns it down a long way.
+
+**One mutation was testing nothing.** It claimed to set `running` before the
+device is checked and inserted it after the check instead, so the flag was set
+twice in the same path and the mutation was a no-op with a misleading name. A
+survivor list is only worth what its mutations are worth. Placed properly, it
+is caught.
+
+### The two survivors, and both are genuine no-ops
+
+- **`numSamples <= 0` relaxed to `numSamples < 0`.** The two differ only at
+  exactly zero, where nothing is read, written or counted either way: the clear
+  is a no-op, `Probe::process` refuses a zero length block itself, and the
+  counters advance by nothing, so a zero length block cannot even trigger a
+  publish. The guard exists for the negative case and the negative case is
+  still refused: relaxing it to `== 0` is caught.
+- **The published word cleared in `start` as well as in
+  `audioDeviceAboutToStart`.** Redundant on every reachable path, because
+  `start` reaches `addAudioCallback` only after confirming a device is open,
+  which is exactly the condition under which the real manager delivers
+  `audioDeviceAboutToStart`. A no-op created by this night's own fix. The line
+  stays, with a comment saying it is deliberately redundant, because `start` is
+  the documented entry point and should not depend on a JUCE callback firing to
+  honour its own contract, and because the next reader would otherwise tidy it
+  away.
+
+### Checked and found sound, so nobody spends another night on it
+
+Verified against a real sparse clone of JUCE 9.0.3 rather than from memory:
+
+- **The output clear is sufficient as written and in the right order.** The
+  first callback gets the real buffer and every later one gets `tempBuffer`,
+  sized `setSize (..., false, false, true)`, and the manager's summing loop
+  reads every channel below `numOutputChannels` for every sample
+  unconditionally. So all of them must be written, which is what the loop does.
+  The null test is dead in the only position this class can occupy, and is
+  correct insurance for the first callback case, where JUCE does promise nulls.
+- **The pairing claim is true of every desktop backend at 9.0.3.** ALSA, ASIO,
+  WASAPI, CoreAudio and DirectSound all hand the callback the active channels
+  compacted, ascending, with no gaps, and size the array to the set bit count.
+  JACK skips a channel whose port buffer comes back null, which would shift the
+  compaction by one, and nothing here could detect that.
+- **The lifecycle.** No double registration, nothing left registered after
+  destruction, no reading published across a channel change, and the plain
+  writes to the two indices are ordered by the same lock the callback chain is
+  invoked under. `MainComponent` closes the preferences window before the
+  engine that owns the manager, so `stop` never touches a dead manager.
+- **`sinceResolve` cannot overflow** and `resolveInterval` cannot be read unset.
+- **The audio thread rules.** No allocation, no lock, no logging on the callback
+  path. The callback is invoked with the manager's own lock held, which is
+  JUCE's doing and not avoidable here, so the header's "no lock goes anywhere
+  near the audio thread" is a claim about this file rather than about the
+  thread.
+
+### Left for another night, with the reasoning rather than the intention
+
+- **A single `tooHot` is published into a slot that is then overwritten.**
+  `read()` consumes the input peak, so one loud transient appears in exactly
+  one published word, and the words after it come back `unreliable` while the
+  residual recovers, which the panel reports as "something else is in the loop"
+  rather than "turn the input gain down". The publish period is 125 ms plus up
+  to one block against a 100 ms timer, so one late tick drops the only word
+  that carried it. Plugging a jack in while the probe runs is the ordinary way
+  to meet this. The fix belongs in the published word, as a sticky bit or a
+  resolve counter the panel can see it has skipped, which changes the packed
+  format and the panel together: a feature-sized change, not a hardening one.
+- **`lookForSomethingFaster` stops the measurement 60 ms before the work it is
+  protecting against**, leaving the measure button live in between. The honest
+  form is to move `stopMeasurement()` inside the deferred lambda.
+- **The `-4` guard's justification is circular.** The comment attributes it to
+  "the probe's own test", whose own comment asserts the same thing with no
+  measurement and no backend cited; none of the five desktop backends at 9.0.3
+  can produce a negative count. The guard and its ordering are right and should
+  stay. The comment should say defensive rather than name a source that is only
+  another assertion.
 
 ## 2026-11-28: the send tap, the cut it meets twice, and the button that said the opposite
 

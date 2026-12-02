@@ -69,6 +69,18 @@
     disarm inputs before measuring, which is the honest answer and is also
     what the references do: Ardour silences everything it can reach and still
     tells the user to turn their monitoring volume down.
+
+    The level the probe reaches the socket at. AudioEngine registers its own
+    callback when it starts and removes it only when it is destroyed, so this
+    one is always a later callback, and a later callback's buffer is summed
+    into the device output after the engine's has already applied the master
+    fader and the control room. So nothing in the studio can turn the probe
+    down: not the fader, not dim, not the per leg cuts. Whatever the transport
+    is playing is on the same output and goes round the cable as well, which
+    the demodulator will refuse rather than lie about, but it refuses with a
+    message about monitoring. The second half of Ardour's advice, the part
+    about the monitoring volume, applies here more than it does there, because
+    this silences nothing.
 */
 class LatencyCalibration : private juce::AudioIODeviceCallback
 {
@@ -98,6 +110,13 @@ public:
         outputIndex = outputChannel;
         inputIndex  = inputChannel;
 
+        // Deliberately redundant with the same store in
+        // audioDeviceAboutToStart, which addAudioCallback below delivers
+        // because a device is open: it was checked three lines up. A mutation
+        // sweep found this line survives its own removal for exactly that
+        // reason. It stays because `start` is the documented entry point and
+        // should honour its own contract without depending on a JUCE callback
+        // firing to do it.
         published.store (LatencyProbe::pack ({}), std::memory_order_relaxed);
         sinceResolve = 0;
 

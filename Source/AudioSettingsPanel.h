@@ -584,6 +584,21 @@ private:
         trimSlider.setValue (trim, juce::sendNotificationSync);
     }
 
+    /** Below this the driver's claim and the measurement agree, so there is
+        nothing to apply.
+
+        Named because the button and the text both decide from it and they
+        decided separately before: the text said "there is nothing to correct"
+        and deliberately withheld the instruction to press the button, while
+        the button was lit anyway. Pressing it then did nothing at all, because
+        it applies the correction through the slider and juce::Slider does not
+        notify a value that has not moved, so a driver that reports honestly
+        lit a button that produced no response of any kind. That is the one
+        failure applyMeasurement's own comment says a person cannot report
+        usefully.
+    */
+    static constexpr double trimWorthApplyingMs = 0.01;
+
     /** What the measurement currently says, as something somebody can act on.
 
         Every refusal names the thing to go and do, because a measurement that
@@ -661,7 +676,7 @@ private:
         // has already been believed, and this says by how much it was wrong.
         text << "\nThe driver claims " << ms (claimed) << " ms (" << (int) claimed << " samples), ";
 
-        if (std::abs (trim) < 0.01)
+        if (std::abs (trim) < trimWorthApplyingMs)
             text << "which agrees with the measurement. There is nothing to correct.";
         else if (trim > 0.0)
             text << "so it is understating by " << juce::String (trim, 2)
@@ -673,7 +688,7 @@ private:
         if (! LatencyProbe::trimFits (trim))
             text << "\nThat is more than the correction can hold, which means this is not a "
                     "misreporting driver but something else in the path. It is not being offered.";
-        else if (std::abs (trim) >= 0.01)
+        else if (std::abs (trim) >= trimWorthApplyingMs)
             text << "\nPress Use this measurement to apply it.";
 
         if (reading.inverted)
@@ -707,10 +722,12 @@ private:
         // inapplicable, not only refreshed while a measurement happens to be
         // running. It was inside, which is how a measurement from one device
         // stayed on offer for the next one.
+        const double keptTrim = LatencyProbe::trimMsFor (lastMeasured.roundTripSamples,
+                                                         claimFigures());
+
         applyButton.setEnabled (measurementStillApplies()
-                                && LatencyProbe::trimFits (
-                                       LatencyProbe::trimMsFor (lastMeasured.roundTripSamples,
-                                                                claimFigures())));
+                                && LatencyProbe::trimFits (keptTrim)
+                                && std::abs (keptTrim) >= trimWorthApplyingMs);
 
         if (device == nullptr)
         {
