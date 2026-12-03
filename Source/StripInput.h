@@ -197,13 +197,30 @@ namespace StripInput
         file comment, and held as a mask rather than as two members so that it
         is one atomic the audio thread can read.
 
-        Stored as a character per channel, "00", "10", "01" or "11", which is
-        Ardour's format (phase_control.cc:73-81 prints its bitset) and which
-        extends to a wider strip without a second format. It is deliberately not
-        an index into a list of combinations: an index is the failure CLAUDE.md
-        keeps meeting, where inserting one entry in the middle leaves every
-        saved project meaning something else, and here it would silently move an
-        inversion from one microphone to the other. */
+        Stored as a character per channel, channel 0 first, so the left channel
+        inverted is "10". Deliberately not an index into a list of the four
+        combinations: an index is the failure CLAUDE.md keeps meeting, where
+        inserting one entry in the middle leaves every saved project meaning
+        something else, and here it would silently move an inversion from one
+        microphone to the other.
+
+        A character per channel is Ardour's idea, and the order is not.
+        PhaseControl::get_state prints its bitset through boost
+        (phase_control.cc:73-81), and boost's contract for both to_string and
+        the dynamic_bitset string constructor is that character i is bit
+        size() - 1 - i, most significant first, while its channel 0 is bit 0. So
+        Ardour writes "01" for the case this writes "10": the same two
+        characters with opposite meanings. An earlier draft of this comment
+        claimed the format was Ardour's, which an audit caught, and the claim
+        was the whole of the fault: nothing here is misread, because the save,
+        the load and the test all agree, but anybody who believed the comment
+        and then wrote an import would have put the inversion on the wrong
+        microphone.
+
+        Channel 0 first is kept, because it is the order that survives the strip
+        getting wider: a third channel appends a character and leaves the first
+        two meaning what they meant, where in Ardour's order it renumbers every
+        existing one. */
     struct Polarity
     {
         unsigned bits = 0;

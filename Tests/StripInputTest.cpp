@@ -1481,6 +1481,152 @@ static void checkRandomGestures()
 
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// THE RAMPS THE ENGINE ACTUALLY HOLDS.
+//
+// Everything above drives a pair of loose ramps and the pointer form of
+// canSkip, which is the arithmetic. The engine holds a StripInput::Ramps and
+// calls three things on it that nothing above reaches: its constructor, its
+// latch, and the overload of canSkip that takes it. An audit found all three
+// unreached and proved it with four breakages that survived this whole file:
+// canSkip (Stage, const Ramps&) returning true, which silences the entire
+// feature on every block while the knob still moves and the project still
+// saves; Ramps::latch looping channel 0 only, which puts a 45 ms pan on the
+// front of every bounce; latch using channel 0's target for both channels; and
+// the unity seeding being dropped.
+//
+// The harness above is also a line for line copy of Ramps::latch, which is the
+// thing CLAUDE.md names: a probe that demonstrates a fault against its own
+// reimplementation of the code demonstrates nothing. So this runs the real one
+// and compares the two.
+static void checkTheRampsTheEngineHolds()
+{
+    // Seeded at unity, which is the whole reason the struct exists rather than
+    // two loose ramps in the engine.
+    {
+        StripInput::Ramps ramps;
+
+        for (int c = 0; c < numChannels; ++c)
+            check (ramps[c].value == 1.0,
+                   "a fresh Ramps starts channel " + std::to_string (c) + " at "
+                       + allDigits (ramps[c].value) + " rather than at exactly unity, "
+                         "so every strip would open fading up");
+
+        check (StripInput::canSkip (Stage{}, ramps),
+               "a fresh Ramps with a stage at rest is not skippable");
+    }
+
+    // The latch is per channel AND per that channel's own target. Asked with a
+    // trim no float can hold and one channel inverted, so a latch that reads
+    // channel 0's target for both, or only visits channel 0, cannot agree by
+    // luck.
+    {
+        const auto stage = stageOf (-4.5, true, false);
+
+        StripInput::Ramps ramps;
+        ramps.latch (stage);
+
+        for (int c = 0; c < numChannels; ++c)
+            check (ramps[c].value == stage.target (c),
+                   "latch left channel " + std::to_string (c) + " at "
+                       + allDigits (ramps[c].value) + " rather than on its own target "
+                       + allDigits (stage.target (c)));
+
+        // And the two channels really are different here, so the check above
+        // is doing work rather than comparing a number with itself.
+        check (stage.target (0) != stage.target (1),
+               "the latch case no longer has two different targets, so it proves nothing");
+
+        check (! StripInput::canSkip (stage, ramps),
+               "a latched stage that is not at unity claims to be skippable");
+    }
+
+    // The overload the engine calls must answer exactly what the arithmetic
+    // does, over every state this file knows how to build. A canSkip that
+    // always says yes dies here, and that is the breakage that would have
+    // shipped a feature which does nothing at all.
+    {
+        int yes = 0, no = 0;
+
+        for (int mask = 0; mask < 4; ++mask)
+            for (const double db : { -20.0, -4.5, 0.0, 0.1, 20.0 })
+                for (const bool latched : { false, true })
+                {
+                    const auto stage = stageOf (db, (mask & 1) != 0, (mask & 2) != 0);
+
+                    StripInput::Ramps ramps;
+                    if (latched)
+                        ramps.latch (stage);
+
+                    const bool viaRamps   = StripInput::canSkip (stage, ramps);
+                    const bool viaPointer = StripInput::canSkip (stage, ramps.per);
+
+                    check (viaRamps == viaPointer,
+                           "the two forms of canSkip disagree at " + allDigits (db)
+                               + " dB, mask " + std::to_string (mask));
+
+                    // The only yes there is: nothing inverted, no trim, and the
+                    // ramps still at home.
+                    const bool shouldSkip = mask == 0 && db == 0.0;
+
+                    check (viaRamps == shouldSkip,
+                           "canSkip said " + std::to_string (viaRamps) + " at "
+                               + allDigits (db) + " dB, mask " + std::to_string (mask));
+
+                    (viaRamps ? yes : no) += 1;
+                }
+
+        check (yes > 0 && no > 0,
+               "the canSkip sweep never saw both answers, so it is not asking anything");
+    }
+
+    // And the real pair, driven the way the engine drives it, produces the same
+    // samples as the harness above. One gesture, a flip part way through a
+    // block, run twice.
+    {
+        const double rate = 48000.0;
+        const double step = StripInput::stepPerSample (rate);
+        const auto   rest = stageOf (0.0, false, false);
+        const auto   flip = stageOf (-4.5, true, false);
+
+        constexpr int n = 1024;
+        constexpr int at = 300;
+
+        std::vector<float> fromRamps (n, 0.0f), fromHarness (n, 0.0f);
+
+        for (int c = 0; c < numChannels; ++c)
+        {
+            StripInput::Ramps ramps;
+            Engine            harness (rate);
+
+            for (int i = 0; i < n; ++i)
+            {
+                // A signal that is not symmetric about zero, so a dropped sign
+                // shows up in the samples rather than only in the gains.
+                const float x = 0.5f + 0.25f * (float) std::sin (2.0 * pi * 110.0 * (double) i / rate);
+                const auto& stage = i < at ? rest : flip;
+
+                fromRamps[(size_t) i]   = x;
+                fromHarness[(size_t) i] = x;
+
+                StripInput::applyBlock (&fromRamps[(size_t) i],   1, ramps[c],
+                                        stage.target (c), step);
+                StripInput::applyBlock (&fromHarness[(size_t) i], 1, harness.ramps[c],
+                                        stage.target (c), step);
+            }
+
+            for (int i = 0; i < n; ++i)
+                if (! sameBits (fromRamps[(size_t) i], fromHarness[(size_t) i]))
+                {
+                    fail ("channel " + std::to_string (c) + " sample " + std::to_string (i)
+                          + ": the engine's Ramps gave " + allDigits (fromRamps[(size_t) i])
+                          + " where the harness gave " + allDigits (fromHarness[(size_t) i]));
+                    break;
+                }
+        }
+    }
+}
+
 int main()
 {
     std::printf ("StripInput\n");
@@ -1511,6 +1657,9 @@ int main()
 
     std::printf (" the latch\n");
     checkLatch();
+
+    std::printf (" the ramps the engine holds\n");
+    checkTheRampsTheEngineHolds();
 
     std::printf (" the stored form\n");
     checkStoredForm();

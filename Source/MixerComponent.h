@@ -1270,6 +1270,17 @@ private:
                     {
                         safe->owner.engine.setSolo (safe->index, false);
                         safe->owner.engine.setSoloIsolate (safe->index, false);
+
+                        // And the input stage, by the same argument one step
+                        // further: a polarity invert is the one control on this
+                        // strip whose effect is only audible against another
+                        // strip, so a strip reset to its defaults and left
+                        // inverted is the hardest of all of them to notice. An
+                        // audit found this missing.
+                        safe->owner.engine.setInsertTrimDb (safe->index, 0.0);
+
+                        for (int c = 0; c < StripInput::numChannels; ++c)
+                            safe->owner.engine.setInsertPolarity (safe->index, c, false);
                     }
                 }
                 else if (result == 3)
@@ -1596,7 +1607,16 @@ private:
     // Taller than it was by the input menu and the arm button together.
     // Taller than it was by the height of the solo button and its gap, so
     // that adding solo did not come out of the fader's travel.
-    static constexpr int stripW = 66, stripH = 250, gap = 6;
+    // 297 rather than 250 because the input stage above the pan knob takes 47
+    // pixels of the strip: 26 for the trim, 2, 15 for the polarity row and 4.
+    // Strip::resized takes from the top in sequence and gives the fader
+    // whatever is left, so adding controls without adding height is a quiet
+    // regression in the fader and the meter rather than a layout that breaks:
+    // an audit measured the fader at 33 pixels and the meter at 29, against 80
+    // and 76 before, which puts the whole +10 dB above unity into 8 pixels of a
+    // control whose interval is 0.001. The grid below scrolls, so the height
+    // costs nothing but the scroll.
+    static constexpr int stripW = 66, stripH = 297, gap = 6;
 
     // The master column, which is wider than an insert's because the control
     // room sits under it and its buttons go in pairs.

@@ -242,6 +242,15 @@ public:
         // ceiling of +7.75 dB, which is 1.25 divided by 0.8 and then squared
         // rather than a figure anybody chose. A project saved under the old
         // range is translated on load, through gain: see FaderLaw.h.
+        std::atomic<float> volume { (float) FaderLaw::unityPosition };
+        std::atomic<float> pan    { 0.0f };     // -1..1
+
+        // Whether that pan control is a balance control or a panner. Balance
+        // is the default because it is what every version of this studio has
+        // done, so no project already mixed in it moves. PanLaw.h has the
+        // reasoning and the arithmetic.
+        std::atomic<PanLaw::Mode> panMode { PanLaw::defaultMode };
+
         // THE INPUT STAGE, which is in front of everything else on the strip:
         // before the effect slots, before the fader, before the sends and
         // before the meter. StripInput.h has why that is where it goes, which
@@ -258,15 +267,6 @@ public:
         // Neither applies to insert 0. See setInsertTrimDb.
         std::atomic<float>    trimDb   { 0.0f };
         std::atomic<unsigned> polarity { 0u };
-
-        std::atomic<float> volume { (float) FaderLaw::unityPosition };
-        std::atomic<float> pan    { 0.0f };     // -1..1
-
-        // Whether that pan control is a balance control or a panner. Balance
-        // is the default because it is what every version of this studio has
-        // done, so no project already mixed in it moves. PanLaw.h has the
-        // reasoning and the arithmetic.
-        std::atomic<PanLaw::Mode> panMode { PanLaw::defaultMode };
 
         std::atomic<bool>  mute   { false };
 

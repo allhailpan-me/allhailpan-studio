@@ -645,13 +645,14 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
         {
             e->setAttribute ("trim", (double) engine.getInsertTrimDb (i));
 
-            // A character per channel, which is Ardour's format for the same
-            // thing, and deliberately not an index into a list of the four
-            // combinations: an index is the failure this file keeps refusing,
-            // where a later version inserting one entry leaves every saved
-            // project meaning something else. Here it would move an inversion
-            // from one microphone to the other, which is a mix that is wrong
-            // rather than a mix that is missing something.
+            // A character per channel, channel 0 first, and deliberately not an
+            // index into a list of the four combinations: an index is the
+            // failure this file keeps refusing, where a later version inserting
+            // one entry leaves every saved project meaning something else. Here
+            // it would move an inversion from one microphone to the other,
+            // which is a mix that is wrong rather than a mix that is missing
+            // something. StripInput.h has the order, and why it is that way
+            // round rather than Ardour's, which reads the opposite way.
             e->setAttribute ("polarity", juce::String (engine.getInsertPolarity (i).toStored()));
         }
 
