@@ -18,19 +18,243 @@ landed in #102 earlier today, together with the engine wiring in
 Picked over the one remaining JUCE free header with no test, `Fx/Unit.h`, for
 the fourth night running and for the same reason: nothing in the tree includes
 it, `Fx/Plugin.h` still does not exist, and the three observations an earlier
-night recorded about it are still the whole of what can be said. Nothing in it
-can be heard.
+night recorded about it are still the whole of what can be said about it.
+Nothing in it can be heard.
 
 This can. It is a signal path change at the head of all sixteen strips, it is
-new state in the project file, and it is a day old. Every category CLAUDE.md
-says to check an audio change against applies to it at once: whether the
-export path matches the playback path, whether new state is saved, restored
-and reset, whether the audio thread allocates, and whether `updateLatency` is
-owed a call.
+new state in the project file, and it was a day old. Every category CLAUDE.md
+says to check an audio change against applies to it at once.
 
-### Status
+### What was wrong: a published figure that is a travel and not a time
 
-In progress. Nothing concluded yet.
+**`StripInput.h` said "a full flip is 10 ms" with no qualifier.**
+`AudioEngine.cpp` said a bounce with a trim set "would fade up to it over the
+first 5 ms". `RELEASE_NOTES.md` told the owner the crossover "is ten
+milliseconds". All three are true at one setting of the trim and nowhere else.
+
+Two decisions multiply, and neither comment noticed that they do.
+
+The polarity is **folded into the trim's gain as its sign**, which the header
+argues for and which is a real decision with three reasons given for it. So a
+flip travels twice the trim's gain rather than twice unity. And the ramp is
+`GainRamp::Ramp`, a **slew limiter**, not a one pole: `value` moves by a fixed
+`step` per sample and clamps on arrival, so the time it takes is the distance
+over the step. `GainRamp.h` is explicit about that property on its own account,
+"a move from the fader's +10 dB ceiling down to silence takes 3.16 times as long
+because it is 3.16 times as far".
+
+A flip therefore takes `2 * trimGain(db) * rampSeconds`. Across the trim's own
+range of plus and minus 20 dB that is a factor of ten in each direction.
+Measured at all four rates the studio opens at:
+
+| trim | gain | flip at 48 kHz |
+|---|---|---|
+| -20 dB | 0.1 | 1.02 ms |
+| -6 dB | 0.501 | 5.02 ms |
+| 0 dB (the detent) | 1.0 | 10.02 ms |
+| +6 dB | 1.995 | 19.96 ms |
+| +20 dB | 10.0 | 100.02 ms |
+
+**What it would have sounded like.** Flip the polarity on a quiet direct
+injection trimmed up to +20 dB with the transport rolling, which is the
+workflow the release notes describe, and that strip ducks out and back over a
+tenth of a second instead of a hundredth. It never clicks and the blend comes
+good at the end of it, so it reads as a button that responds slowly rather than
+as a fault, which is why nobody would report it. At the other end of the range
+a flip is 1 ms.
+
+### The Ardour corroboration was the load bearing mistake
+
+The sentence that made the figure look checked was: "it is the same order as
+the 1.28 ms Ardour's one pole spends there, which is the only corroboration
+available for it."
+
+Read from a sparse clone of Ardour rather than from the earlier citation:
+
+- `polarity_processor.cc:70-73` ramps `_current_gain[chn]` toward
+  `_control->inverted (chn) ? -1.f : 1.f`. **Plus or minus one only, never
+  scaled by the trim**, which is a separate `Amp` entirely.
+- `amp.cc:277-283` is `lpf += a * (target - lpf)`, a one pole. **Its time to
+  arrive does not depend on how far it has to go.**
+
+So a flip in Ardour is the same duration at every trim for two independent
+reasons. This header took **the fold from Ardour's sends**
+(`delivery.cc:723-725`, `desired_gain *= -1`, which is a real citation and
+checks out) and **the timing from Ardour's routes**, and Ardour never has both
+at once. The 1.28 ms figure is comparable to the 1 ms this stage spends near
+zero, which is the trim independent number, and to nothing else in it.
+
+The header also said Ardour "keeps a separate processor for a route's polarity
+only because its strip is a list of processors". Being separate is what holds
+its flip to a travel of two whatever its trim is doing. That its strip is a
+list of processors is how it is able to, not why it bothers.
+
+### Why the code is left alone and the claims corrected
+
+The half of the published claim that decides between a dip and a click does not
+scale, and that is the whole reason this is a comment fix rather than a code
+fix:
+
+- **The worst move from one sample to the next is the step times the sample**,
+  so it is the same at every trim. A flip at +20 dB is ten times as long and
+  moves no faster. Measured 0.00454 at 44.1 kHz against a step of 0.00454, at
+  every trim in the range.
+- **The time the gain spends within a tenth of full scale** is two tenths of a
+  unit of travel wherever it starts from, so it is about 1 ms at every trim in
+  range. At the bottom of the range the whole flip is inside it, which is the
+  same number arrived at from the other side.
+
+Making the duration trim independent would mean a separate sign ramp
+multiplied into the trim's, which is what Ardour has. That costs the three
+things the fold is argued for, one of which is that a flip and a trim moving at
+the same moment cannot dip further than either alone, and it is a behaviour
+change to a day old feature rather than a hardening one. It is recorded here as
+available to a later night, and `StripInputTest` now pins the ratios so that
+such a night has to come and change a number rather than quietly make the old
+claim true again.
+
+### Mutation testing: 26 breakages, 25 caught, 1 provable no-op
+
+Every broken copy compiled with `Tests/run.sh`'s own flags, sanitizers and
+`-D_GLIBCXX_ASSERTIONS` included.
+
+| # | mutation | result |
+|---|---|---|
+| m1 | the trim range becomes 24 dB | caught |
+| m2 | the NaN guard on the trim is removed | caught |
+| m3 | the trim is clamped at the top only | caught |
+| m4 | the decibel convention becomes the power one | caught |
+| m5 | the exact unity early return is removed | **survived**, provable no-op |
+| m6 | unity is returned for every negative trim | caught |
+| m7 | the polarity bit order becomes Ardour's | caught |
+| m8 | the sign arrives through a decibel conversion, -0.999999 | caught |
+| m9 | `none()` always says nothing is inverted | caught |
+| m10 | a stored character that is not a one reads as inverted | caught |
+| m11 | a stored string shorter than the strip is read off the end | caught, by ASAN |
+| m12 | the stored form is written channel 1 first | caught |
+| m13 | the polarity is dropped from the target | caught |
+| m14 | the trim is dropped from the target | caught |
+| m15 | unity is tested with an epsilon instead of exactly | caught |
+| m16 | the ramps are seeded at silence | caught |
+| m17 | only channel 0 is latched | caught |
+| m18 | the ramp span is doubled | caught |
+| m19 | the gain is read before it is advanced | caught |
+| m20 | the skip stops asking whether the ramps have arrived | caught |
+| m21 | the skip stops asking whether the controls are at unity | caught |
+| m22 | the step is scaled so a flip takes the same time at every trim | caught |
+| m23 | both channels read ramp 0 | caught |
+| m24 | `applyBlock` walks one past the block | caught, by ASAN |
+| m25 | a NaN trim comes back as the top of the range | caught |
+| m26 | the step forgets the sample rate | caught |
+
+**The no-op, m5.** Removing the `clamped == 0.0` early return leaves
+`std::pow (10.0, 0.0)`, and the C standard requires `pow (x, +-0)` to be
+exactly 1 for every `x`, NaN included. So no check can separate the two on a
+conforming library, and the test's existing assertion that 0 dB is exactly 1.0
+passes either way. The header already says the early return is there to put the
+guarantee where a reader can see it rather than to make it true, which is the
+honest version, and it is kept as insurance against a library that breaks the
+standard. Not bent until it failed.
+
+**The test was not weaker than it looked, and that is worth recording as
+clearly as a gap would be.** 25 of 26, with the one survivor provable, is the
+strongest first pass any night here has measured. In particular m22, the
+mutation that makes a flip take the same time at every trim, is caught by the
+test **as it was before tonight**, by the generated gestures' slew rate bound,
+which notices a gain moving faster than the step allows. The gap was not in the
+test's strength.
+
+**It was in what the test measured versus what the header published.**
+`checkFlipDurationIsATime` measures the flip at the detent and says so in its
+own comment: "a travel of two gain units". It is correct and honestly scoped.
+The header took its answer and published it for every setting. That is the
+shape CLAUDE.md already records for the spectrum analyser, whose published
+figures were measured in the one configuration of the whole matrix where they
+held, and three of them were wrong. Here it is one figure and one of it was
+wrong.
+
+### What is now proven that was not
+
+- a flip takes `2 * trimGain * rampSeconds` at seven trims across the range and
+  at 44.1, 48, 96 and 192 kHz, to within two samples
+- the three figures the header now publishes, 1 ms, 10 ms and 100 ms, come out
+  of a measurement in the suite rather than out of a comment
+- the ratios between them are 9.981 and 9.816 against a gain ratio of ten,
+  asserted, so no trim independent stage can pass without the number being
+  changed deliberately
+- the worst sample to sample move is the step alone at every trim, scaled by
+  the gain's own ulp rather than by the signal's, which is the correction
+  check 5 carries and which has to be scaled by the gain and not by the signal
+  to hold at +20 dB
+- the time within a tenth of full scale is 1 ms at every trim in range
+
+### The wiring around it, which an auditor read separately and found sound
+
+Checked against CLAUDE.md's list, by reading rather than by taking the pull
+request's word for it. Recorded so the next night does not repeat it.
+
+- **Export matches playback.** The stage is inside `processInsert`, which has
+  exactly four call sites, two in the device callback and two in
+  `renderOffline` (`AudioEngine.cpp:2162`, `:2179`, `:4095`, `:4107`). There is
+  no second copy of it. The pre fader send tap (`:3066`) and the meter
+  (`:3178`) are both downstream of it, and `mixMonitorInput` (`:2150`) runs
+  before the insert loop, so monitoring carries it, which is what makes the
+  control usable while playing.
+- **Both recorders are upstream of it**, as the header claims: the input
+  recorders read `inputChannelData` (`:1946`) and the instrument recorder reads
+  a channel's own output (`:2136`). A take on disk carries neither control.
+- **Insert 0 agrees in all three places.** The engine guards with `index >= 1`
+  and the five accessors guard `index <= 0`; `MixerComponent` constructs the
+  three components on strip 0 but never configures, adds or lays them out; and
+  `ProjectIO` both saves and loads inside `if (i > 0)`. So there is no control
+  that does nothing and no file value the engine ignores.
+- **New state has all four.** Saved (`ProjectIO.cpp:646`, `:656`), restored
+  (`:1093-1099`), reset (`resetEngine`, `:453-454`, reached from both paths
+  that start a project), and correctly **not** undoable: `Project::capture`
+  holds no mixer state at all, and the trim and polarity call `edited()` the
+  way the fader and pan do. The format version is bumped to 12 and a newer file
+  is refused.
+- **`slot.inputRamps` is not reset on a load, and that is not a fault.** The
+  ramps are audio thread state. Worst case is a strip whose ramps are settled
+  at 10.0 when a project with no trim opens, which slews back over 45 ms, and
+  it is silent because `clearSession` stops and rewinds the transport before
+  `resetEngine` and `processInsert` runs on every callback whether or not the
+  transport rolls. `stripRamps` is not reset either, so the behaviour matches
+  the fader and the pan. Chased, so nobody chases it again.
+- **The audio thread is clean.** `insertInputStage` reads two atomics and
+  returns a 16 byte trivially copyable aggregate. No allocation, no lock, no
+  logging; `toStored`, the one thing in the header that allocates, is reached
+  only from the save. The read modify write in `setInsertPolarity` is safe
+  because every writer is the message thread and the audio thread reads the
+  mask in one load, so it cannot see a strip half flipped.
+- **`updateLatency` is not owed a call.** `LatencyGraph::Insert` has three
+  fields and neither a sign nor a scalar can contribute to any of them, and
+  nothing in the stage holds a sample of history or changes a channel count.
+  The header's framing, that the claim is kept true by declaring nothing rather
+  than by a check, is the honest one and matches the code.
+- **A sample rate or block size change latches the ramps** rather than
+  re-timing them under a new step (`:1630`), and `stepPerSample (0.0)` is
+  guarded inside `GainRamp::stepPerSample`.
+
+### Two things recorded rather than fixed
+
+**Every send arriving at a strip passes through that strip's trim and
+polarity.** `routeSends` adds into `insertSlots[to].buffer` and the rule that a
+send may only feed a higher numbered insert means every send into a strip has
+landed before `processInsert` runs for it. So a reverb bus with a +12 dB trim
+boosts everything sent to it, and a polarity invert on a bus inverts its
+returns too. The header's "WHERE THE STAGE SITS" section enumerates what the
+stage is ahead of and sends arriving are the one item in the path it never
+mentions. Not fixable by moving the line: this engine has no separate return
+point, sends and sources share one buffer. Worth knowing before anybody puts a
+trim on a bus.
+
+**`Research/BACKLOG.md:382` lists a departure from the sources that is not
+one.** "The flip is given its own time rather than the level time." It is given
+exactly the level time: `rampSeconds = GainRamp::levelSeconds`, and the header
+says so. It is its own *constant* so a later night can change it, which is not
+its own *time*. It sits in a numbered list of five departures, so it inflates
+the count.
 
 ---
 

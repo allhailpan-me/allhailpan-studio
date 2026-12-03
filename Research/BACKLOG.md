@@ -377,14 +377,26 @@ at length in that header: it arrives exactly, so a settled strip is one exact
 multiply and a steady mix is bit identical from block to block, where Ardour
 needs an epsilon snap in four places because its one pole never arrives. A
 target of minus one needs nothing added to it. At the existing `levelSeconds`
-the full travel from +1 to -1 is 10 ms at every sample rate.
+the full travel from +1 to -1 is 10 ms at every sample rate, which is the travel
+at the trim's detent and not at every trim: see below.
 
-**The flip is given its own time rather than the level time.** 10 ms of travel
-means about 1 ms where the gain is within a tenth of zero, which is a short dip
-rather than a click, and it is the same figure Ardour's one pole produces
-(1.28 ms under a tenth). The choice of figure is admitted as a choice: no
-reference publishes one and no audibility threshold for the artifact exists in
-the literature, which `GainRamp.h` already found and recorded.
+**The flip is given a constant of its own, set to the level time.** Not a
+different time, which an earlier version of this heading claimed and which
+inflated this list by one: `rampSeconds = GainRamp::levelSeconds`, so a trim and
+a fader of the same travel move at the same speed. It is a constant of its own
+only so that a later night can change it without changing every fader.
+
+The 10 ms is a travel and not a time, and the audit of 2026-12-03 is where that
+is set out. It scales with the trim, because the sign is folded into the trim's
+gain and the ramp is a slew limiter: 1 ms at -20 dB, 10 ms at the detent, 100 ms
+at +20 dB. What does not scale is the figure the dip argument rests on, about
+1 ms within a tenth of full scale, because that is two tenths of a unit of
+travel wherever it starts. Ardour's 1.28 ms is comparable to that number and to
+nothing else here, since its polarity ramps between plus and minus one only and
+through a one pole whose arrival does not depend on the distance. The choice of
+figure is admitted as a choice: no reference publishes one and no audibility
+threshold for the artifact exists in the literature, which `GainRamp.h` already
+found and recorded.
 
 **Insert 0 has no input stage.** Ardour's master takes both. This studio treats
 insert 0 as a different object in four other places already, each written down:
