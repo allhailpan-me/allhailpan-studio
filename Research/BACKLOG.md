@@ -402,6 +402,150 @@ long way and the same argument the send ramps already make for their settled
 path. It is exact rather than approximate because the trim law returns exactly
 1.0 at 0 dB, which the test asserts as a property of its own.
 
+### What is in the tree
+
+- `Source/StripInput.h`, with no JUCE in it: the trim law, the polarity as a bit
+  per channel with its stored form, the two folded into one signed target per
+  channel, the pair of ramps the engine holds, and the two questions the engine
+  asks per block, which are whether the stage can be skipped and what one
+  channel of one block comes to.
+- `Source/AudioEngine.{h,cpp}`: the two controls as atomics on `InsertControls`,
+  the ramps on `InsertSlot`, the stage at the head of `processInsert`, the latch
+  beside every other latch in `latchGainRamps`, and five accessors that all
+  refuse insert 0.
+- `Source/ProjectIO.cpp`: saved, loaded, reset in `resetEngine`, at format
+  version 12.
+- `Source/MixerComponent.h`: the trim knob and the two polarity buttons at the
+  top of the strip, which is where they are in the signal path, and the strip 47
+  pixels taller to carry them.
+- `Tests/StripInputTest.cpp`.
+
+### Mutation testing: 32 tried, 30 caught, and the two survivors are proved
+
+The `test-author` agent wrote the test and mutated the header 28 times, catching
+26, each broken copy compiled with the sanitizers exactly as `Tests/run.sh` has
+them. Four more came out of the audit and are described below; all four are
+caught now, and the control case was re-run to show the harness still passes
+the real header.
+
+The two survivors are both genuine no-ops and both were re-derived
+independently by the auditor rather than taken on trust. `trimGain`'s exact
+unity early return: IEEE 754 and C99 Annex F.10.4.4 require `pow (x, +-0)` to be
+exactly 1.0 for any `x`, so removing it changes nothing, and the header already
+says the line is for the reader rather than for the arithmetic. `canSkip`
+comparing a ramp against `stage.target (c)` rather than against 1.0: the
+function has already returned on `! isUnity()`, and `isUnity` is exactly "no
+channel's target differs from 1.0", so the two calls are the same call.
+
+Three things the mutation run paid for rather than confirmed: a check that was
+being reached only through a sanitizer abort, which lost its diagnostics and now
+reports in words; a latch case that used a trim of -4.5 dB, whose gain no float
+can hold, which is what pins the multiply to double; and the discovery that
+three breakages of the bounds guards are out of bounds reads that only the
+sanitized build catches, which is `CLAUDE.md`'s own warning arriving again.
+
+### What the audit found, which was four things and one of them is the night's lesson
+
+The `auditor` agent was given the diff and the ten claims the change makes. It
+broke two of them, found a user visible regression nothing in the diff
+accounted for, and verified every citation against a fresh clone of Ardour at
+the commit this entry names.
+
+**The strip grew 47 pixels of controls and did not grow 47 pixels.**
+`Strip::resized` takes from the top in sequence and gives the fader whatever is
+left, so adding a row is not a layout that breaks but a fader that quietly
+shrinks: it measured 33 pixels against 80 before, and the meter 29 against 76,
+which puts the whole +10 dB above unity into 8 pixels of a control whose
+interval is 0.001. The file two lines below the new block already cites an audit
+that measured text to the pixel on the mute and solo buttons, and nobody
+measured this. `stripH` is 297 now.
+
+**The test never touched `StripInput::Ramps`, which is the only part of the
+header the engine's ramps go through.** It drove a pair of loose ramps and its
+own line for line copy of `Ramps::latch`, which is exactly what `CLAUDE.md`
+names: a probe that demonstrates a fault against its own reimplementation of the
+code demonstrates nothing. Four breakages survived the whole sanitized suite,
+and the first of them is the reason this entry is worth reading:
+
+**`canSkip` over a `Ramps` returning `true` silences the entire feature on
+every block, and nothing anywhere says so.** The knob still moves, the button
+still lights, the project still saves and loads, no meter changes, nothing
+errors. That is the same fault as the reported latency of zero that would have
+defeated the whole ASIO fix, and the same as the modulation sum flattened back
+to the number it started at: a guard that defeats the feature it guards. The
+other three were `latch` visiting channel 0 only, which is a 45 ms pan on the
+front of every bounce at +20 dB; `latch` using channel 0's target for both
+channels, so a strip with one side inverted slews across zero at the head of a
+render; and the unity seeding dropped, which is masked today by
+`audioDeviceAboutToStart` latching and would be a strip fading up the moment
+anything stopped latching.
+
+The general lesson, which is not about this feature: **a test that builds its
+own copy of the thing under test will pass every breakage of the real one, and
+the copy looks like a test harness rather than like a mistake.** The harness
+here was correct, well commented and exactly wrong, and what found it was
+asking which entry points the engine actually calls and grepping the test for
+them. Worth doing on any header whose caller holds state on its behalf.
+
+**"Reset this strip" left the input stage alone.** The menu item resets the
+fader, the pan, the mute, the solo and the solo isolate, and the new controls
+were not added to it. Its own comment is the argument against that: a strip
+reset to its defaults and left solo isolated behaves differently from every
+other one with nothing to say so, and a polarity invert is the stronger case,
+because it is the one control on a strip whose effect is only audible against
+another strip.
+
+**And the stored string is not Ardour's format, though two comments said it
+was.** `PhaseControl::get_state` prints its bitset through boost, whose contract
+for `to_string` is that character `i` is bit `size() - 1 - i`, while its channel
+0 is bit 0. So Ardour writes `"01"` for the case this writes `"10"`: the same two
+characters with opposite meanings. Nothing is misread, because the save, the
+load and the test all agree with each other. The fault was entirely in the
+claim, which is the third time in this file that a comment has been the defect,
+and anybody who believed it and wrote an import would have put the inversion on
+the wrong microphone. The order here is kept, because channel 0 first is the one
+that survives the strip getting wider, and the comment says that now instead of
+borrowing an authority that reads the other way.
+
+What the audit could not break, having tried: that playback and the export
+cannot diverge, traced through every producer that writes into an insert buffer
+including both send taps, the stems, the preview, the metronome and monitoring;
+that the compensation graph does not move, and that neither `updateLatency` nor
+`updateSolo` is owed a call; that both recorders tap upstream, verified from the
+code rather than from the comment, and the loopback measurement with them; that
+a strip at rest is bit identical to before the change; that no path leaves a
+ramp at zero or mid travel into a render; that insert 0 cannot be given an input
+stage, including through a hand edited file; that a file older than 12 opens
+identically and a corrupt attribute comes back safe rather than wrong; and that
+nothing added to the callback allocates, locks or logs. Every one of the
+fourteen Ardour citations in the header and this entry was checked against the
+real source and is exact, and the four figures quoted from Ardour's one pole
+were re-derived.
+
+Two notes it left that are not findings: `trimDb` is an atomic float while the
+control, the clamp and the file are all double, so 0.1 dB comes back as
+0.10000000149011612, which matters nowhere because the only exactness anything
+claims is at 0 dB; and the glyph variable is named `phi` while holding a slashed
+O, which is copied verbatim from the control room section including the name, so
+the new code is consistent with the old and the inconsistency predates it.
+
+### What is deliberately not built
+
+- **No per strip delay**, which is the other half of time aligning two
+  microphones and the better half. It needs `LatencyGraph.h`, held by #72, and
+  the finding that this half does not is what made tonight available.
+- **No detent on the trim**, which two references have. Both are a dead zone a
+  drag can pass through rather than a snap, which is a slider behaviour of its
+  own, and the thing that is easy to write instead would repeat a fault this
+  project already names at the fader: a snap at unity makes -0.3 dB unreachable,
+  and a trim is exactly where a third of a decibel is the point.
+- **No per send polarity**, which Ardour has (`delivery.cc:723-725`). A send is
+  a copy of a strip that already carries the strip's polarity, so this is a
+  second control for an unusual case rather than the missing one.
+- **No phase rotator or all pass alignment**, and it is rejected rather than
+  deferred. It has frequency dependent group delay, so it is not latency free,
+  and putting it beside a polarity button is how the two get confused.
+
 
 ## 2026-12-01: noise shaping on the 16 bit export, designed rather than tabulated
 
