@@ -672,8 +672,12 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
         // The input stage too, and for the same reason as everything else in
         // this function: a bounce taken straight after a polarity flip would
         // otherwise start with the tail of that flip on the front of the file,
-        // and a bounce with a trim set would fade up to it over the first
-        // 5 ms. Insert 0's stage does nothing, so this puts its ramps at unity.
+        // and a bounce with a trim set would fade from unity to it across the
+        // front. How long that fade would be is the trim's own business, not a
+        // fixed figure: the ramp is a slew limiter, so it is the distance over
+        // the step, which at +20 dB is nine gain units and 45 ms. StripInput.h
+        // sets out why the stage's times go with its trim.
+        // Insert 0's stage does nothing, so this puts its ramps at unity.
         slot.inputRamps.latch (insertInputStage (i));
 
         for (int sendIndex = 0; sendIndex < kNumSends; ++sendIndex)

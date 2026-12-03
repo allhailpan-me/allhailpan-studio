@@ -120,7 +120,9 @@ namespace StripInput
     inline constexpr double trimRangeDb = 20.0;
 
     /** How long a gain in this stage takes to travel one unit, which makes a
-        full polarity flip, a travel of two, take twice this.
+        polarity flip at the detent, a travel of two, take twice this. Away
+        from the detent it takes longer or less, in proportion to the trim, for
+        the reason set out at the end of this comment.
 
         This figure is the project's own choice and that is admitted here rather
         than implied otherwise, which is the same admission GainRamp.h makes
@@ -152,10 +154,47 @@ namespace StripInput
         night that wants the dip shorter can change this without changing every
         fader in the studio.
 
-        At this figure a full flip is 10 ms, of which about 1 ms is spent within
-        a tenth of zero. That is a short dip rather than a click, and it is the
-        same order as the 1.28 ms Ardour's one pole spends there, which is the
-        only corroboration available for it. */
+        At this figure a flip at the detent is 10 ms, of which about 1 ms is
+        spent within a tenth of zero. That is a short dip rather than a click.
+
+        THE 10 MS IS A TRAVEL AND NOT A TIME, so it scales with the trim, and
+        an earlier version of this comment published it as the whole answer.
+        Two decisions multiply. The polarity is folded into the trim's gain as
+        its sign below, so a flip travels twice the trim's gain rather than
+        twice unity; and the ramp is a slew limiter rather than a one pole, so
+        what it takes is that distance over a fixed step rather than a time
+        constant. Across the trim's own range the product is a factor of ten in
+        each direction, measured at every rate the studio opens at: 1 ms at
+        -20 dB, 10 ms at the detent, 100 ms at +20 dB.
+
+        So flipping a quiet direct injection that has been trimmed up to +20 dB
+        while the transport rolls ducks that strip out and back over a tenth of
+        a second rather than a hundredth. That is the whole of what is wrong
+        with it: it is still smooth, it still cannot click, and the blend still
+        comes good at the end of it.
+
+        What does not scale is the half of the claim that decides between a dip
+        and a click, which is why the duration is written down here rather than
+        corrected in the code. The worst move from one sample to the next is the
+        step times the sample, so it is the same at every trim: a flip at +20 dB
+        is ten times as long and moves no faster. And the time the gain spends
+        within a tenth of full scale is two tenths of a unit of travel wherever
+        it starts, so it is about 1 ms at every trim in range. Both are asserted
+        across the range in StripInputTest, which also pins the ratios, so a
+        later night that decides the dip at the top is too long has to change
+        that number rather than quietly making the old claim true again.
+
+        ARDOUR IS NOT A CORROBORATION OF THE 10 MS and the earlier comment
+        should not have read it as one. Its PolarityProcessor ramps a gain
+        between plus and minus one only, never scaled by its trim, which is a
+        separate Amp (polarity_processor.cc:70-73), and Amp::apply_gain is a one
+        pole, whose time to arrive does not depend on how far it has to go
+        (amp.cc:277-283). A flip there is the same duration at every trim for
+        two independent reasons. This one is not, for the one reason that it
+        takes the fold from Ardour's sends and the timing from Ardour's routes,
+        and Ardour never has both at once. The 1.28 ms its one pole spends near
+        zero is comparable to the 1 ms figure above, which is the trim
+        independent one, and to nothing else here. */
     inline constexpr double rampSeconds = GainRamp::levelSeconds;
 
     /** The trim in decibels, held to its range.
@@ -291,9 +330,17 @@ namespace StripInput
         A flip travels continuously through zero to the other side, because the
         ramp below carries it, so there is no step to click. Ardour does exactly
         this for the polarity of a send, where Delivery::target_gain multiplies
-        its target by minus one (delivery.cc:723-725), and keeps a separate
-        processor for a route's polarity only because its strip is a list of
-        processors. Folding them is the same arithmetic with one state.
+        its target by minus one (delivery.cc:723-725).
+
+        Folding them is the same arithmetic with one state, in the steady state.
+        It is not the same while the gain is moving, and that is the price of it
+        rather than an argument against it: ramping a product is not ramping the
+        sign and then applying the scalar, so the travel carries the trim's
+        magnitude and the duration goes with it. The figure and the measurement
+        are at rampSeconds above. Ardour keeps a separate processor for a
+        route's polarity, which is what holds its own flip to a travel of two
+        whatever its trim is doing; that its strip is a list of processors is
+        how it is able to, not why it bothers.
 
         A flip and a trim move at the same moment cannot fight each other, which
         two independent ramps multiplied together could: each would be part way
