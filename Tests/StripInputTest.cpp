@@ -909,6 +909,175 @@ static void checkFlipDurationIsATime()
 }
 
 // ---------------------------------------------------------------------------
+// 7b. And how long it takes across the trim's own range, which is a different
+//     claim from the one above.
+//
+// The check above measures a flip at the detent and says so: "a travel of two
+// gain units". The header published that answer as the whole of it, and it is
+// not, because two things multiply.
+//
+// The polarity is folded into the trim's gain as its sign, so a flip travels
+// twice the trim's gain rather than twice unity. And the ramp is a slew
+// limiter, so the time it takes is that distance over a fixed step rather than
+// a time constant. Across the trim's own range the product is a factor of ten
+// in each direction, and nothing in the repository measured it anywhere but
+// the detent.
+//
+// Two things do not scale, and both are asserted here, because they are the
+// half of the published claim that survives and the reason the duration is
+// recorded rather than corrected: the worst move from one sample to the next,
+// which is what decides whether a flip clicks rather than dips, and the time
+// the gain spends within a tenth of full scale.
+//
+// Measured a sample at a time so the duration is read at sample resolution.
+// That the samples do not depend on the block size is check 6.
+
+struct FlipMeasurement
+{
+    int    samples                 = 0;
+    double worstJump               = 0.0;
+    int    withinATenthOfFullScale = 0;
+    int    withinATenthOfItsLevel  = 0;
+};
+
+static FlipMeasurement measureFlip (double trimDb, double sampleRate)
+{
+    const double step   = StripInput::stepPerSample (sampleRate);
+    const double target = stageOf (trimDb, true, false).target (0);
+    const double level  = StripInput::trimGain (trimDb);
+
+    StripInput::Ramps r;
+    r.latch (stageOf (trimDb, false, false));
+
+    FlipMeasurement m;
+    double previous = r[0].value;
+
+    // A second is more than any flip in range can need, and it stops a broken
+    // step from spinning here rather than failing.
+    const int ceiling = (int) sampleRate;
+
+    while (! r[0].settled (target) && m.samples < ceiling)
+    {
+        float sample = 1.0f;        // a direct current, so the sample is the gain
+        StripInput::applyBlock (&sample, 1, r[0], target, step);
+
+        const double gain = (double) sample;
+
+        m.worstJump = std::max (m.worstJump, std::abs (gain - previous));
+
+        if (std::abs (gain) <= 0.1)
+            ++m.withinATenthOfFullScale;
+
+        if (std::abs (gain) <= 0.1 * level)
+            ++m.withinATenthOfItsLevel;
+
+        previous = gain;
+        ++m.samples;
+    }
+
+    return m;
+}
+
+static void checkFlipDurationAcrossTheTrimRange()
+{
+    const double rates[] = { 44100.0, 48000.0, 96000.0, 192000.0 };
+    const double trims[] = { -20.0, -12.0, -6.0, 0.0, 6.0, 12.0, 20.0 };
+
+    for (double rate : rates)
+    {
+        const double step = StripInput::stepPerSample (rate);
+
+        for (double db : trims)
+        {
+            const auto m = measureFlip (db, rate);
+
+            check (m.samples > 0 && m.samples < (int) rate,
+                   "a flip at " + allDigits (db) + " dB never arrived at "
+                       + allDigits (rate) + " Hz");
+
+            if (m.samples <= 0 || m.samples >= (int) rate)
+                continue;
+
+            // The law, stated as the distance over the step rather than as a
+            // number: twice the trim's gain, because the sign is folded into
+            // it, at the one step the stage has.
+            const double seconds  = (double) m.samples / rate;
+            const double expected = 2.0 * StripInput::trimGain (db) * StripInput::rampSeconds;
+
+            check (std::abs (seconds - expected) <= 2.0 / rate,
+                   "a flip at " + allDigits (db) + " dB took "
+                       + allDigits (1000.0 * seconds) + " ms at " + allDigits (rate)
+                       + " Hz, not the " + allDigits (1000.0 * expected)
+                       + " its travel over its step comes to");
+
+            // No click at any trim. The worst move from one sample to the next
+            // is the step times the sample, and the sample here is full scale,
+            // so the bound is the step itself at every trim: a flip at +20 dB
+            // is ten times as long but moves no faster.
+            //
+            // Plus the same rounding correction check 5 carries, and it has to
+            // be scaled by the gain and not by the signal. The sample is read
+            // back as a float of magnitude up to the trim's gain, so at +20 dB
+            // an ulp is ten times what it is at the detent, which is five
+            // orders below the step there and one order below it here.
+            const double level    = StripInput::trimGain (db);
+            const double rounding = 4.0 * std::ldexp (level, -24);
+
+            check (m.worstJump <= step * 1.0 + rounding,
+                   "a flip at " + allDigits (db) + " dB moved "
+                       + allDigits (m.worstJump) + " in one sample at "
+                       + allDigits (rate) + " Hz, past a bound of "
+                       + allDigits (step + rounding));
+
+            // And the time spent near silence is the trim independent figure:
+            // a travel of two tenths of a unit through zero wherever it starts
+            // from, which is a fifth of the published span at every trim in
+            // range. At the bottom of the range the whole flip is inside it,
+            // which is the same number arrived at from the other side.
+            const double nearSilence = (double) m.withinATenthOfFullScale / rate;
+            const double expectedNear = 0.2 * StripInput::rampSeconds;
+
+            check (std::abs (nearSilence - expectedNear) <= 2.0 / rate,
+                   "a flip at " + allDigits (db) + " dB spent "
+                       + allDigits (1000.0 * nearSilence)
+                       + " ms within a tenth of full scale at " + allDigits (rate)
+                       + " Hz, not the " + allDigits (1000.0 * expectedNear)
+                       + " two tenths of a unit of travel comes to");
+        }
+    }
+
+    // The three figures the header now publishes, at one rate, so a reader can
+    // find them in the output rather than deriving them.
+    std::printf ("  at 48 kHz: a flip takes %.4f ms at -20 dB, %.4f ms at the"
+                 " detent, %.4f ms at +20 dB\n",
+                 1000.0 * measureFlip (-20.0, 48000.0).samples / 48000.0,
+                 1000.0 * measureFlip (  0.0, 48000.0).samples / 48000.0,
+                 1000.0 * measureFlip ( 20.0, 48000.0).samples / 48000.0);
+
+    // The ratios, which is what makes this a claim no trim independent stage
+    // could satisfy. A sign ramped between plus and minus one on its own, which
+    // is what Ardour's PolarityProcessor does, or any one pole, which is what
+    // Ardour's Amp does, would pass every check above at the detent and fail
+    // these two. They are here so that a later night which decides the dip at
+    // the top of the range is too long has to come and change this number
+    // rather than quietly making the header's old claim true again.
+    const double bottom = (double) measureFlip (-20.0, 48000.0).samples;
+    const double detent = (double) measureFlip (  0.0, 48000.0).samples;
+    const double top    = (double) measureFlip ( 20.0, 48000.0).samples;
+
+    check (std::abs (top / detent - 10.0) <= 0.1,
+           "a flip at +20 dB is " + allDigits (top / detent)
+               + " times the detent's, not the ten its gain comes to");
+
+    check (std::abs (detent / bottom - 10.0) <= 0.4,
+           "a flip at the detent is " + allDigits (detent / bottom)
+               + " times the one at -20 dB, not the ten its gain comes to");
+
+    std::printf ("  the ratios are %.3f and %.3f against a gain ratio of ten\n",
+                 top / detent, detent / bottom);
+}
+
+// ---------------------------------------------------------------------------
 // 8. The ramps are per channel, and they carry their state across blocks.
 
 static void checkPerChannelAndAcrossBlocks()
@@ -1651,6 +1820,9 @@ int main()
 
     std::printf (" the same time at every sample rate\n");
     checkFlipDurationIsATime();
+
+    std::printf (" and how long across the trim's own range\n");
+    checkFlipDurationAcrossTheTrimRange();
 
     std::printf (" per channel, and across blocks\n");
     checkPerChannelAndAcrossBlocks();

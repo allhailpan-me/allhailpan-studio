@@ -29,8 +29,12 @@ sounds thinner and smaller; the right way round sounds like the amp in the
 room. Check it against the mono fold under the master, which is where the
 problem is loudest. You can flip it while the transport is rolling and while
 you are playing through it, which is the only way the control is any use, and
-it will not click when you do: it crosses over in ten milliseconds rather than
-jumping.
+it will not click when you do: it crosses over rather than jumping. How quick
+the crossover is follows the trim, because the two share one gain. With the
+trim parked it is about a hundredth of a second. If you have trimmed a quiet
+direct injection a long way up, it is longer, up to about a tenth of a second
+at the top of the trim's range, which you will hear as the strip dipping out
+and back rather than as a click.
 
 **It does not touch what you have already recorded.** The take on disk is the
 take, untouched, however these controls are set. That is deliberate and it is
