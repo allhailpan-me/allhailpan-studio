@@ -7,6 +7,33 @@ Newest first.
 
 ---
 
+## 2026-12-03: the input stage at the head of every strip, merged the same day
+
+### What is being looked at
+
+`Source/StripInput.h` (425 lines) and `Tests/StripInputTest.cpp` (1681), which
+landed in #102 earlier today, together with the engine wiring in
+`AudioEngine.cpp` and `AudioEngine.h` and the save and load in `ProjectIO.cpp`.
+
+Picked over the one remaining JUCE free header with no test, `Fx/Unit.h`, for
+the fourth night running and for the same reason: nothing in the tree includes
+it, `Fx/Plugin.h` still does not exist, and the three observations an earlier
+night recorded about it are still the whole of what can be said. Nothing in it
+can be heard.
+
+This can. It is a signal path change at the head of all sixteen strips, it is
+new state in the project file, and it is a day old. Every category CLAUDE.md
+says to check an audio change against applies to it at once: whether the
+export path matches the playback path, whether new state is saved, restored
+and reset, whether the audio thread allocates, and whether `updateLatency` is
+owed a call.
+
+### Status
+
+In progress. Nothing concluded yet.
+
+---
+
 ## 2026-12-02: the device side of the loopback measurement, which nothing tested
 
 ### What was looked at
