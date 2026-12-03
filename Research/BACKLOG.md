@@ -157,6 +157,396 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-03: the input stage of a mixer strip, which the studio diagnoses and cannot fix
+
+### What was looked at
+
+Nine open pull requests, every one a `harden/` branch again, so there was no
+draft of this lane's own to finish. Between them they hold `Project.h`,
+`MainComponent.cpp`, `PianoRollComponent.cpp`, `PlaylistComponent.cpp`,
+`RELEASE_NOTES.md`, `Meter.h`, `SongLength.h`, `LoudnessMeter.h`, `TruePeak.h`,
+`Punch.h`, `NoteSelection.h`, `LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`,
+`Fx/Svf.h` and `Fx/BellMatch.h`. `Source/Synth` and `Source/Fx` are built by
+hand and are out of bounds whatever the pull requests say.
+
+The three candidates recorded on each of the last five nights were checked
+again rather than copied forward, and **one of the three deferrals turns out to
+have been wrong about where the state lives.** That finding is the reason
+tonight had a candidate at all, so it is written down first.
+
+### The deferral that was wrong, and the general lesson in it
+
+Five entries running have recorded "a per insert monitor override, deferred on
+`Project.h`", on the 11-25 entry's reasoning: "it needs per insert state that is
+saved, loaded and reset, and that state belongs in `Project.h`".
+
+**Per insert state does not live in `Project.h` and never has.** It lives in
+`AudioEngine::InsertControls` as atomics, and the four things `CLAUDE.md`
+requires of new state are, for an insert, in files that are not held:
+
+- saved in `ProjectIO::save`, at the `INSERT` element (`ProjectIO.cpp:602`),
+- restored in `ProjectIO::load`,
+- reset in **`ProjectIO::resetEngine`** (`ProjectIO.cpp:389`), not in
+  `Project::clearAll`,
+- and undo does not come into it: `Project::capture` (`Project.h:2079`) holds
+  tracks, selection, groove and clips, and **no mixer state at all**, so the
+  fader, the pan, the mute, the sends and the send taps are none of them
+  undoable. New insert state that follows them is not a gap.
+
+So the lock on that corner of the mixer was never real. The 11-28 entry's own
+warning is exactly this shape, written about a different deferral: "a deferral
+ages into a false claim about what is missing". It applied to three of its own
+lines and nobody re-read them. **The lesson for a later night: re-derive a
+deferral's lock from the code before copying it forward, especially one that has
+survived several nights, because the nights that copy it are the nights nobody
+checks it.**
+
+Loudness normalisation on export is **not** in that category and stays deferred
+for the fourth night, on a hold that was re-checked and is real: `ExportJob` is
+constructed at `MainComponent.cpp:3204` and takes its depth and dither as
+constructor arguments, so the choice cannot reach it without that file. The
+preference route the shaped dither used reaches `Preferences.h` and
+`PreferencesWindow.h` only; what reads a preference and hands it to the job is
+still that one line.
+
+### Why this is worth a night
+
+The mixer has no polarity switch and no input trim on any strip. Every console
+has both in its preamp, every studio on the reference list has both or an
+equivalent, and this one has neither, on any of its sixteen inserts.
+
+What makes it sharper than an ordinary absence: **the studio already diagnoses
+the fault it cannot fix.** The control room section merged on 11-26 with a mono
+fold and a per leg polarity invert, and the tooltip on that invert
+(`MixerComponent.h:1268`) says in so many words that "a polarity problem
+between two mics shows up as the fold going thin". So the owner can hear that
+he has one, and there is no control anywhere in the studio that corrects it.
+The mix report's MONO COMPATIBILITY number points at the same thing from the
+other side.
+
+It is also the candidate that most helps this owner specifically. He records
+guitar and vocals, and the two arrangements that produce a polarity error are
+the two ordinary ways of recording a guitar: a microphone and a direct box on
+the same instrument, and two microphones on one cabinet. Each insert already
+takes its own input and any number of them record at once, so recording a
+source two ways is something this studio can already do and cannot then blend.
+A polarity error is the usual reason such a blend sounds thin, and the usual
+reason somebody reaches for an equaliser to fix a problem that an equaliser
+cannot fix.
+
+| Candidate | Verdict |
+|---|---|
+| **A per insert input stage: polarity invert per channel, and an input trim** | **Chosen.** Missing entirely, standard everywhere, daily for this owner, already diagnosed by the studio and not fixable in it, and every file it needs is free. The arithmetic goes in a JUCE free header beside `PanLaw.h` and `ControlRoom.h`. |
+| A per insert monitor override | **No longer deferred on a file, and the deferral was wrong.** See above. It is now a live candidate for any night: nothing holds it. Not chosen tonight only because the input stage is worth more to somebody recording one source two ways. |
+| Loudness normalisation on export | **Deferred for the fourth night, on a hold that was re-checked and is real.** See above. |
+| The dim amount persisted, and a control room light on the toolbar | Deferred on `MainComponent.cpp`, owed since 11-26. |
+| A per strip delay to time align two microphones | **Deferred, and this is the one place tonight's scope is smaller than the 11-18 entry asked for.** That entry wanted polarity and a delay on the same night, on the argument that the delay is the half that actually fixes comb filtering. It is right about the arithmetic and the delay is still the better half, but a delay changes the compensation graph and `LatencyGraph.h` is held by #72. Polarity on its own is not a partial delay: it is the control that fixes a wiring error rather than a distance, it is what every console puts in its preamp, and the two are separate controls in every reference read tonight. Taken with the finding in Q7 below: a sign and a scalar move no compensation figure, so this half needs that file and the other half does. |
+| Markers and a tempo map | Still the two largest known gaps in the arranging half, still `Project.h`, still bigger than one night. |
+| A compressor | Still the largest missing effect and still out of lane: `Source/Fx` is built by hand and has two open branches in it. |
+| A phase rotator or all pass alignment beside the polarity button | **Rejected, and the reason is the terminology finding below.** It has frequency dependent group delay, so unlike polarity it is not latency free and would need the held file. Putting it next to a polarity switch is also how the two get confused. |
+
+### The specification, with each answer's source
+
+The `dsp-researcher` agent was given eight questions and the project's rule
+about established definitions. It sparse cloned Ardour at `4f6d47e` and JUCE at
+the pinned 9.0.3 and read the real source, and it read the Ardour manual, the
+Harrison Mixbus v10 and Mixbus32C v3 manuals, the Reaper user guide and
+ReaScript reference, the Steinberg Cubase and Nuendo operation manuals, Avid's
+Pro Tools help, the PreSonus Studio One 5 reference manual, SSL's own 4K B
+channel strip guide and ORIGIN install guide, the AMS Neve 88RS manual, AES26
+and the AES Pro Audio Reference. It wrote no code and it named what it could
+not reach.
+
+**Where the stage goes: first in the strip, and the references are unanimous.**
+Ardour's `Route::setup_invisible_processors` (`route.cc:5693`) pushes trim to
+the front (`:5841`) and inserts polarity immediately ahead of it (`:5926-5932`),
+so both sit before the plugin chain, before the fader, before every send and
+before the meter at every meter point but `MeterInput`. Mixbus says it in words:
+"the input trim value is applied immediately after track playback, and BEFORE
+any plugins in the redirect box". Cubase puts Pre-Gain and Phase in the Pre rack
+and says "the Pre-Gain slider allows you to change the level of a signal before
+it reaches the EQ and the effects section". Studio One's Input Gain adjusts the
+signal "before it is sent anywhere else". SSL's channel strip documents the flow
+as input, trim, polarity, then the rest. **Nothing read tonight puts either
+control after the inserts.** So it goes at the head of `processInsert`, which is
+also the one function both playback and `renderOffline` call.
+
+**Polarity is per channel, not per strip.** Ardour's `PhaseControl` holds a
+bitset with `inverted (chn)` (`phase_control.h:50-58`) and
+`PolarityProcessor::run` applies `_control->inverted (chn) ? -1.f : 1.f` per
+channel (`polarity_processor.cc:70-73`); its GUI gives one button per channel up
+to three. Studio One's stereo channels get two polarity buttons that "work
+independently". Reaper is the dissenter with one boolean per track (`B_PHASE`).
+Per channel is taken, because it is what the two references that publish their
+model both do and it is the only one that can fix the real case: one microphone
+of a pair, or one side of a stereo recording that was wired up wrong.
+
+**The trim is +-20 dB, linear in decibels, exactly unity at the centre.** Ardour
+publishes the range as a coefficient pair with the decibels in the comment,
+`lower = .1`, `upper = 10` (`parameter_descriptor.cc:76-81`), and its interface
+mapping is linear in dB; its knob carries an `ArdourKnob::Detent` at unity
+(`mixer_strip.cc:131`), a dead zone that snaps. SSL's input trim is "+/-20 dB"
+in SSL's own words. Studio One's is -24 to +24 in 0.1 dB steps. Neve's 88RS line
+gain is -15 to +15 "with a centre detent". Pro Tools' Trim plug-in is an
+attenuator, minus infinity to +6 or +12, which is a different control. +-20 dB
+is the figure with two independent primary sources behind it, and the detent at
+unity has two as well.
+
+**What is recorded is not affected, and Ardour is the one reference that can be
+read rather than inferred.** Its `DiskWriter` copies out of the buffer set at
+its own position in the chain (`disk_writer.cc:617-628`), and at the default
+`DiskIOPreFader` point that position is ahead of trim, with the code's own
+comment reading "insert BEFORE TRIM" (`route.cc:5882`), and ahead of polarity
+too. Pro Tools reaches the same answer by construction: its input stage is a
+plug-in, and "inserts do not alter the original audio source files, but process
+audio in real time, during playback". Cubase separates the input bus from the
+track channel. **This studio gets that answer for free and it was checked
+rather than assumed:** both recorders tap upstream of an insert's strip buffer.
+The input recorders take the device's input through `InputSource`, and the
+instrument recorder takes `channelSlots[].buffer` at the line whose comment
+already reads "tap it before the mixer" (`AudioEngine.cpp:2060`). So a take on
+disk carries neither the trim nor the polarity, which is what every reference
+that documents it does, and the monitored and bounced mix carries both.
+
+**The meter reads after the stage**, which is what a trim is for: the gain
+staging it exists to do is done against the meter. Ardour's default meter point
+is post fader (`route.cc:129`), downstream of both, and it makes the point
+selectable rather than fixed. Here the strip meter already reads `slot.buffer`
+after the effect slots (`AudioEngine.cpp:3066`), so it is downstream of the new
+stage with no change at all. Nobody else publishes a meter tap.
+
+**The click, which is the question with the surprising answer.** A polarity flip
+on a running signal is a step of twice the sample value, and a trim read once a
+block steps by however far it travelled. **Ardour smooths both, and it is the
+only reference that does anything at all.** `PolarityProcessor::run` never
+multiplies by +-1: it holds a per channel `_current_gain` and ramps toward the
+sign through `Amp::apply_gain`, which is a one pole on the linear gain with
+`a = 156.825f / sample_rate` (`amp.cc:260-286`), 24.959 Hz, a 6.37 ms time
+constant at every sample rate, crossing zero about 4.4 ms in and landing within
+1e-5 of the target after about 78 ms. Its trim is an ordinary `Amp` and gets the
+same treatment. JUCE has no polarity facility anywhere in 9.0.3, and
+`dsp::Gain`'s default ramp duration is zero, so out of the box it steps; its
+`Multiplicative` smoothing cannot change sign at all and asserts on a target of
+zero. **No manual from any of the studios mentions the click, in either
+direction.** So the ramp time here is this project's own choice and the header
+says so rather than implying an authority, in the same voice `GainRamp.h`
+already uses about `levelSeconds`.
+
+**Latency is unchanged, and that is a finding rather than an assumption.**
+Neither `Amp` nor `PolarityProcessor` overrides `Processor::signal_latency`,
+which returns zero (`processor.h:85`), so neither contributes anything to
+Ardour's delay lines, and `PolarityProcessor::configure_io` refuses to change
+the channel count, which is the other thing that would force a recompute. A sign
+and a scalar are a per sample multiply with no state that delays anything: the
+smoothing is a filter on the gain, not on the audio, so it adds no group delay.
+This is why the night is available with `LatencyGraph.h` held, and the test
+asserts it rather than trusting it.
+
+**The word is polarity, and the control is not a phase shift.** AES26-2001
+(s2017) is the standard for the quantity and uses "polarity" throughout. The AES
+Pro Audio Reference's usage note is the sentence worth keeping: "Being 180
+degrees out-of-phase and having inverse polarity are DIFFERENT things. We
+wrongly say something is out-of-phase when we mean it is inverted. **One takes
+time; the other does not.**" That is also the reason the latency finding above
+holds for this control and would not hold for a phase rotator, which is why one
+was rejected rather than added beside it. There is no standardised graphic
+symbol: Ardour and SSL's ORIGIN print a slashed zero, SSL's channel strip
+documentation prints a phi, and the careful sources mix the words themselves
+(Ardour's class is `PolarityProcessor`, its control is `PhaseControl` and its
+saved attribute is `phase-invert`; SSL names the control POLARITY and then
+describes it as inverting the phase). The studio says polarity and prints the
+slashed zero the control room section already prints, and the header records
+that neither symbol is standardised.
+
+### The five departures from the sources, each with its reason
+
+**One ramp per channel carries both controls, rather than a ramp for the trim
+and a sign applied separately.** The polarity is folded into the ramped gain as
+its sign, so the target is `+-trimGain` and a flip travels continuously through
+zero to the other side. Ardour does this for a send's polarity already
+(`delivery.cc:723-725`, `target_gain()` multiplied by minus one) and keeps a
+separate processor for a route's, which is a consequence of its processor
+architecture rather than a decision about sound. Folding them is why a flip and
+a trim move at the same moment cannot fight each other, and why there is one
+state to latch for a render instead of two.
+
+**The ramp is the project's own slew limiter rather than Ardour's one pole.**
+`GainRamp::Ramp` is already a clamped slew limiter on a linear gain with its
+state held across blocks, and the argument for it over a one pole is written out
+at length in that header: it arrives exactly, so a settled strip is one exact
+multiply and a steady mix is bit identical from block to block, where Ardour
+needs an epsilon snap in four places because its one pole never arrives. A
+target of minus one needs nothing added to it. At the existing `levelSeconds`
+the full travel from +1 to -1 is 10 ms at every sample rate.
+
+**The flip is given its own time rather than the level time.** 10 ms of travel
+means about 1 ms where the gain is within a tenth of zero, which is a short dip
+rather than a click, and it is the same figure Ardour's one pole produces
+(1.28 ms under a tenth). The choice of figure is admitted as a choice: no
+reference publishes one and no audibility threshold for the artifact exists in
+the literature, which `GainRamp.h` already found and recorded.
+
+**Insert 0 has no input stage.** Ardour's master takes both. This studio treats
+insert 0 as a different object in four other places already, each written down:
+it is always a balance control rather than a panner, it never takes an input, it
+is never the monitored insert, and it is what every other insert is lined up to.
+A trim on the master is a gain on the whole mix, which is what the master fader
+already is, and a polarity invert on the whole mix is inaudible on its own while
+being exactly the kind of switch somebody leaves on. The loader refuses it on
+the strip rather than silently honouring it, which is what the solo attributes
+already do.
+
+**The stage is skipped entirely when it is doing nothing.** Both channels
+settled at exactly unity means no multiply at all, which is the common case by a
+long way and the same argument the send ramps already make for their settled
+path. It is exact rather than approximate because the trim law returns exactly
+1.0 at 0 dB, which the test asserts as a property of its own.
+
+### What is in the tree
+
+- `Source/StripInput.h`, with no JUCE in it: the trim law, the polarity as a bit
+  per channel with its stored form, the two folded into one signed target per
+  channel, the pair of ramps the engine holds, and the two questions the engine
+  asks per block, which are whether the stage can be skipped and what one
+  channel of one block comes to.
+- `Source/AudioEngine.{h,cpp}`: the two controls as atomics on `InsertControls`,
+  the ramps on `InsertSlot`, the stage at the head of `processInsert`, the latch
+  beside every other latch in `latchGainRamps`, and five accessors that all
+  refuse insert 0.
+- `Source/ProjectIO.cpp`: saved, loaded, reset in `resetEngine`, at format
+  version 12.
+- `Source/MixerComponent.h`: the trim knob and the two polarity buttons at the
+  top of the strip, which is where they are in the signal path, and the strip 47
+  pixels taller to carry them.
+- `Tests/StripInputTest.cpp`.
+
+### Mutation testing: 32 tried, 30 caught, and the two survivors are proved
+
+The `test-author` agent wrote the test and mutated the header 28 times, catching
+26, each broken copy compiled with the sanitizers exactly as `Tests/run.sh` has
+them. Four more came out of the audit and are described below; all four are
+caught now, and the control case was re-run to show the harness still passes
+the real header.
+
+The two survivors are both genuine no-ops and both were re-derived
+independently by the auditor rather than taken on trust. `trimGain`'s exact
+unity early return: IEEE 754 and C99 Annex F.10.4.4 require `pow (x, +-0)` to be
+exactly 1.0 for any `x`, so removing it changes nothing, and the header already
+says the line is for the reader rather than for the arithmetic. `canSkip`
+comparing a ramp against `stage.target (c)` rather than against 1.0: the
+function has already returned on `! isUnity()`, and `isUnity` is exactly "no
+channel's target differs from 1.0", so the two calls are the same call.
+
+Three things the mutation run paid for rather than confirmed: a check that was
+being reached only through a sanitizer abort, which lost its diagnostics and now
+reports in words; a latch case that used a trim of -4.5 dB, whose gain no float
+can hold, which is what pins the multiply to double; and the discovery that
+three breakages of the bounds guards are out of bounds reads that only the
+sanitized build catches, which is `CLAUDE.md`'s own warning arriving again.
+
+### What the audit found, which was four things and one of them is the night's lesson
+
+The `auditor` agent was given the diff and the ten claims the change makes. It
+broke two of them, found a user visible regression nothing in the diff
+accounted for, and verified every citation against a fresh clone of Ardour at
+the commit this entry names.
+
+**The strip grew 47 pixels of controls and did not grow 47 pixels.**
+`Strip::resized` takes from the top in sequence and gives the fader whatever is
+left, so adding a row is not a layout that breaks but a fader that quietly
+shrinks: it measured 33 pixels against 80 before, and the meter 29 against 76,
+which puts the whole +10 dB above unity into 8 pixels of a control whose
+interval is 0.001. The file two lines below the new block already cites an audit
+that measured text to the pixel on the mute and solo buttons, and nobody
+measured this. `stripH` is 297 now.
+
+**The test never touched `StripInput::Ramps`, which is the only part of the
+header the engine's ramps go through.** It drove a pair of loose ramps and its
+own line for line copy of `Ramps::latch`, which is exactly what `CLAUDE.md`
+names: a probe that demonstrates a fault against its own reimplementation of the
+code demonstrates nothing. Four breakages survived the whole sanitized suite,
+and the first of them is the reason this entry is worth reading:
+
+**`canSkip` over a `Ramps` returning `true` silences the entire feature on
+every block, and nothing anywhere says so.** The knob still moves, the button
+still lights, the project still saves and loads, no meter changes, nothing
+errors. That is the same fault as the reported latency of zero that would have
+defeated the whole ASIO fix, and the same as the modulation sum flattened back
+to the number it started at: a guard that defeats the feature it guards. The
+other three were `latch` visiting channel 0 only, which is a 45 ms pan on the
+front of every bounce at +20 dB; `latch` using channel 0's target for both
+channels, so a strip with one side inverted slews across zero at the head of a
+render; and the unity seeding dropped, which is masked today by
+`audioDeviceAboutToStart` latching and would be a strip fading up the moment
+anything stopped latching.
+
+The general lesson, which is not about this feature: **a test that builds its
+own copy of the thing under test will pass every breakage of the real one, and
+the copy looks like a test harness rather than like a mistake.** The harness
+here was correct, well commented and exactly wrong, and what found it was
+asking which entry points the engine actually calls and grepping the test for
+them. Worth doing on any header whose caller holds state on its behalf.
+
+**"Reset this strip" left the input stage alone.** The menu item resets the
+fader, the pan, the mute, the solo and the solo isolate, and the new controls
+were not added to it. Its own comment is the argument against that: a strip
+reset to its defaults and left solo isolated behaves differently from every
+other one with nothing to say so, and a polarity invert is the stronger case,
+because it is the one control on a strip whose effect is only audible against
+another strip.
+
+**And the stored string is not Ardour's format, though two comments said it
+was.** `PhaseControl::get_state` prints its bitset through boost, whose contract
+for `to_string` is that character `i` is bit `size() - 1 - i`, while its channel
+0 is bit 0. So Ardour writes `"01"` for the case this writes `"10"`: the same two
+characters with opposite meanings. Nothing is misread, because the save, the
+load and the test all agree with each other. The fault was entirely in the
+claim, which is the third time in this file that a comment has been the defect,
+and anybody who believed it and wrote an import would have put the inversion on
+the wrong microphone. The order here is kept, because channel 0 first is the one
+that survives the strip getting wider, and the comment says that now instead of
+borrowing an authority that reads the other way.
+
+What the audit could not break, having tried: that playback and the export
+cannot diverge, traced through every producer that writes into an insert buffer
+including both send taps, the stems, the preview, the metronome and monitoring;
+that the compensation graph does not move, and that neither `updateLatency` nor
+`updateSolo` is owed a call; that both recorders tap upstream, verified from the
+code rather than from the comment, and the loopback measurement with them; that
+a strip at rest is bit identical to before the change; that no path leaves a
+ramp at zero or mid travel into a render; that insert 0 cannot be given an input
+stage, including through a hand edited file; that a file older than 12 opens
+identically and a corrupt attribute comes back safe rather than wrong; and that
+nothing added to the callback allocates, locks or logs. Every one of the
+fourteen Ardour citations in the header and this entry was checked against the
+real source and is exact, and the four figures quoted from Ardour's one pole
+were re-derived.
+
+Two notes it left that are not findings: `trimDb` is an atomic float while the
+control, the clamp and the file are all double, so 0.1 dB comes back as
+0.10000000149011612, which matters nowhere because the only exactness anything
+claims is at 0 dB; and the glyph variable is named `phi` while holding a slashed
+O, which is copied verbatim from the control room section including the name, so
+the new code is consistent with the old and the inconsistency predates it.
+
+### What is deliberately not built
+
+- **No per strip delay**, which is the other half of time aligning two
+  microphones and the better half. It needs `LatencyGraph.h`, held by #72, and
+  the finding that this half does not is what made tonight available.
+- **No detent on the trim**, which two references have. Both are a dead zone a
+  drag can pass through rather than a snap, which is a slider behaviour of its
+  own, and the thing that is easy to write instead would repeat a fault this
+  project already names at the fader: a snap at unity makes -0.3 dB unreachable,
+  and a trim is exactly where a third of a decibel is the point.
+- **No per send polarity**, which Ardour has (`delivery.cc:723-725`). A send is
+  a copy of a strip that already carries the strip's polarity, so this is a
+  second control for an unusual case rather than the missing one.
+- **No phase rotator or all pass alignment**, and it is rejected rather than
+  deferred. It has frequency dependent group delay, so it is not latency free,
+  and putting it beside a polarity button is how the two get confused.
+
+
 ## 2026-12-01: noise shaping on the 16 bit export, designed rather than tabulated
 
 ### What was looked at

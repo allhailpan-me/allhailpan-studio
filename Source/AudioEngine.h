@@ -19,6 +19,7 @@
 #include "GainRamp.h"
 #include "SoloGraph.h"
 #include "SendTap.h"
+#include "StripInput.h"
 #include "MonitorRule.h"
 #include "TransportSilence.h"
 #include "HoldPedal.h"
@@ -250,6 +251,23 @@ public:
         // reasoning and the arithmetic.
         std::atomic<PanLaw::Mode> panMode { PanLaw::defaultMode };
 
+        // THE INPUT STAGE, which is in front of everything else on the strip:
+        // before the effect slots, before the fader, before the sends and
+        // before the meter. StripInput.h has why that is where it goes, which
+        // is that every reference that publishes an order agrees, and the rest
+        // of the arithmetic.
+        //
+        // The trim is in decibels rather than as a gain, because the control is
+        // linear in decibels and a stored gain would make the file's number
+        // mean something only through a law. The polarity is a bit per channel
+        // packed into one integer, rather than two booleans, so the audio
+        // thread reads the pair in one atomic and cannot catch a strip half
+        // flipped.
+        //
+        // Neither applies to insert 0. See setInsertTrimDb.
+        std::atomic<float>    trimDb   { 0.0f };
+        std::atomic<unsigned> polarity { 0u };
+
         std::atomic<bool>  mute   { false };
 
         // Solo, and the exemption from somebody else's solo that Ardour calls
@@ -317,6 +335,28 @@ public:
     void setMute (int insert, bool shouldMute);
     void setSolo (int insert, bool shouldSolo);
     void setSoloIsolate (int insert, bool shouldIsolate);
+
+    /** The input stage of one strip: the trim in decibels, and the polarity of
+        one channel of it.
+
+        Through the engine rather than by writing the atomics, because both
+        refuse insert 0 and a caller writing the atomic directly would not. The
+        master is a different object in this mixer and is treated as one in four
+        other places already: it is always a balance control rather than a
+        panner, it never takes an input, it is never the monitored insert, and
+        it is what every other insert is lined up to. A trim on it is a gain on
+        the whole mix, which is what its fader already is, and a polarity invert
+        on the whole mix is inaudible on its own while being exactly the kind of
+        switch somebody leaves on and later cannot find. */
+    void setInsertTrimDb (int insert, double db) noexcept;
+    double getInsertTrimDb (int insert) const noexcept;
+
+    void setInsertPolarity (int insert, int channel, bool shouldInvert) noexcept;
+    StripInput::Polarity getInsertPolarity (int insert) const noexcept;
+
+    /** Both controls of one strip as the audio thread reads them, which is also
+        what the save path writes and what the test asks about. */
+    StripInput::Stage insertInputStage (int insert) const noexcept;
 
     bool isMuted (int insert) const noexcept
     {
@@ -931,6 +971,15 @@ private:
         // than switching it on at full level.
         std::array<GainRamp::Ramp, kNumSends> sendRamp {};
         std::array<int, kNumSends>            sendActiveTo {};
+
+        // The input stage's two moving gains, one per channel, seeded at unity
+        // by StripInput::Ramps rather than by this declaration: a pair default
+        // constructed at zero would feed every strip up from silence the first
+        // time the stage ran. Audio thread only, and here beside the send ramps
+        // for the reason their own comment gives, which is that a ramp is the
+        // audio thread's working state and InsertControls is the surface the
+        // interface writes.
+        StripInput::Ramps inputRamps;
 
         // How many more samples the send has to keep running after its level
         // has reached silence, so that sendAlign gives up what it is still

@@ -505,6 +505,84 @@ private:
                 owner.edited();
             };
 
+            // THE INPUT STAGE, and it is at the top of the strip because that
+            // is where it is in the signal path: ahead of the effect rack, the
+            // fader, the sends and the meter. StripInput.h has the sources.
+            //
+            // Only on an insert, never on the master. A trim there is a gain on
+            // the whole mix, which is what the master fader already is, and a
+            // polarity invert on the whole mix is inaudible on its own while
+            // being exactly the kind of switch somebody leaves on and later
+            // cannot find. The engine refuses it as well, so this is the half a
+            // hand edited file cannot get past.
+            if (index > 0)
+            {
+                trim.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                trim.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+                trim.setRange (-StripInput::trimRangeDb, StripInput::trimRangeDb, 0.1);
+                trim.setValue (owner.engine.getInsertTrimDb (index), juce::dontSendNotification);
+
+                // Back to exactly 0 dB on a double click, which is where the
+                // gain is exactly one and the stage costs nothing at all.
+                //
+                // Deliberately not a snap, and deliberately not the detent the
+                // references have. Ardour's knob carries one and Neve's line
+                // gain has a centre detent, but both are a dead zone a drag can
+                // pass through, which is a slider behaviour of its own rather
+                // than a range setting. The thing that is easy to write instead,
+                // a snap to zero, would repeat a fault this file already names
+                // at the fader: "a snap at unity would make -0.3 dB
+                // unreachable". A trim is exactly where a third of a decibel is
+                // the point, so the detent is left for a night that writes the
+                // dead zone properly.
+                trim.setDoubleClickReturnValue (true, 0.0);
+                trim.setColour (juce::Slider::rotarySliderFillColourId, Ahp::bone);
+                trim.setColour (juce::Slider::rotarySliderOutlineColourId, Ahp::panel3);
+                trim.onValueChange = [this]
+                {
+                    owner.engine.setInsertTrimDb (index, trim.getValue());
+                    refreshTrimTooltip();
+                    owner.edited();
+                };
+
+                // The symbol every console uses for polarity, from its code
+                // point rather than as a literal so the file stays ASCII, which
+                // is what the control room panel below already does.
+                const juce::String phi = juce::String::charToString ((juce::juce_wchar) 0x00d8);
+
+                // One button per channel, which is what Ardour does and what
+                // Studio One does, and the only arrangement that can fix the
+                // fault the control exists for: one microphone of a pair, or
+                // one side of a stereo recording that was wired up wrong. A
+                // single switch for the strip flips both halves together and
+                // changes nothing about how they sit against each other.
+                auto wireInvert = [this, phi] (juce::TextButton& b, int channel, const char* side)
+                {
+                    b.setButtonText (phi + juce::String (side));
+                    b.setClickingTogglesState (false);
+                    b.setTooltip (juce::String ("Invert the polarity of this strip's ")
+                                  + (channel == 0 ? "left" : "right") + " channel.\n"
+                                  "This is what fixes a blend that sounds thin: a mic and a DI on "
+                                  "one guitar, or two mics on one cabinet, where the two paths "
+                                  "disagree about which way is up and cancel each other. Flip it "
+                                  "while you play and listen for the blend coming good, and check "
+                                  "it against the mono fold under the master.\n"
+                                  "It is a polarity invert and not a phase shift: one takes time, "
+                                  "the other does not. Nothing here is delayed, and what is already "
+                                  "recorded is untouched, so a take can be fixed again tomorrow.");
+                    b.onClick = [this, channel]
+                    {
+                        owner.engine.setInsertPolarity (index, channel,
+                                                        ! owner.engine.getInsertPolarity (index).inverted (channel));
+                        refresh();
+                        owner.edited();
+                    };
+                };
+
+                wireInvert (invertLeft,  0, "L");
+                wireInvert (invertRight, 1, "R");
+            }
+
             mute.setClickingTogglesState (false);
             mute.onClick = [this]
             {
@@ -614,7 +692,10 @@ private:
                 };
 
                 for (auto* c : { static_cast<juce::Component*> (&inputBox),
-                                 static_cast<juce::Component*> (&arm) })
+                                 static_cast<juce::Component*> (&arm),
+                                 static_cast<juce::Component*> (&trim),
+                                 static_cast<juce::Component*> (&invertLeft),
+                                 static_cast<juce::Component*> (&invertRight) })
                 {
                     c->setWantsKeyboardFocus (false);
                     c->setMouseClickGrabsKeyboardFocus (false);
@@ -634,11 +715,47 @@ private:
             refresh();
         }
 
+        /** The trim's own tooltip, which carries its figure because the knob has
+            no text box, the way the pan knob's does. */
+        void refreshTrimTooltip()
+        {
+            const double db = owner.engine.getInsertTrimDb (index);
+
+            trim.setTooltip ("Input trim: " + juce::String (db, 1) + " dB.\n"
+                             "A gain in front of everything else on this strip, before the "
+                             "effects, the fader and the sends, so it is what matches two "
+                             "recordings of one source in level and what feeds a plugin a "
+                             "sensible level. Double click for exactly 0 dB, where it costs "
+                             "nothing.\n"
+                             "What is already recorded is untouched: this is the mix, not the take.");
+        }
+
         void refresh()
         {
             auto& ctl = owner.engine.insert (index);
             fader.setValue (ctl.volume.load(), juce::dontSendNotification);
             pan.setValue (ctl.pan.load(), juce::dontSendNotification);
+
+            if (index > 0)
+            {
+                trim.setValue (owner.engine.getInsertTrimDb (index), juce::dontSendNotification);
+                refreshTrimTooltip();
+
+                // Read off the engine rather than off the button, so a project
+                // that was just loaded shows what it loaded rather than what
+                // was last clicked.
+                const auto polarity = owner.engine.getInsertPolarity (index);
+
+                for (int c = 0; c < StripInput::numChannels; ++c)
+                {
+                    auto& b = c == 0 ? invertLeft : invertRight;
+                    const bool on = polarity.inverted (c);
+
+                    b.setToggleState (on, juce::dontSendNotification);
+                    b.setColour (juce::TextButton::textColourOnId,  Ahp::rec);
+                    b.setColour (juce::TextButton::textColourOffId, Ahp::muted);
+                }
+            }
 
             // A pan control and a balance control do different things to the
             // level, and a strip set the wrong way is silent about it, so the
@@ -826,6 +943,23 @@ private:
                 r.removeFromTop (2);
                 arm.setBounds (r.removeFromTop (16));
                 r.removeFromTop (3);
+
+                // Above the pan knob, which puts the strip's controls in the
+                // order the signal meets them.
+                trim.setBounds (r.removeFromTop (26).withSizeKeepingCentre (26, 26));
+                r.removeFromTop (2);
+
+                // Side by side rather than stacked, which is the opposite of
+                // what the mute and solo buttons do below, and for the reason
+                // their own comment gives rather than against it: the audit
+                // that stacked those measured a 12 pixel font smearing in 13
+                // pixels of text. These carry two characters, so half a strip
+                // is room enough, and left and right belong beside each other.
+                auto polarityRow = r.removeFromTop (15);
+                const int half = (polarityRow.getWidth() - 2) / 2;
+                invertLeft .setBounds (polarityRow.removeFromLeft  (half));
+                invertRight.setBounds (polarityRow.removeFromRight (half));
+                r.removeFromTop (4);
             }
 
             pan.setBounds (r.removeFromTop (30).withSizeKeepingCentre (30, 30));
@@ -1136,6 +1270,17 @@ private:
                     {
                         safe->owner.engine.setSolo (safe->index, false);
                         safe->owner.engine.setSoloIsolate (safe->index, false);
+
+                        // And the input stage, by the same argument one step
+                        // further: a polarity invert is the one control on this
+                        // strip whose effect is only audible against another
+                        // strip, so a strip reset to its defaults and left
+                        // inverted is the hardest of all of them to notice. An
+                        // audit found this missing.
+                        safe->owner.engine.setInsertTrimDb (safe->index, 0.0);
+
+                        for (int c = 0; c < StripInput::numChannels; ++c)
+                            safe->owner.engine.setInsertPolarity (safe->index, c, false);
                     }
                 }
                 else if (result == 3)
@@ -1152,8 +1297,9 @@ private:
         MixerComponent& owner;
         const int index;
         int fxCount = 0;
-        juce::Slider fader, pan;
+        juce::Slider fader, pan, trim;
         juce::TextButton mute, solo;
+        juce::TextButton invertLeft, invertRight;
         juce::ComboBox   inputBox;
         juce::TextButton arm { "arm" };
         juce::Rectangle<int> meterArea;
@@ -1461,7 +1607,16 @@ private:
     // Taller than it was by the input menu and the arm button together.
     // Taller than it was by the height of the solo button and its gap, so
     // that adding solo did not come out of the fader's travel.
-    static constexpr int stripW = 66, stripH = 250, gap = 6;
+    // 297 rather than 250 because the input stage above the pan knob takes 47
+    // pixels of the strip: 26 for the trim, 2, 15 for the polarity row and 4.
+    // Strip::resized takes from the top in sequence and gives the fader
+    // whatever is left, so adding controls without adding height is a quiet
+    // regression in the fader and the meter rather than a layout that breaks:
+    // an audit measured the fader at 33 pixels and the meter at 29, against 80
+    // and 76 before, which puts the whole +10 dB above unity into 8 pixels of a
+    // control whose interval is 0.001. The grid below scrolls, so the height
+    // costs nothing but the scroll.
+    static constexpr int stripW = 66, stripH = 297, gap = 6;
 
     // The master column, which is wider than an insert's because the control
     // room sits under it and its buttons go in pairs.

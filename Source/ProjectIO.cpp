@@ -129,7 +129,20 @@ namespace
     // and then write the file back without it, so the setting is silently
     // gone and the next take is recorded with the player hearing something
     // they had asked not to hear.
-    constexpr int formatVersion = 11;
+    // 12 adds the input stage of each strip: the trim in decibels and the
+    // polarity of each of its channels. No trim attribute is 0 dB and no
+    // polarity attribute is nothing inverted, which is what every version up to
+    // 11 did to every strip because there was no control, so old projects open
+    // and mix identically.
+    //
+    // Bumped like the rest, and the case for it here is the strongest of any of
+    // them rather than the weakest. An older build opening a project where
+    // somebody had fixed a polarity error would ignore the attribute, play the
+    // blend thin again, and then write the file back without it, so the fix is
+    // silently gone and the only sign is a mix that sounds the way it did
+    // before anybody corrected it. A trim lost the same way is a strip at the
+    // wrong level feeding a plugin that was set up around it.
+    constexpr int formatVersion = 12;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -431,6 +444,15 @@ void ProjectIO::resetEngine (AudioEngine& engine)
         ctl.pan.store (0.0f);
         ctl.panMode.store (PanLaw::defaultMode);
 
+        // The input stage too, and it is exactly the shape of leak CLAUDE.md
+        // names as the one of the four that survives testing: a polarity left
+        // inverted to fix one session's microphone, inherited by a project that
+        // never had that microphone in it, is a strip that cancels against
+        // everything else for no reason anybody can see. A trim left at +14 dB
+        // is the same fault wearing a level.
+        ctl.trimDb.store (0.0f);
+        ctl.polarity.store (0u);
+
         // Through the engine rather than through the atomic, because what an
         // insert is multiplied by now depends on every other insert's solo
         // and on the send matrix. See AudioEngine::setMute.
@@ -609,6 +631,30 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
         e->setAttribute ("pan", (double) ctl.pan.load());
         e->setAttribute ("panMode", PanLaw::modeToStored (ctl.panMode.load()));
         e->setAttribute ("mute", ctl.mute.load());
+
+        // The input stage. Written for every strip that has one rather than
+        // only when it is doing something, the way the fader and the pan are:
+        // an absent attribute and a stage at rest mean the same thing, and
+        // writing them keeps the row saying what the strip is rather than only
+        // what is unusual about it.
+        //
+        // Insert 0 has no input stage, so its row carries neither, and a file
+        // that says otherwise is refused by the loader below rather than
+        // honoured. That is the same shape as the solo attributes above.
+        if (i > 0)
+        {
+            e->setAttribute ("trim", (double) engine.getInsertTrimDb (i));
+
+            // A character per channel, channel 0 first, and deliberately not an
+            // index into a list of the four combinations: an index is the
+            // failure this file keeps refusing, where a later version inserting
+            // one entry leaves every saved project meaning something else. Here
+            // it would move an inversion from one microphone to the other,
+            // which is a mix that is wrong rather than a mix that is missing
+            // something. StripInput.h has the order, and why it is that way
+            // round rather than Ardour's, which reads the opposite way.
+            e->setAttribute ("polarity", juce::String (engine.getInsertPolarity (i).toStored()));
+        }
 
         // The two instructions, and not the answer: see the note on the
         // format version. Insert 0 is never soloed or isolated, so its row
@@ -1036,6 +1082,22 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                                       : PanLaw::modeFromStored (
                                             e->getIntAttribute ("panMode",
                                                 PanLaw::modeToStored (PanLaw::defaultMode))));
+
+            // The input stage, through the engine so that insert 0 is refused
+            // here as well as in the menu, and so the trim is clamped by the
+            // one function that owns its range. A file older than 12 carries
+            // neither attribute and comes back as a stage at rest, which is
+            // what it meant.
+            if (i > 0)
+            {
+                engine.setInsertTrimDb (i, e->getDoubleAttribute ("trim", 0.0));
+
+                const auto stored = StripInput::Polarity::fromStored (
+                                        e->getStringAttribute ("polarity").toStdString());
+
+                for (int c = 0; c < StripInput::numChannels; ++c)
+                    engine.setInsertPolarity (i, c, stored.inverted (c));
+            }
             // All three through the engine so the solo closure is recomputed
             // afterwards, the way the sends and the inputs below already are.
             // Stored straight into the atomics instead, a project would load
