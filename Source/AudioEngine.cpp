@@ -669,6 +669,13 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
 
         stripRamps[(size_t) i].latch (insertTargets (i, law));
 
+        // The input stage too, and for the same reason as everything else in
+        // this function: a bounce taken straight after a polarity flip would
+        // otherwise start with the tail of that flip on the front of the file,
+        // and a bounce with a trim set would fade up to it over the first
+        // 5 ms. Insert 0's stage does nothing, so this puts its ramps at unity.
+        slot.inputRamps.latch (insertInputStage (i));
+
         for (int sendIndex = 0; sendIndex < kNumSends; ++sendIndex)
         {
             const int to = ctl.sendTo[(size_t) sendIndex].load();
@@ -817,6 +824,68 @@ void AudioEngine::setSoloIsolate (int insert, bool shouldIsolate)
 
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateSolo();
+}
+
+void AudioEngine::setInsertTrimDb (int index, double db) noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    // Clamped on the way in as well as on the way out, so the atomic never
+    // holds a figure outside the control's range. The reading side clamps too,
+    // because it is also the loading path.
+    controls[(size_t) index].trimDb.store ((float) StripInput::clampTrimDb (db));
+}
+
+double AudioEngine::getInsertTrimDb (int index) const noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return 0.0;
+
+    return (double) controls[(size_t) index].trimDb.load();
+}
+
+void AudioEngine::setInsertPolarity (int index, int channel, bool shouldInvert) noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    auto& ctl = controls[(size_t) index];
+
+    // Read, change, write. Safe because this is the control surface: the
+    // interface is the only writer and the audio thread only reads, and it
+    // reads both channels in one load, so it cannot catch a strip half
+    // flipped. That is the reason the pair is one integer rather than two
+    // booleans.
+    auto updated = StripInput::Polarity { ctl.polarity.load() };
+    updated.setInverted (channel, shouldInvert);
+    ctl.polarity.store (updated.bits);
+}
+
+StripInput::Polarity AudioEngine::getInsertPolarity (int index) const noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return {};
+
+    return StripInput::Polarity { controls[(size_t) index].polarity.load() };
+}
+
+StripInput::Stage AudioEngine::insertInputStage (int index) const noexcept
+{
+    StripInput::Stage stage;
+
+    // Insert 0 comes back as a stage that does nothing rather than as the
+    // master's own numbers, so every path agrees about the master without each
+    // one testing for it: the mixing loop skips it, the latch puts its ramps at
+    // unity, and the save path writes nothing for it.
+    if (index <= 0 || index >= kNumInserts)
+        return stage;
+
+    const auto& ctl = controls[(size_t) index];
+    stage.trimDb   = (double) ctl.trimDb.load();
+    stage.polarity = StripInput::Polarity { ctl.polarity.load() };
+
+    return stage;
 }
 
 void AudioEngine::applySoloGesture (int insert, bool modifierHeld)
@@ -2855,6 +2924,49 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
 {
     auto& slot = insertSlots[(size_t) index];
     auto& ctl  = controls[(size_t) index];
+
+    // THE INPUT STAGE, which is the first thing on the strip and so the first
+    // thing in this function: ahead of the effect slots below, ahead of the
+    // pre fader tap, ahead of the fader and ahead of the meter, which reads
+    // this same buffer after the slots. StripInput.h has the sources for that
+    // ordering, which every reference read agrees on.
+    //
+    // In here rather than in either loop, so a bounce gets it for the reason
+    // CLAUDE.md gives: renderOffline calls this function too, and a stage on
+    // the playback path and not the export path would make a bounce sound
+    // different from what was heard. There is no second copy of it anywhere.
+    //
+    // What is upstream of this point is what gets recorded, and that is the
+    // arrangement every reference that documents it has: Ardour's disk writer
+    // sits ahead of its trim with the comment "insert BEFORE TRIM", and the two
+    // recorders here are ahead of this line already, the input ones at the
+    // device and the instrument one at a channel's own output. So a take on
+    // disk carries neither of these controls and can be fixed again tomorrow,
+    // while the mix, the bounce and the monitoring all carry them. Monitoring
+    // matters more than it looks: it is what lets somebody flip a polarity
+    // while playing and hear the blend come good, which is the only way the
+    // control is usable at all.
+    if (index >= 1)
+    {
+        const auto stage = insertInputStage (index);
+
+        // Both halves have to be asked. A stage whose controls are at unity but
+        // whose ramps are still travelling home is still doing something, and
+        // skipping it there would jump the level part way through the fade.
+        if (! StripInput::canSkip (stage, slot.inputRamps))
+        {
+            const auto step = StripInput::stepPerSample (sampleRate);
+
+            for (int c = 0; c < StripInput::numChannels && c < slot.buffer.getNumChannels(); ++c)
+            {
+                // The target is read once here and handed over, rather than
+                // once a sample: it costs a pow, and on almost every strip it
+                // is constant for the whole block.
+                StripInput::applyBlock (slot.buffer.getWritePointer (c), numSamples,
+                                        slot.inputRamps[c], stage.target (c), step);
+            }
+        }
+    }
 
     for (int k = 0; k < kNumFxSlots; ++k)
     {
