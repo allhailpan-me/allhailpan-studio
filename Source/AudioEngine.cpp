@@ -480,10 +480,36 @@ void AudioEngine::updateLatency()
         // to be costs the alignment of other material on that insert, which
         // is the trade already documented for monitoring, while being
         // compensated when it should not be is unplayable latency.
+        //
+        // MonitorRule::mayBeAudible is asked rather than this deciding,
+        // because the audio path's own answer comes out of the same header and
+        // the two have to agree: anything mixMonitorInput can make audible,
+        // this must already have exempted. An insert whose input is opened
+        // without the graph knowing is the fault with no symptom, which is a
+        // player hearing themselves through whatever plugins happen to be
+        // loaded elsewhere, with nothing on screen to say so. That implication
+        // is enumerated over the whole state space in MonitorRuleTest.
+        //
+        // The override is read here and the arm and the recorder are not, and
+        // that is the whole distinction mayBeAudible exists to draw: an
+        // override changes on the message thread and takes the graph lock, so
+        // the graph may depend on it, while the arm changes without telling
+        // the graph anything.
+        //
+        // `assigned` rather than resolving the assignment against the device,
+        // which is the weaker of the two readings of "has an input": an
+        // assignment to input 7 on a two input device is assigned and does not
+        // resolve. Weaker in the safe direction, since resolving implies
+        // assigned, so this exempts a superset of what can actually be heard.
+        // Narrowing it would make the graph depend on the device's channel
+        // count, which changes without a graph update, which is the thing the
+        // paragraph above refuses to do.
         entry.monitored = i >= 1
                        && ! exportingFullyCompensated
-                       && monitorMode.load() != Monitor::off
-                       && InputSource::assignmentFromStored (insertInput[(size_t) i].load()).assigned;
+                       && MonitorRule::mayBeAudible (
+                              monitorMode.load(),
+                              insertMonitorOverride[(size_t) i].load(),
+                              InputSource::assignmentFromStored (insertInput[(size_t) i].load()).assigned);
 
         // Insert 0 is the master and has no send of its own to resolve, so
         // its row is left empty rather than gathered and ignored.
@@ -1054,6 +1080,34 @@ void AudioEngine::setMonitorMode (Monitor m)
     // Turning monitoring on takes the compensation delay off the monitored
     // insert, and turning it off puts it back, so the graph has to be redone
     // either way. See the note in updateLatency.
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    updateLatency();
+}
+
+void AudioEngine::setInsertMonitorOverride (int index, MonitorRule::Override o)
+{
+    // Insert 0 is refused rather than clamped, the way the input and the input
+    // stage are: the master takes no input, so there is nothing on it to
+    // monitor, and an override stored there would be a setting that saves,
+    // loads and does nothing.
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    auto& slot = insertMonitorOverride[(size_t) index];
+
+    if (slot.load() == o)
+        return;
+
+    slot.store (o);
+
+    // The graph has to be redone in both directions. Forcing this insert on
+    // takes the compensation delay off it even when the project wide choice is
+    // off, which is the one that is a correctness matter: without it the
+    // player hears themselves through the full delay, which is exactly what
+    // the exemption exists to prevent. Forcing it never puts the delay back,
+    // because the exemption is otherwise granted for having an input wired at
+    // all. See the note in updateLatency, and the Latency section of
+    // MonitorRule.h for why this differs from setMonitorRule.
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateLatency();
 }
@@ -3275,7 +3329,17 @@ void AudioEngine::mixMonitorInput (const float* const* inputChannelData,
                                        ? MonitorRule::Capture::armed
                                        : MonitorRule::Capture::idle;
 
-        const MonitorRule::Insert state { .hasInput = pick.valid, .capture = capture };
+        // The override is this strip's own answer and outranks the choice, the
+        // rule, the transport and the arm, so it is part of the state rather
+        // than a second decision taken here. Read per insert inside the loop,
+        // unlike the choice, the rule and the transport, which are latched
+        // before it: those are one answer for the whole mixer and this one is
+        // not, so there is nothing for a mid loop change to make inconsistent
+        // between two strips. A change to it also takes the graph lock and
+        // recomputes, so a block that straddles one has the ramp to cover it.
+        const MonitorRule::Insert state { .hasInput = pick.valid,
+                                          .capture  = capture,
+                                          .overrideChoice = insertMonitorOverride[(size_t) i].load() };
 
         const bool listening = MonitorRule::inputAudible (mode, rule, transport, state);
 
