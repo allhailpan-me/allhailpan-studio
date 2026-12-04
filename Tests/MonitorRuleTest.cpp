@@ -558,6 +558,50 @@ void theNames()
     for (size_t a = 0; a < names.size(); ++a)
         for (size_t b = a + 1; b < names.size(); ++b)
             check (names[a] != names[b], "two rules share the name \"" + names[a] + "\"");
+
+    // And each name has to belong to the rule it is returned for, which is a
+    // separate claim from the three being different. Swapping the sentences
+    // for `whileArmed` and `tapeMachine` passed every check above, and passed
+    // the whole of this file: `Research/monitor-override-mutations.py`, "the
+    // rule names for whileArmed and tapeMachine swapped". What that ships is a
+    // menu where choosing the tape machine rule sets the one this studio
+    // always had and the other way about, with the behaviour correct, the
+    // table correct, and nothing to look at but the word.
+    //
+    // Bound by the one word a reader tells them apart by rather than by the
+    // whole sentence, because these are long sentences and rewording one is a
+    // legitimate thing to do. "Tape machine" is the word Steinberg and Reaper
+    // both reached for independently and is the whole of what names that rule,
+    // so it has to be in that one and in neither of the others.
+    const auto mentions = [] (const char* text, const char* word)
+    {
+        std::string lowered;
+
+        for (const char* p = text; *p != '\0'; ++p)
+            lowered += (char) ((*p >= 'A' && *p <= 'Z') ? *p - 'A' + 'a' : *p);
+
+        return lowered.find (word) != std::string::npos;
+    };
+
+    check (mentions (MonitorRule::name (Rule::tapeMachine), "tape"),
+           "the tape machine rule's name does not say tape, which is the word both Steinberg "
+           "and Reaper name it with and the only thing that identifies it");
+    check (! mentions (MonitorRule::name (Rule::whileArmed), "tape"),
+           "the rule this studio has always had is named after the tape machine, so the menu "
+           "sets one rule and reads as another");
+    check (! mentions (MonitorRule::name (Rule::whileRecording), "tape"),
+           "the record running rule is named after the tape machine, and the one cell that "
+           "separates those two is the only thing that makes them different rules");
+
+    // The remaining pair, by the arm, which is what Cubase's own two sentences
+    // differ in: "Connects the audio source to the channel input when you
+    // click Record Enable" against "Switches to input monitoring during
+    // recording only".
+    check (mentions (MonitorRule::name (Rule::whileArmed), "armed"),
+           "the rule that follows the arm is not named after the arm");
+    check (! mentions (MonitorRule::name (Rule::whileRecording), "armed"),
+           "the rule that follows the recorder is named after the arm, which is the other "
+           "rule and the commonest thing for somebody to want instead");
 }
 
 //==============================================================================
@@ -969,6 +1013,71 @@ void theOverrideNames()
                    "two overrides share the strip name \"" + shortNames[a] + "\"");
         }
 
+    // Every check above is about the words themselves: that there are three of
+    // them, that they are different, that none of them collides with a control
+    // the strip already has. None of them says which word belongs to which
+    // state, and that is a separate claim with its own way of going wrong.
+    // Swapping the menu sentences for `automatic` and `never`, and separately
+    // swapping the strip words for `automatic` and `always`, both passed the
+    // whole of this file: `Research/monitor-override-mutations.py`, "the menu
+    // names for automatic and never swapped" and "the strip words for
+    // automatic and always swapped".
+    //
+    // What that ships is the shape this project has met before and recorded as
+    // the control room's: a control whose only report of itself is its own
+    // word. A strip reading "auto" while its input is forced open is a live
+    // microphone that says it is following the project rule, and a menu item
+    // reading "Never monitor this input" that actually defers is the opposite.
+    // Neither errors, neither crackles, and the argument the header makes for
+    // clearing a `never` in "Reset this strip" is that somebody cannot
+    // otherwise see why a strip is silent. The word is the thing they would be
+    // reading.
+    //
+    // The menu names are bound by the word that identifies each state rather
+    // than by the whole sentence, because a sentence is a reasonable thing to
+    // reword. `automatic` is held to naming what it defers to, which is the
+    // one decision the header says it made in these three strings: "the
+    // support question this control will generate is 'I set the strip to
+    // always and it still does not work', and the answer to it is the project
+    // rule, so the label points at it."
+    check (lowered (MonitorRule::overrideName (Override::always)).find ("always")
+               != std::string::npos,
+           "the menu name for always does not say always");
+    check (lowered (MonitorRule::overrideName (Override::never)).find ("never")
+               != std::string::npos,
+           "the menu name for never does not say never");
+    check (lowered (MonitorRule::overrideName (Override::automatic)).find ("project rule")
+               != std::string::npos,
+           "the menu name for automatic does not name the project rule it defers to, which is "
+           "the one thing the header says it chose these three words for");
+
+    for (auto o : { Override::automatic, Override::never })
+        check (lowered (MonitorRule::overrideName (o)).find ("always") == std::string::npos,
+               std::string ("the menu name for ") + overrideText (o) + " says always, so the "
+               "menu offers to force an input open and does something else");
+
+    for (auto o : { Override::automatic, Override::always })
+        check (lowered (MonitorRule::overrideName (o)).find ("never") == std::string::npos,
+               std::string ("the menu name for ") + overrideText (o) + " says never, so a strip "
+               "that is live reads as one that can never be heard");
+
+    // The three strip words are pinned by name instead, which is the same
+    // discipline this file already applies to the stored numbers a few
+    // functions up: `automatic is not 0` is a transcription on purpose,
+    // because what is being protected there is a mapping rather than a value.
+    // These are four character words on a 16 pixel row and every check above
+    // already stops them being reworded freely, so the mapping is the whole of
+    // what is left to protect, and the cheapest honest way to hold a mapping
+    // is to write it down.
+    check (std::string (MonitorRule::overrideShortName (Override::automatic)) == "auto",
+           "the strip word for automatic is not \"auto\"");
+    check (std::string (MonitorRule::overrideShortName (Override::always)) == "live",
+           "the strip word for always is not \"live\", so the one state that puts a live "
+           "microphone in somebody's headphones does not say so on the strip");
+    check (std::string (MonitorRule::overrideShortName (Override::never)) == "none",
+           "the strip word for never is not \"none\", so a strip that is silent under "
+           "everything does not say so on the strip");
+
     // Both fallbacks are held to the same two rules as the three real names.
     // A bad cast is the only way to reach them, and what reaches the strip is
     // whatever they return: an empty fallback is a blank control, and one that
@@ -1070,6 +1179,88 @@ void aBadCastFallsThroughToAutomatic()
 }
 
 //==============================================================================
+/** A rule value this header does not define, which is silence and not the
+    first rule's answer.
+
+    The header states the asymmetry between the two fallbacks in so many words:
+    an unrecognised override behaves as `automatic`, because that is the answer
+    that changes nothing and taking a player's input away over an integer
+    nobody recognises would be the guard defeating the feature it guards, while
+    an unrecognised rule "cannot be resolved into anything, so silence is the
+    safe answer".
+
+    Half of that was checked and half was not. `aBadCastFallsThroughToAutomatic`
+    below enumerates the override half. Changing the rule half's `return false`
+    to `return true` passed this whole file, which a mutation pass found:
+    `Research/monitor-override-mutations.py`, "an unrecognised rule opens the
+    input". Both halves are deliberate decisions written down beside each
+    other, so a test that pins one of them and not the other lets the contrast
+    the header draws stop being true without saying so.
+
+    Where the rule is reached at all is the part worth being exact about, and
+    it is why this is not simply "a bad rule is always silent". The rule is the
+    last thing asked: an insert forced on, or one under `Choice::always`, is
+    audible before any rule is read, which is the precedence the whole header
+    is about. So the states this asserts over are the ones where the rule is
+    genuinely the thing deciding.
+*/
+void anUnrecognisedRuleIsSilence()
+{
+    const int badValues[] { -1, 3, 4, 17, -99, MonitorRule::numRules };
+
+    std::printf ("A rule value nothing defines is silence where the rule is what decides\n");
+
+    for (int bad : badValues)
+    {
+        const auto cast = (Rule) bad;
+
+        for (auto choice : allChoices)
+            for (auto capture : allCaptures)
+                for (int rolling = 0; rolling < 2; ++rolling)
+                    for (int hasInput = 0; hasInput < 2; ++hasInput)
+                    {
+                        State s { choice, cast, capture, rolling != 0, hasInput != 0 };
+
+                        // Under `armed` with something plugged in and something
+                        // asked of it, nothing above the rule has answered, so
+                        // the rule's own fallback is the answer and it has to
+                        // be silence.
+                        if (choice == Choice::armed && participates (s))
+                            check (! s.audible(),
+                                   "a rule cast from " + std::to_string (bad) + " opened an "
+                                   "input the studio cannot name the rule for, which is the "
+                                   "opposite of the fallback the header argues for: " + s.text());
+
+                        // And whatever it answers, the graph must already have
+                        // exempted the insert. The implication is the one
+                        // property in this header that has no symptom when it
+                        // breaks, so the bad casts are swept for it too, in
+                        // both dimensions rather than only in the override's.
+                        if (s.audible())
+                            check (s.mayBe(),
+                                   "a rule cast from " + std::to_string (bad) + " opens an input "
+                                   "the compensation graph did not exempt: " + s.text());
+                    }
+    }
+
+    // The other half of the asymmetry, stated here rather than only in the
+    // override's own function, so that the two fallbacks cannot quietly become
+    // the same answer. An unrecognised override is the one that changes
+    // nothing; an unrecognised rule is silence. A reader of either one should
+    // not have to go and find the other.
+    const State viaBadRule { Choice::armed, (Rule) 99, Capture::armed, false, true };
+    State viaBadOverride   { Choice::armed, Rule::whileArmed, Capture::armed, false, true };
+    viaBadOverride.overrideChoice = (Override) 99;
+
+    check (! viaBadRule.audible(),
+           "an unrecognised rule is not silence, so the two fallbacks the header contrasts "
+           "have become one answer");
+    check (viaBadOverride.audible(),
+           "an unrecognised override is not the answer that changes nothing, so the two "
+           "fallbacks the header contrasts have become one answer");
+}
+
+//==============================================================================
 /** The decision has to be a function of its arguments and nothing else.
     Cheap, and it is what makes the whole table testable away from a device:
     no history, no order dependence, no state behind it. */
@@ -1117,6 +1308,7 @@ int main()
     whatTheOverrideStores();
     theOverrideNames();
     aBadCastFallsThroughToAutomatic();
+    anUnrecognisedRuleIsSilence();
     itIsAFunction();
 
     std::printf ("\n");

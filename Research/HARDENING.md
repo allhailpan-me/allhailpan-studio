@@ -7,6 +7,259 @@ Newest first.
 
 ---
 
+## 2026-12-04: the per insert monitor override, merged hours before this run
+
+### What is being looked at
+
+`Source/MonitorRule.h` and `Tests/MonitorRuleTest.cpp` as #104 left them this
+morning, together with the engine wiring in `AudioEngine.cpp` and
+`AudioEngine.h`, the save and load in `ProjectIO.cpp`, and the strip control in
+`MixerComponent.h`.
+
+Picked over a header with no test because there is no longer one worth taking:
+every JUCE free header in `Source` has a test except `Fx/Unit.h`, which nothing
+in the tree includes and which four nights running have passed over for that
+reason. This is the alternative CLAUDE.md ranks next, an audit of recently
+merged work, and #104 is the strongest instance of it available: it merged at
+11:26 UTC today, it changes what the device callback adds to sixteen inserts,
+it moves the delay compensation graph, and it adds per insert state to the
+project file. Three of the four categories CLAUDE.md says to check an audio
+change against apply to it at once, and the audit it already had was run inside
+the same night that wrote it.
+
+### Nothing shipped wrong, and that is the finding
+
+No fault in behaviour. The table is right in every one of its 324 states, the
+two predicates agree over the whole space, the engine asks the header rather
+than deciding, the new state is saved, restored, reset and consistently not
+undoable, and every Ardour citation the feature's argument rests on is
+accurate. The gaps found are all in what the test holds, not in what the studio
+does, and a strip set to never is silent and one set to always is heard exactly
+as #104 says they are.
+
+That is worth saying as plainly as a fault would be, because the last three
+nights each found one and the shape of this project invites looking until
+something turns up.
+
+### What was weaker than it looked: nothing binds a word to the state it names
+
+Four mutations survived the test as #104 merged it. Three are one family and
+the fourth is next door to it.
+
+**In all three naming functions, swapping two words passed the whole file.**
+`name`, `overrideName` and `overrideShortName` were each checked for returning
+three non-empty strings, for those being different from each other, for none of
+them saying "off", which is the gate's word, for none of them saying "mute",
+which the strip already has eight rows down, and for the four character ones
+all being one width. Every one of those is a property of the words. None of
+them is a property of the mapping, so the mapping was free:
+
+| mutation | what it ships |
+|---|---|
+| the menu names for `automatic` and `never` swapped | a menu item reading "Never monitor this input" that defers to the project rule, and one reading "Follow the project rule" that silences the strip |
+| the strip words for `automatic` and `always` swapped | a strip reading `auto` whose input is forced open, and one reading `live` that is following the rule |
+| the rule names for `whileArmed` and `tapeMachine` swapped | choosing the tape machine rule sets the rule this studio always had, and the other way about |
+
+**What it would have sounded like.** Nothing, which is the point. The behaviour
+is correct in all three, the table is correct, every cell still answers the way
+Steinberg and Avid and Apple describe, and the only thing that is wrong is the
+word. This is the control room's shape exactly, recorded on 11-27: a control
+whose only report of itself is its own word. It is sharper here than it was
+there, because the header's own argument for clearing a `never` in "Reset this
+strip" is that a strip left on never is silent and somebody cannot see why. The
+word is the thing they would be reading when they went looking.
+
+Bound now. The menu sentences are held to the one word a reader tells them
+apart by rather than to the whole sentence, since rewording a sentence is a
+legitimate thing to do: "tape" has to be in the tape machine rule's name and in
+neither of the others, `always` has to say always, `never` has to say never,
+and `automatic` has to name the project rule it defers to, which the header
+says is the one decision it made in those three strings. The four character
+strip words are pinned by name, which is what this file already does to the
+stored numbers two functions up and for the same reason: what is left to
+protect is a mapping, and writing a mapping down is the cheapest honest way to
+hold one.
+
+**And the rule's own fallback was half checked.** The header states the
+asymmetry between the two fallbacks in so many words: an unrecognised override
+behaves as `automatic`, because that is the answer that changes nothing and
+taking a player's input away over an integer nobody recognises would be the
+guard defeating the feature it guards, while an unrecognised rule "cannot be
+resolved into anything, so silence is the safe answer".
+`aBadCastFallsThroughToAutomatic` enumerated the override half over 540 states.
+Nothing touched the rule half, and changing its `return false` to `return true`
+passed the entire file. Both halves are asserted now, and the implication is
+swept over bad rule casts as well as bad override ones.
+
+### Two of my own first three survivors were harness faults, not gaps
+
+Recorded because the pair of them is an argument about how to read a mutation
+run, and because this project has been misled by a weak harness before.
+
+- a mutation meant to read the override after the arm added
+  `&& overrideChoice != Override::always` to the idle guard. The override
+  switch returns above that line, so under `always` the guard is never reached
+  and the clause is dead code. Rewritten as the real reordering, it is caught
+  by the Apple sentence check in one state.
+- a mutation meant to open the input for an unrecognised rule edited the
+  comment above the `return false` instead of the line. It changed nothing.
+
+A mutation that cannot be reached reads exactly like a gap in the test. Both of
+these would have been written up as findings by a run that trusted its own
+survivors, and one of them would have been written up as a gap in a test that
+was about to be given a check it did not need.
+
+### The citations, read as bytes rather than trusted: 13 of 13
+
+The 12-03 entry's finding was that a wrong reading of Ardour was what made a
+false figure look checked, so #104's own Ardour citations were read from a
+sparse clone at the commit it names, `b38ef9be`, rather than taken on trust.
+They are accurate, including the three that carry an argument rather than a
+fact.
+
+| claim | checked |
+|---|---|
+| `MonitorChoice` is two bits, `MonitorAuto = 0` through `MonitorCue = 0x3` | `types.h:524-529`, exact |
+| `MonitorCue` is the OR of the other two | `types.h:537`, `MonitoringCue = 0x6 = 0x2 \| 0x4` |
+| the explicit per route request returns before the session choice, the transport, `auto_input` or the arm | `route.cc:6629` is the branch, `:6641` the return, `:6649` the session switch, `:6667-6671` the four reads. Every number exact |
+| `MonitoringSilence` is unreachable from the per route control | the explicit block is entered only when `m != MonitorAuto`, so at least one bit is set and ORed in |
+| the rolling and not recording row is decided by `session_rec` | `route.cc:6715` is `if (! session_rec)`, exact |
+| the pre-roll window monitors the input | the condition is at `:6728` and the citation says `:6727`, which is the line above it. The only number off anywhere, and the header's own policy is that the function and the commit are the durable half of a citation |
+| the explicit path skips `get_input_monitoring_state`, so explicit Input gives software monitoring where the automatic path gives silence | `audio_track.cc:191-203`, exact, and the else branch returns `MonitoringSilence` under `RecLayered` |
+| `RecordMode` is read by the monitoring decision rather than decided by it | `audio_track.cc:197`, exact |
+| `auto_input` ships true | `session_configuration_vars.inc.h:38`, exact |
+| a session wide `MonitorChoice` of the same type exists | `:44`, `session_monitoring`, default `MonitorAuto` |
+| `MonitorAuto` is the shipped default twice, and `parameter_descriptor.cc:214` is a range bound and not a third | `monitor_control.cc:33` member init and `:59-61` the `set_state` fallback, both exact. `:214` is `lower = MonitorAuto` |
+| Ardour declares the axis itself as three points, Auto, Input, Disk | `parameter_descriptor.cc:211-220`, exact, three scale points |
+| its loader reads the number because the bitfield name serialiser collapses every nonzero value | `route.cc:3394-3400`, with that comment, and `enums.cc:366-370` is `REGISTER_BITS (_MonitorChoice)` |
+| two latching buttons that each toggle one bit | `route_ui.cc` `monitor_release`, the and/or on one bit at `:939-943` |
+| the declick is a one pole whose time constant is 5 ms, which is not a full travel | `disk_reader.cc:1679-1684` is `_a = 800 / sample_rate`, and `apply_gain` holds the gain across `max_nproc = 4` samples and advances it once per group, so the constant is `4 / 800`. 63 per cent at 5 ms, and 23 ms to be 40 dB down, which is the figure Ardour's own comment names |
+| the disk side is applied by construction: gain zeroed, read into a scratch buffer, mixed back only for the both state | `disk_reader.cc:330`, `:435`, `:502`, all exact |
+
+### The seam that looked like a gap and is not one
+
+Written down because it is the first thing a reader of this feature notices and
+the argument against it takes a minute to reconstruct.
+
+The two predicates are called from two files with **two different readings of
+`hasInput`**. `mixMonitorInput` passes `pick.valid`, the assignment resolved
+against the open device. `updateLatency` passes `assignment.assigned`, which is
+weaker. The test enumerates the implication with one shared value for both, so
+the property it proves is not literally the property the engine needs.
+
+It is sufficient anyway, and the reason is that the implication only has
+content where the audio path says yes. There, `valid` is true, so `assigned` is
+true, because `mixMonitorInput` resolves through a ternary that hands back a
+default `Resolved` for an unassigned choice and `InputSource::resolve` is
+reached for nothing else. So the graph was evaluated at `hasInput = true`, which
+is the row the test already enumerates. No monotonicity argument is needed and
+no extra dimension would add anything. A check for it was written and thrown
+away rather than committed as insurance against nothing.
+
+What the engine's side of it rests on is the ternary at `AudioEngine.cpp:3311`,
+and that is not testable here. It is the one line in this feature where a
+plausible edit, resolving unconditionally, would break the implication without
+the test noticing, and it is worth a reader's attention for that reason alone.
+
+### The rest of CLAUDE.md's list, checked by reading
+
+- **Export matches playback.** `mixMonitorInput` has no second copy and is not
+  reached from `renderOffline`. `updateLatency` keeps
+  `! exportingFullyCompensated` in front of the new predicate, so a bounce is
+  fully compensated whatever any override says.
+- **`updateLatency` is called,** under the graph lock, by
+  `setInsertMonitorOverride`, which is the only writer of the array. It stores
+  before taking the lock, which is `setMonitorMode`'s own pattern two functions
+  up rather than something new.
+- **New state has its four things.** Saved at the `INSERT` element, restored
+  through the setter rather than into the atomic, reset in
+  `ProjectIO::resetEngine`, and not undoable because no mixer state is.
+  `resetEngine` runs at `ProjectIO.cpp:963` and the insert loop at `:1084`, so
+  every strip is back on `automatic` before any attribute is read: a file with
+  fewer than sixteen `INSERT` elements cannot leak the last project's
+  overrides.
+- **Insert 0 is refused** by the setter at `index <= 0`, the way
+  `setInsertInput`, `setInsertTrimDb` and `setInsertPolarity` all are, and the
+  strip never builds the control for it: the whole block that adds it, lays it
+  out and refreshes it is inside `if (index > 0)`.
+- **The menu ids do not collide.** 1 to 4, 10 to 12, 20 to 21, 30 to 36 for
+  seven pan laws, 40, 50 to 52 for three rules, 60 to 62 for three overrides.
+- **The local figures are real.** The strip is 66 pixels wide, the row is 16,
+  the ramp is `GainRamp::levelSeconds` at 0.005, and `Prefs::monitorMode`
+  carries three choices, which is what `Choice` has.
+
+### Mutation testing: 36 breakages, 36 caught
+
+`Research/monitor-override-mutations.py`, committed, which is the other half of
+tonight's result: #104 reported 62 mutations and 60 caught and nothing in the
+repository reproduced it. Every other night that published a score left its
+harness behind. This is an independent set with its own number rather than a
+transcription of a list nobody kept.
+
+Every broken copy compiled with `Tests/run.sh`'s own flags, sanitizers and
+`-D_GLIBCXX_ASSERTIONS` included.
+
+| # | mutation | result |
+|---|---|---|
+| 0 | the override is read after the gate | caught |
+| 1 | the override is read after the arm | caught |
+| 2 | `hasInput` is tested after the override | caught |
+| 3 | `hasInput` is dropped from the graph | caught |
+| 4 | `always` and `never` swapped in the callback | caught |
+| 5 | `always` and `never` swapped in the graph | caught |
+| 6 | `never` defers instead of deciding | caught |
+| 7 | `always` defers instead of deciding | caught |
+| 8 | the override is not read by the callback at all | caught |
+| 9 | the override is not read by the graph at all | caught |
+| 10 | an unrecognised override is silence in the callback | caught |
+| 11 | an unrecognised override is silence in the graph only | caught |
+| 12 | the graph exempts anything with an input | caught |
+| 13 | the graph reads the gate as `always` only | caught |
+| 14 | the graph ignores the gate | caught |
+| 15 | the idle guard tests the wrong state | caught |
+| 16 | the idle guard is gone | caught |
+| 17 | being recorded means not idle | caught |
+| 18 | the tape machine rule takes both terms | caught |
+| 19 | the tape machine rule reads the transport the wrong way round | caught |
+| 20 | `whileRecording` collapses onto `whileArmed` | caught |
+| 21 | `whileArmed` collapses onto `whileRecording` | caught |
+| 22 | an unrecognised rule opens the input | **survived**, now caught |
+| 23 | `always` and `never` swap their stored numbers | caught |
+| 24 | an unreadable stored override becomes `never` | caught |
+| 25 | a stored zero loads as `always` | caught |
+| 26 | menu order is off by one | caught |
+| 27 | a bad cast stores as `always` | caught |
+| 28 | the default override forces every strip on | caught |
+| 29 | an unfilled `Insert` forces itself on | caught |
+| 30 | `numOverrides` says two | caught |
+| 31 | the menu names for `automatic` and `never` swapped | **survived**, now caught |
+| 32 | the strip word for `never` is "off" | caught |
+| 33 | the rule names for `whileArmed` and `tapeMachine` swapped | **survived**, now caught |
+| 34 | the strip words for `automatic` and `always` swapped | **survived**, now caught |
+| 35 | the strip words are no longer one width | caught |
+
+No no-ops. Every one of the four survivors was a gap, which is unusual here and
+is explained by where they all sit: the three naming functions and the one
+fallback nobody enumerated are the parts of this header that are not the table,
+and the table is what #104's own pass was aimed at.
+
+### What is now proven that was not
+
+- each of the three monitoring rules is named after itself: "tape" appears in
+  the tape machine rule's name and in neither of the others, and the arm
+  appears in the one that follows the arm and not in the one that follows the
+  recorder
+- each of the three overrides is named after itself, in the menu by the word
+  that identifies it and on the strip by all four characters of it
+- an unrecognised rule is silence, in every state where the rule is the thing
+  deciding, over six out of range casts
+- the implication the compensation graph rests on survives an unrecognised
+  rule as well as an unrecognised override
+- the two fallbacks the header contrasts cannot become one answer without a
+  failure beside the sentence that contrasts them
+- and the whole of it against 36 deliberate breakages, in a harness that is in
+  the repository and runs
+
 ## 2026-12-03: the input stage at the head of every strip, merged the same day
 
 ### What is being looked at
