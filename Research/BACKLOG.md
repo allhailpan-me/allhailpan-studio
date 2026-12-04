@@ -562,6 +562,32 @@ now quoted at it so the shortfall can be read rather than inferred. An override
 settles the punch for one strip by answering for the whole pass instead of per
 phase, which is the honest workaround and not the fix.
 
+### Shipped, and the release decision
+
+Merged as #104 with all four CI jobs green on all three platforms, which is
+more than the merge rule asks for: `tests`, `windows-latest`, `ubuntu-latest`
+and `macos-latest` all came back success on `7024886`. The Windows job passing
+is also the ASIO configure check passing, since that step matches on CMake's
+own line.
+
+Written up under a **new `## Since v0.11.0` heading** in `RELEASE_NOTES.md`.
+Worth a note because the heading was not there: v0.11.0 was cut on 12-03 and
+carried the strip input stage, and the newest heading in the file was still
+`## Since v0.10.0`, the one that release was cut from. So a change written
+straight into the newest heading would have been filed under a release that
+already shipped without it. The summary paragraph at the top leads with the
+override, which is the thing the 11-26 entry had to fix by hand before
+dispatching a build.
+
+**No release cut tonight, and the reason is the span rather than the state of
+the tree.** The last tag is v0.11.0, cut yesterday, and `main` is two commits
+past it: this change and one `harden/` merge. One user visible thing over one
+day is not a release, and the standing question above is explicit that "the
+span has grown" is no reason on its own. Nothing here is unfinished or red.
+What would make it a release is a second or third thing a musician touches
+daily landing on top of this, which is exactly what the 11-26 entry described
+as the test it passed.
+
 ### Citation drift, fixed while the file was open
 
 Ardour moves these every release, and this is the second session running to
