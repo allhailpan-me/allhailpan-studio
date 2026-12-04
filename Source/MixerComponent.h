@@ -686,13 +686,66 @@ private:
                                 "players are recorded at the same time.");
                 arm.onClick = [this]
                 {
+                    // The same guard as the solo button's and the override's,
+                    // and this one was already missing before either of them
+                    // was written. Fixed here rather than left, because the
+                    // lesson recorded at the control room's guard is that this
+                    // hazard gets fixed one control at a time and the one
+                    // nobody looked at is the one that keeps it. A right click
+                    // on this button armed or disarmed the strip and opened
+                    // the menu together, which is a take that silently did not
+                    // happen or one that silently did.
+                    if (juce::ModifierKeys::getCurrentModifiers().isPopupMenu())
+                        return;
+
                     owner.engine.setInsertArmed (index, ! owner.engine.isInsertArmed (index));
+                    refresh();
+                    owner.edited();
+                };
+
+                monitorOverride.setClickingTogglesState (false);
+                monitorOverride.onClick = [this]
+                {
+                    // juce::Button does not filter on which mouse button and
+                    // the strip is a mouse listener on this one, so without
+                    // this a right click would cycle the override and open the
+                    // menu at the same time. On this control that is worse
+                    // than on the solo button next door, which carries the
+                    // same guard: from automatic, one right click advances to
+                    // always, which opens a live input, takes the insert out
+                    // of delay compensation, and then shows a menu with
+                    // "Always monitor this input" already ticked, so the state
+                    // looks like it was asked for. Escape leaves the
+                    // microphone open.
+                    //
+                    // And the tooltip below sends people here to right click,
+                    // so it is a path this feature advertises rather than an
+                    // unlikely one. An audit found it, which is the second
+                    // time on this strip: the note on the control room's own
+                    // guard records the first, where "the hazard was known and
+                    // the guard written one control too narrowly".
+                    if (juce::ModifierKeys::getCurrentModifiers().isPopupMenu())
+                        return;
+
+                    // Cycles in declaration order, which is menu order:
+                    // automatic, always, never, and round. Through overrideAt
+                    // rather than by casting the integer, so the one place that
+                    // knows what the numbers mean stays the one place that
+                    // knows: a cast here would make the enum's own values
+                    // load-bearing, which is the fault this project keeps
+                    // meeting at indices into lists.
+                    const auto current = owner.engine.getInsertMonitorOverride (index);
+                    const int next = (MonitorRule::overrideToStored (current) + 1)
+                                         % MonitorRule::numOverrides;
+
+                    owner.engine.setInsertMonitorOverride (index, MonitorRule::overrideAt (next));
                     refresh();
                     owner.edited();
                 };
 
                 for (auto* c : { static_cast<juce::Component*> (&inputBox),
                                  static_cast<juce::Component*> (&arm),
+                                 static_cast<juce::Component*> (&monitorOverride),
                                  static_cast<juce::Component*> (&trim),
                                  static_cast<juce::Component*> (&invertLeft),
                                  static_cast<juce::Component*> (&invertRight) })
@@ -833,6 +886,87 @@ private:
                 arm.setColour (juce::TextButton::textColourOffId,
                                assignment.assigned ? Ahp::bone : Ahp::muted);
                 arm.setColour (juce::TextButton::textColourOnId, Ahp::rec);
+
+                // The words and the behaviour both come out of MonitorRule.h,
+                // so they cannot drift apart.
+                const auto o = owner.engine.getInsertMonitorOverride (index);
+                monitorOverride.setButtonText (MonitorRule::overrideShortName (o));
+
+                // Lit only when this strip is overriding something, which is
+                // Ardour's own distinction on these buttons: it draws an
+                // explicit choice differently from the same state arrived at by
+                // the rule, so somebody can see which of the two they are
+                // looking at. A strip on automatic is the ordinary case and the
+                // only one where the project wide setting is the answer, so it
+                // is the one that does not light.
+                const bool overriding = o != MonitorRule::Override::automatic;
+                monitorOverride.setToggleState (overriding, juce::dontSendNotification);
+                monitorOverride.setColour (juce::TextButton::textColourOffId,
+                                           assignment.assigned ? Ahp::bone : Ahp::muted);
+                //
+                // Both overriding states are toggled on, so both take the
+                // button's on fill, which is Ahp::bone: this look and feel
+                // fills a toggled button with buttonOnColourId and nothing
+                // here overrides it. So the text colour has to contrast with
+                // bone, and the one that reads at all on it is the palette's
+                // own answer, Ahp::black, which is what textColourOnId is set
+                // to application wide.
+                //
+                // The first version of this wrote Ahp::bone for never, which
+                // is bone on bone: a contrast ratio of exactly 1, so the word
+                // was not dim, it was absent. An audit found it, and the
+                // comment that stood here is why it got through. It reasoned
+                // about the colour the border goes to when a button is
+                // toggled and rejected Ahp::muted as "grey on grey", having
+                // never looked at the fill, and the option it rejected is the
+                // more legible of the two. Worth keeping the correction
+                // visible, because of all the controls on this strip this is
+                // the one that must be readable in exactly that state: the
+                // argument for clearing it in "Reset this strip" below is that
+                // a strip left on never is silent and somebody cannot see why,
+                // and a blank button is the thing that would have told them.
+                //
+                // Red for always, because the palette's rule is red only for
+                // what is live, and black for never, which is a deliberate
+                // absence rather than an alert.
+                monitorOverride.setColour (juce::TextButton::textColourOnId,
+                                           o == MonitorRule::Override::always ? Ahp::rec : Ahp::black);
+
+                // What this tooltip has to answer, and the first version of it
+                // answered a different question. It said the support question
+                // is "I set it to always and I still cannot hear myself" and
+                // that the answer is the toolbar's monitoring control or the
+                // project rule. An audit pointed out that those two are the
+                // one pair of things that cannot be the cause under always,
+                // since always outranks both by design. So the causes it names
+                // now are the ones that really can silence a strip set to
+                // always, in the order somebody should check them.
+                //
+                // The project rule is still printed, because it is the answer
+                // to the other question this control generates, which is what
+                // Automatic actually does on this strip, and that is genuinely
+                // somewhere else.
+                //
+                // And it says plainly that always survives the toolbar's own
+                // monitoring control, which is the behaviour every reference
+                // that layers these two has and is the one somebody would
+                // least expect. See the note in the pull request about the
+                // toolbar end of that, which this cannot reach.
+                monitorOverride.setTooltip (
+                    juce::String ("Monitoring for this strip: ")
+                        + MonitorRule::overrideName (o)
+                        + ".\nClick to cycle, or right click the strip to choose."
+                        + "\n\nAlways is heard whatever the transport, the arm, the project rule "
+                          "and the toolbar's own monitoring control say, which is how you hear "
+                          "yourself on a strip you have not armed. Use headphones: it stays open "
+                          "even with monitoring switched off up there. Never is heard under "
+                          "nothing at all, including while it is being recorded."
+                        + "\n\nIf a strip set to Always is silent, it is not the monitoring "
+                          "settings, which it overrides. Check that an input is selected above, "
+                          "then the mute, the fader, whether something else is soloed, and the "
+                          "monitor level."
+                        + "\n\nThe project rule this strip follows on Automatic: "
+                        + MonitorRule::name (owner.engine.getMonitorRule()) + ".");
             }
 
             repaint();
@@ -942,6 +1076,14 @@ private:
                 inputBox.setBounds (r.removeFromTop (19));
                 r.removeFromTop (2);
                 arm.setBounds (r.removeFromTop (16));
+                r.removeFromTop (2);
+
+                // Directly under the arm because the two are read together:
+                // whether this strip records, and whether the player hears
+                // themselves through it. Every reference that has this control
+                // puts it beside the record enable for the same reason, and in
+                // Reaper it is literally on that button's own menu.
+                monitorOverride.setBounds (r.removeFromTop (16));
                 r.removeFromTop (3);
 
                 // Above the pan knob, which puts the strip's controls in the
@@ -1179,6 +1321,36 @@ private:
                 monitoring.addItem (50 + i, MonitorRule::name (r), true, r == currentRule);
             }
 
+            // This strip's own answer, above the project wide one, because
+            // that is the order they are consulted in: the strip's answer
+            // outranks the project's. The first version of this added it
+            // below, under a comment claiming it was above, which an audit
+            // found. A menu draws in insertion order, so it goes first.
+            //
+            // Offered as well as the button because a three state button
+            // cannot tell you which way round it cycles, and because a menu
+            // can carry the full sentence for each state where a 66 pixel
+            // strip cannot.
+            //
+            // Not offered on insert 0, which takes no input, so there is
+            // nothing on it to monitor. The engine refuses it too: this is the
+            // half that stops it being offered rather than the half that stops
+            // it happening.
+            if (index > 0)
+            {
+                juce::PopupMenu perStrip;
+                const auto currentOverride = owner.engine.getInsertMonitorOverride (index);
+
+                for (int i = 0; i < MonitorRule::numOverrides; ++i)
+                {
+                    const auto o = MonitorRule::overrideAt (i);
+                    perStrip.addItem (60 + i, MonitorRule::overrideName (o), true,
+                                      o == currentOverride);
+                }
+
+                m.addSubMenu ("Input monitoring, for this strip", perStrip);
+            }
+
             m.addSubMenu ("Input monitoring, for the whole project", monitoring);
 
             // Image-Line's manual calls this Auto-map: "This will
@@ -1237,13 +1409,36 @@ private:
                     safe->owner.edited();
                     return;
                 }
+                else if (result >= 60 && result < 60 + MonitorRule::numOverrides
+                         && safe->index > 0)
+                {
+                    // overrideAt rather than a cast of the offset, for the
+                    // reason the cycling button gives: the enum's own numbers
+                    // stay something only MonitorRule.h depends on.
+                    safe->owner.engine.setInsertMonitorOverride (
+                        safe->index, MonitorRule::overrideAt (result - 60));
+
+                    // This strip is refreshed rather than the whole mixer,
+                    // which is the opposite of what the project rule below
+                    // does: the rule reaches every strip's tooltip, and this
+                    // reaches one strip's button.
+                    safe->refresh();
+                    safe->owner.edited();
+                    return;
+                }
                 else if (result >= 50 && result < 50 + MonitorRule::numRules)
                 {
-                    // No refresh: no strip draws the rule, and what it
-                    // changes is heard on the monitor path rather than seen.
+                    // The whole mixer is refreshed now, where this used to
+                    // refresh nothing on the argument that no strip draws the
+                    // rule. Every strip's monitoring tooltip names the rule it
+                    // follows, so they all do draw it, and a tooltip naming the
+                    // rule somebody has just changed away from is worse than no
+                    // tooltip at all.
+                    //
                     // edited() because it is saved in the project, so a rule
                     // chosen and not saved would come back as the old one.
                     safe->owner.engine.setMonitorRule (MonitorRule::ruleAt (result - 50));
+                    safe->owner.refresh();
                     safe->owner.edited();
                     return;
                 }
@@ -1281,6 +1476,19 @@ private:
 
                         for (int c = 0; c < StripInput::numChannels; ++c)
                             safe->owner.engine.setInsertPolarity (safe->index, c, false);
+
+                        // And the monitoring override, by the same argument
+                        // again. The audit that found the input stage missing
+                        // from here made the general point rather than the
+                        // specific one: a strip reset to its defaults and left
+                        // holding one setting nothing else holds is a strip
+                        // that behaves differently with nothing on it to say
+                        // so. This one is the easiest of the three to be caught
+                        // by, because a strip left on never is silent and a
+                        // reset is exactly what somebody does when a strip has
+                        // gone quiet and they cannot see why.
+                        safe->owner.engine.setInsertMonitorOverride (
+                            safe->index, MonitorRule::defaultOverride);
                     }
                 }
                 else if (result == 3)
@@ -1302,6 +1510,14 @@ private:
         juce::TextButton invertLeft, invertRight;
         juce::ComboBox   inputBox;
         juce::TextButton arm { "arm" };
+
+        // This strip's own monitoring answer, which outranks the project wide
+        // one. Cycles on click and is settable outright from the strip's menu,
+        // because a three state button cannot say which way round it goes and
+        // the menu can. Ardour's own control is automatable as a three point
+        // enumeration and drawn as buttons, so offering both is what the one
+        // reference that publishes a model does.
+        juce::TextButton monitorOverride { "auto" };
         juce::Rectangle<int> meterArea;
     };
 
@@ -1607,6 +1823,18 @@ private:
     // Taller than it was by the input menu and the arm button together.
     // Taller than it was by the height of the solo button and its gap, so
     // that adding solo did not come out of the fader's travel.
+    // 315 rather than 297 because the monitoring override under the arm takes
+    // 18 pixels of the strip: a 2 pixel gap, the 16 pixel button, and then the
+    // 3 pixel gap that used to sit under the arm, which moved below it.
+    //
+    // Checked by adding it up rather than by looking, because the comment two
+    // paragraphs down says what happens when nobody does: the controls above
+    // the pan knob now take 20 + 12 + 19 + 2 + 16 + 2 + 16 + 3 + 26 + 2 + 15
+    // + 4 = 137 pixels out of an inner height of 315 - 12 = 303, leaving 166
+    // for the pan, the buttons, the readout, the meter and the fader. Before
+    // this they took 119 out of 285, which leaves the same 166. So the fader
+    // and the meter are untouched, which is the property that matters and the
+    // one an audit had to measure last time.
     // 297 rather than 250 because the input stage above the pan knob takes 47
     // pixels of the strip: 26 for the trim, 2, 15 for the polarity row and 4.
     // Strip::resized takes from the top in sequence and gives the fader
@@ -1616,7 +1844,7 @@ private:
     // and 76 before, which puts the whole +10 dB above unity into 8 pixels of a
     // control whose interval is 0.001. The grid below scrolls, so the height
     // costs nothing but the scroll.
-    static constexpr int stripW = 66, stripH = 297, gap = 6;
+    static constexpr int stripW = 66, stripH = 315, gap = 6;
 
     // The master column, which is wider than an insert's because the control
     // room sits under it and its buttons go in pairs.

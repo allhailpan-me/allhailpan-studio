@@ -142,7 +142,26 @@ namespace
     // silently gone and the only sign is a mix that sounds the way it did
     // before anybody corrected it. A trim lost the same way is a strip at the
     // wrong level feeding a plugin that was set up around it.
-    constexpr int formatVersion = 12;
+    // 13 adds each strip's own monitoring override: whether it follows the
+    // project rule, is always heard, or is never heard. No attribute is
+    // Override::automatic, which is the project rule, which is what every
+    // version up to 12 did to every strip because there was no control, so old
+    // projects open and monitor identically.
+    //
+    // Bumped like the rest, and the version 6 case applies to it with one
+    // addition that makes it worse. An older build opening a project would
+    // ignore the attribute, monitor every strip off the project rule, and then
+    // write the file back without it: so a strip somebody had set to never is
+    // live again in their headphones, and a strip set to always has gone
+    // silent, and in both cases the setting is gone rather than overridden.
+    //
+    // The addition is that this one also moves the delay compensation graph,
+    // which the rule does not. A strip forced never is compensated and a strip
+    // forced always is exempt, so an older build silently dropping the
+    // attribute does not only monitor differently: it aligns differently, by an
+    // amount that depends on which plugins happen to be loaded. That is the
+    // failure CLAUDE.md calls the one least able to announce that it is wrong.
+    constexpr int formatVersion = 13;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -422,6 +441,18 @@ void ProjectIO::resetEngine (AudioEngine& engine)
     // diagnoses by unplugging cables, so it is the worst one to leak.
     engine.setMonitorRule (MonitorRule::defaultRule);
 
+    // And every strip's own monitoring override, which is the one of these
+    // that is per insert rather than per project. Missing the reset is the
+    // failure CLAUDE.md says survives testing: a strip set to never in one
+    // project would stay silent in the next one, with a project file that says
+    // nothing about it and a menu that says it is following the rule.
+    //
+    // Through the setter, so the graph is recomputed as each one goes back to
+    // automatic. Insert 0 is refused by the setter, which is why this starts
+    // at 1 and the loop is not hiding anything.
+    for (int i = 1; i < kNumInserts; ++i)
+        engine.setInsertMonitorOverride (i, MonitorRule::defaultOverride);
+
     // And the signature, for the same reason: the engine holds its own copy
     // for the click and the play head, so one left behind would click a new
     // project in the last one's meter. Both callers happen to set it from the
@@ -654,6 +685,22 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
             // something. StripInput.h has the order, and why it is that way
             // round rather than Ardour's, which reads the opposite way.
             e->setAttribute ("polarity", juce::String (engine.getInsertPolarity (i).toStored()));
+
+            // This strip's own monitoring answer. Written for every strip
+            // rather than only when it is not the default, for the reason the
+            // stage above is: a row that says what the strip is beats a row
+            // that says only what is unusual about it.
+            //
+            // Its number rather than its name, which is the same discipline
+            // the rule, the law and the send tap use, and Ardour's own loader
+            // carries a comment explaining why it reads the number for exactly
+            // this control: it writes a name beside it, and because one of its
+            // values is the OR of two others its name reader collapses every
+            // nonzero value onto that one. The numbers here are plain ordinals
+            // and are fixed for ever. MonitorRule.h says so at
+            // overrideToStored.
+            e->setAttribute ("monitorOverride",
+                             MonitorRule::overrideToStored (engine.getInsertMonitorOverride (i)));
         }
 
         // The two instructions, and not the answer: see the note on the
@@ -1097,6 +1144,24 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
 
                 for (int c = 0; c < StripInput::numChannels; ++c)
                     engine.setInsertPolarity (i, c, stored.inverted (c));
+
+                // Through the engine rather than into the atomic, and here the
+                // reason is the compensation graph rather than only insert 0:
+                // the setter recomputes it under the graph lock, because a
+                // strip forced always is exempt and one forced never is not.
+                // Stored straight, a project would load with its overrides set
+                // and its alignment computed as though they were not, until
+                // somebody happened to move a send.
+                //
+                // A file older than 13 carries no attribute and comes back as
+                // automatic, which is the project rule, which is what it meant.
+                // An unreadable value lands there too: MonitorRule.h has why
+                // that is the right place for it to land rather than either of
+                // the other two.
+                engine.setInsertMonitorOverride (
+                    i, MonitorRule::overrideFromStored (
+                           e->getIntAttribute ("monitorOverride",
+                               MonitorRule::overrideToStored (MonitorRule::defaultOverride))));
             }
             // All three through the engine so the solo closure is recomputed
             // afterwards, the way the sends and the inputs below already are.

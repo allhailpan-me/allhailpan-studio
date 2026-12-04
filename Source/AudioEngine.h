@@ -655,6 +655,39 @@ public:
         return InputSource::assignmentFromStored (insertInput[(size_t) insertIndex].load());
     }
 
+    /** This insert's own monitoring answer, which outranks everything else.
+
+        Set from the strip rather than the toolbar, because it is the one
+        monitoring decision that is about one strip. MonitorRule.h has the
+        references for each value and the argument for there being three.
+
+        **This does recompute the latency graph, and that is the opposite of
+        `setMonitorRule` above.** The difference is not a matter of degree. A
+        rule is a function of the transport and the arm, which the graph
+        deliberately refuses to depend on, so a rule cannot move it. An
+        override is per insert state that changes on the message thread and
+        changes whether a live input can be heard at all, which makes it
+        exactly like `setMonitorMode`.
+
+        Both directions of it matter and only one is a saving. An insert
+        forced on while the project wide choice is off has to become exempt,
+        or the player hears themselves through the whole compensation delay,
+        which is the state the exemption exists to prevent. An insert forced
+        never can have its compensation back, because the exemption is
+        otherwise granted for having an input wired at all.
+
+        Insert 0 is refused, the way the input and the input stage are: the
+        master takes no input, so there is nothing on it to monitor. */
+    void setInsertMonitorOverride (int insertIndex, MonitorRule::Override o);
+
+    MonitorRule::Override getInsertMonitorOverride (int insertIndex) const noexcept
+    {
+        if (! juce::isPositiveAndBelow (insertIndex, kNumInserts))
+            return MonitorRule::defaultOverride;
+
+        return insertMonitorOverride[(size_t) insertIndex].load();
+    }
+
     /** Whether this insert's input is captured when recording starts.
 
         Image-Line's manual for FL Studio describes selecting an input as auto
@@ -1319,6 +1352,23 @@ private:
 
     std::array<std::atomic<int>,  kNumInserts> insertInput {};
     std::array<std::atomic<bool>, kNumInserts> insertArmed {};
+
+    // This insert's own monitoring answer, which outranks the project wide
+    // choice, the rule, the transport and the arm. MonitorRule.h has why it
+    // is three values rather than two and whose behaviour each one is.
+    //
+    // Beside the input and the arm rather than in InsertControls, which is
+    // where the fader, the pan and the input stage live, because this is the
+    // third member of the same group: those three are what the monitoring and
+    // recording decisions are made from, they are indexed the same way, and
+    // they are saved and reset together.
+    //
+    // Default constructed to zero, which is Override::automatic by
+    // construction: the first entry is the safe fallback and the value that
+    // changes nothing, so a freshly built engine monitors as it always has.
+    // Stored as the enum rather than as its file number, so nothing on the
+    // audio thread has to map one to the other.
+    std::array<std::atomic<MonitorRule::Override>, kNumInserts> insertMonitorOverride {};
 
     // Audio thread only, per insert: the channels currently being heard
     // through it, which during a change lag the chosen ones until the fade

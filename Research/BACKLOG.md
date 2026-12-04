@@ -157,6 +157,422 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-04: a per insert monitor override, and the premise it breaks
+
+### What was looked at
+
+Nine open pull requests, every one a `harden/` branch again, so there was no
+draft of this lane's own to finish. Between them they hold `Project.h`,
+`MainComponent.cpp`, `PianoRollComponent.cpp`, `PlaylistComponent.cpp`,
+`RELEASE_NOTES.md`, `Meter.h`, `SongLength.h`, `LoudnessMeter.h`, `TruePeak.h`,
+`Punch.h`, `NoteSelection.h`, `LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`,
+`Fx/Svf.h` and `Fx/BellMatch.h`. `Source/Synth` and `Source/Fx` are built by
+hand and are out of bounds whatever the pull requests say.
+
+The 12-03 entry did this lane a favour by re-deriving a deferral rather than
+copying it, and the candidate it unlocked is the one taken tonight. Its words:
+the per insert monitor override "is now a live candidate for any night: nothing
+holds it". Re-checked rather than taken on trust, and it is still true. The new
+state is one atomic per insert, saved at the `INSERT` element of
+`ProjectIO::save`, restored in `load`, reset in `ProjectIO::resetEngine`, and
+not undoable because no mixer state is. Every one of those files is free.
+
+**Corrected after the audit, because this entry had that in the wrong place,
+and it is the second entry running to make the same mistake about the same
+thing.** It said the state is an atomic in `AudioEngine::InsertControls`. It is
+not: it is a separate `std::array<std::atomic<MonitorRule::Override>,
+kNumInserts>` declared beside `insertInput` and `insertArmed`, which is the
+group it belongs to, and `AudioEngine.h` argues for that placement at the
+declaration. The 12-03 entry's own lesson was that a claim about where insert
+state lives went uncorrected for five nights because the nights that copied it
+were the nights nobody checked it. This entry quoted that lesson and then
+repeated the error in the paragraph under it. The code was always right; the
+record was not.
+
+| Candidate | Verdict |
+|---|---|
+| **A per insert monitor override, defeating both the arm and the project rule** | **Chosen.** Unanimous across the four studios that have one and this studio has nothing like it. It is the half of the monitoring work the 11-25 entry deferred and named as the next night in that corner. Daily for this owner: hearing yourself on a strip without arming it is how you set a level or check a microphone, and Apple document that as the control's purpose. And the research found it carries a latency consequence that is a correctness matter rather than a convenience, which is below. |
+| A per strip delay to time align two microphones | **Deferred, fourth night.** Still `LatencyGraph.h`, still held by #72. |
+| Loudness normalisation on export | **Deferred, fifth night, on a hold re-checked by the 12-03 entry and still real:** `ExportJob` takes its depth and dither as constructor arguments at `MainComponent.cpp:3204`. |
+| The dim amount persisted, and a control room light on the toolbar | Deferred on `MainComponent.cpp`, owed since 11-26. |
+| Muting a track's own playback while its input is monitored | **Still deferred, and the research sharpened why.** It is Ardour's `RecordMode`, and in Ardour the monitoring decision does not make it: it reads it. Building it here means the arrangement gating one playlist track's clips while a take runs. A night of its own, and it is the feature that would make this studio's monitoring states match Ardour's four rather than its own two. |
+| Markers and a tempo map | Still the two largest known gaps in the arranging half, still `Project.h`, still bigger than one night. |
+| A compressor | Still the largest missing effect and still out of lane. |
+
+### Why this is worth a night
+
+The studio has one monitoring answer for all sixteen inserts: the toolbar's
+`Choice { off, armed, always }`, plus the project wide `Rule` that 11-25 added
+for what "armed" means while the transport rolls. **There is no way to say
+anything about one strip.** Every reference has one, and the thing it buys is
+the ordinary case: hearing yourself on a strip you have not armed.
+
+Apple state that as the control's whole purpose, in their own words: "You can
+turn on input monitoring to monitor audio tracks that are not enabled for
+recording." For somebody recording guitar and vocals through an eight input
+interface, that is checking a microphone, setting a preamp level, or playing a
+part along with the arrangement before committing to a take, and today the only
+route to it is arming the strip, which also arms it to record.
+
+The other half is the strip that should never be monitored at all, which this
+owner's interface makes likely rather than exotic: a UMC1820 has eight inputs,
+and a reamp return or a second room microphone left plugged in is monitored on
+every pass under `Choice::armed` the moment it is armed, and under
+`Choice::always` whether it is armed or not.
+
+### The specification, with each answer's source
+
+The `dsp-researcher` agent was given twelve questions. It sparse cloned Ardour
+at `b38ef9be00ffaaf297ea3cb72b84bbfb39d8904c` and read `libs/ardour`,
+`gtk2_ardour` and `libs/pbd` as bytes, and it read Avid's Pro Tools First 12.3
+help, the Pro Tools 10 Menus Guide, Avid's Pro Tools Shortcuts 2025.10, Avid's
+current web user guide, Apple's Logic Pro User Guide and the Logic Pro 9.1.6
+manual, the Reaper User Guide 7.26, the ReaScript API reference, and
+Steinberg's shared Cubase and Nuendo topics. It wrote no code, it marked every
+claim as read-from-source, read-from-manual or inference, and it named what it
+could not reach. **Four of its findings changed the design and one of them is
+the reason this entry exists.**
+
+**Nobody ships the control this studio is about to build, and that is said
+plainly rather than papered over.** The count:
+
+| Reference | Per track control | States | A "defer to the global rule" value? | Can force monitoring off for one track? |
+|---|---|---|---|---|
+| Ardour `MonitorChoice` | two latching buttons, In and Disk | two bits, four combinations | yes, `MonitorAuto = 0`, and it is the default | the input yes, by choosing Disk; silence no |
+| Pro Tools TrackInput | one button | two | yes, the unlit state is "follow Auto Input" | no |
+| Logic Input Monitoring | one button | two | yes, off follows the arm and Auto Input Monitoring | no |
+| Cubase Monitor | one button | two | no, the automatic modes drive the button | under Manual only |
+| Reaper `I_RECMON` | arm button's context menu | three: 0 off, 1 normal, 2 tape style | **no**, value 2 is a rule rather than a deferral | yes, `I_RECMON = 0` |
+
+So two-state is the majority shape, by three independent manufacturers, **and
+the two-state ones can only force monitoring on**: their off state means
+"defer". The two references that can force one track silent are the two that
+are not plain two-state buttons. **No reference ships a single tri-state off,
+automatic, on control**, and this studio's is a synthesis of Logic's "force on
+and defeat everything" with Reaper's off value, built as three values because
+this studio has a project wide rule to defer to and a two-state button with no
+deferring value is the one shape nobody has. `MonitorRule.h` says that it is a
+synthesis rather than borrowing an authority that is not there, which is what
+`CLAUDE.md` asks for where a standard genuinely does not exist.
+
+**Ardour's `MonitorChoice` is a two-bit field, not a tri-state**, which was the
+first assumption to go. `types.h:524-529`: `MonitorAuto = 0`, `MonitorInput =
+0x1`, `MonitorDisk = 0x2`, `MonitorCue = 0x3`, used bitwise throughout, with two
+independent latching buttons in the GUI that XOR one bit each
+(`route_ui.cc:923-942`). So in Ardour force on and force off are not opposite
+ends of one control, and **`MonitoringSilence` is unreachable from the per route
+control at all**: the explicit block ORs in only the bits that are set and is
+entered only when at least one is, so Ardour's "off" for the input is spelled
+"hear the playback instead". The same control is declared to automation as a
+three point enumeration, Auto, Input, Disk (`parameter_descriptor.cc:211-220`),
+so both shapes are true of one control. The tri-state here is right for this
+engine because this engine has no disk side, which `MonitorRule.h` already
+documents at length: with nothing to say about the playback, two bits collapse
+to one axis. That is a derivation and the header says so.
+
+**The precedence: the override is read before the project rule, before the
+transport and before the arm.** `Route::monitoring_state()`
+(`libs/ardour/route.cc:6619-6752`) in order: a null guard, then the per route
+explicit request which **returns** at `:6629`, then the triggerbox mask, then a
+**session wide `MonitorChoice`** which also returns, and only at `:6667-6673` are
+`session_rec`, `roll`, `auto_input` and the arm read at all. Two things follow.
+An explicit choice of Disk silences the input **while the track is actively
+recording**, which is reachable in Ardour by one click and is the cell most
+likely to be got wrong. And Ardour's layering is three deep rather than two:
+the per route choice and the session choice are **the same type with the same
+four values**, differing only in which wins. That is a stronger precedent than
+the 11-25 entry knew about, and it is the argument for the override and the
+toolbar's gate sharing a vocabulary.
+
+**Pro Tools' definitions are now sourced, closing a gap the 11-25 entry
+recorded as open.** Avid's Pro Tools 10 Menus Guide, pp. 30-31, defines Auto
+Input Monitoring: "when session playback is stopped, Pro Tools monitors audio
+input", "When playback is started for a punch-in, Pro Tools monitors existing
+track material up until the punch point", "While punched in, the input signal is
+monitored. On punch-out, monitoring switches back to the existing track
+material", "This is similar to the auto-switching logic found on digital and
+analog multitrack tape machines." Three things in that. The 11-25 gap is closed,
+by a 2011 document for a current behaviour, which is said when it is cited.
+**Avid name the tape machine too, so it is three manufacturers and not two**,
+and `MonitorRule.h` said two. And Avid's Auto Input is punch aware in four
+phases, which `Rule::tapeMachine` is not and cannot be: that is the primary
+source showing exactly what the punch gap in that header costs, quoted at it
+rather than left as a general regret.
+
+**Logic is the closest reference to what is built here**, and its per track
+button defeats both the arm and the global rule in one direction: "the Record
+Enable button and the auto input monitoring feature do not affect software
+monitoring", and "This works when Logic Pro is stopped or playing", and "You can
+leave the Input Monitoring button turned on before, after, and during
+recording."
+
+**Storage is a number, and Ardour has a comment in its own loader saying why.**
+It writes both a name and a number for the per route choice and reads the
+number, because `MonitorCue` is the OR of the other two bits, so its bitfield
+name serialiser collapses every nonzero value to `MonitorCue`
+(`route.cc:3394-3400`, with that comment; `enums.cc:366-370`). So the existing
+`ruleToStored` and `ruleFromStored` discipline is the established one, with the
+caveat the researcher drew out: do not give the override's values bit
+semantics, because the moment one value is the OR of two others a named form
+stops round-tripping.
+
+**The declick is already here and the figure matches.** Ardour declicks the
+explicit choice and the automatic rule with the same machinery because they
+come out of the same function, through one preference, `use_monitor_fades`,
+default true. Its `DiskReader::DeclickAmp` is a one pole with `a = 800/fs`
+applied every 4 samples (`disk_reader.cc:1675-1684`), which is a **5 ms time
+constant, sample rate independent**: the same figure as this engine's
+`GainRamp::levelSeconds`. So the override goes through `inputAudible` and comes
+out at `mixMonitorInput`'s existing ramp with nothing new added, and the header
+now cites the quantity that is actually the same rather than the Pro Tools one
+it was overstating, which is a punch boundary crossfade from the v6 reference
+guide and not a floor on monitor path gain changes at all.
+
+### The finding that is a correctness matter
+
+`MonitorRule.h` carries a section headed "Latency: nothing moves, and that is
+a finding", which states that a monitoring rule is not something
+`updateLatency` has to be called for, and gives the reason: every rule in that
+file is a function of the transport and the arm, which the compensation graph
+already refuses to depend on.
+
+**A per insert override breaks that premise, and the header's own prose would
+have been the thing that caused the bug.** The override is per insert state
+that changes on the message thread and that changes whether a live input is
+audible, which makes it exactly like the monitoring choice and nothing like the
+arm. `CLAUDE.md` names forgetting `updateLatency` as the compensation fault
+least able to announce itself. So that section is rewritten rather than left,
+and every path that sets the override calls `updateLatency` under the graph
+lock.
+
+Both directions of it matter, and only one is an optimisation.
+
+**Forcing a strip on must make it exempt even when the toolbar says off.** The
+exemption today is `monitorMode.load() != Monitor::off && ...assigned`
+(`AudioEngine.cpp:483-486`). An override that makes a strip audible while the
+gate is off, against an exemption still gated on that same gate, is a player
+hearing themselves through the full compensation delay, which is precisely the
+state the exemption exists to prevent. That is not a trade, it is the bug.
+
+**Forcing a strip never should return it to full compensation**, and the
+references support the scoping more cleanly than they support anything else
+that was asked of them. Every reference that reduces compensation for
+monitoring scopes the reduction to tracks that are **record enabled** (Pro
+Tools' Low Latency Monitoring, which bypasses plugins and sends on armed tracks
+routed to the monitor outputs; Cubase's Constrain Delay Compensation) or leaves
+it alone entirely (Ardour, Reaper, Logic). **Nobody scopes it to "has an input
+assigned", which is what this engine does.** So a strip told it will never be
+monitored is paying an exemption that buys nothing, and the header says it
+follows the scoping the references use, explicit intent or the arm rather than
+mere wiring, rather than claiming anybody specifies it.
+
+**So the graph and the audio path must answer from the same place**, and that
+is what decides the shape of the header. `inputAudible` cannot serve the graph:
+it reads the transport and the recorder, which `updateLatency` must not depend
+on. So there is a second predicate, `mayBeAudible`, over only the things that
+change on the message thread, and the invariant between them is the property
+the test is built on: **anything `inputAudible` makes audible, `mayBeAudible`
+must already have exempted.** An engine that can open an input on an insert the
+graph did not exempt is the fault with no symptom, and it is now one line of
+arithmetic in a JUCE free header over a state space small enough to enumerate
+whole.
+
+### What Ardour does with its monitoring choice and latency, which is nothing
+
+Worth recording because it was asked as a leading question and the answer came
+back no. Every caller of `monitoring_state()` and `monitoring_choice()` was
+enumerated: the disk gain and buffer routing, the declick, the MIDI fallback and
+the GUI display. **None is in a latency path.** From the other side,
+`Session::update_latency_compensation()`, `Session::update_latency()`,
+`Route::set_private_port_latencies()` and `Route::update_port_latencies()`
+contain no reference to monitoring at all. Changing the per route choice
+recomputes nothing latency related: `Track::monitoring_changed` forwards to each
+processor, and `Plugin::monitoring_changed` sets `_resolve_midi = true`, which
+flushes hanging notes. Ardour's answer to monitoring latency is `MonitorModel
+{ HardwareMonitoring, SoftwareMonitoring, ExternalMonitoring }`, which hands the
+job to the interface rather than exempting a route.
+
+Reaper goes the other way and is worth knowing: it lets compensation delay the
+monitor path and then offers "Preserve PDC Delayed Monitoring in Recorded
+Items" so that what you heard is what you get. The opposite architectural
+choice from an exemption. So this studio's exemption is its own decision, which
+is already documented at `updateLatency`, and the override narrows it rather
+than extending it.
+
+### What could not be established, named rather than filled in
+
+- **What Pro Tools' blue and green InputMonitoring modes mean.** Avid's
+  Shortcuts 2025.10 proves they exist and that they are a **delay compensation**
+  distinction on the per track input monitoring button, which makes them the
+  single most relevant precedent for the paragraph above, and no reachable Avid
+  document defines them. `kb.avid.com` refuses automated fetches and no current
+  Pro Tools Reference Guide is on a reachable host. The best gap in this entry,
+  and the one most worth another attempt.
+- **The current Pro Tools Reference Guide, at all.** Open since 11-25.
+- **Whether Cubase's per channel Monitor button does anything under the three
+  automatic modes.** Steinberg documents the modes and the button separately
+  and never their interaction. The researcher's reading, labelled inference: the
+  three automatic modes drive the button from the arm and the transport rather
+  than replacing it, so Cubase is one two-state switch plus a rule for who sets
+  it rather than an override at all.
+- **Which Auto Monitoring mode Cubase ships with.** Still not printed. Open
+  since 11-25.
+- **Whether Reaper has a global monitoring gate.** Only new track defaults were
+  found. Not found rather than does not exist.
+- **Any documented ramp for a per track monitor toggle in Reaper, Logic or
+  Cubase.** Nothing in any of them. Absence from the manual is not absence from
+  the product.
+
+### The audit, and the two things that shipped broken in the first version
+
+The `auditor` agent was given the diff and `CLAUDE.md`, and it ran twenty four
+mutations of its own against the real header on top of the test author's
+thirty eight. It could not break the invariant, the compensation graph, the
+export path, the file format, the four things new state needs, the strip's
+pixel budget or the test, and it says what it tried so nobody repeats it. What
+it found was the interface and the prose.
+
+**One of the three states of the new control drew invisible**, which is the
+finding worth the most. This look and feel fills a toggled button with
+`buttonOnColourId`, which is set application wide to `Ahp::bone`, and the first
+version wrote `Ahp::bone` as the text colour for `never`: bone on bone, a
+contrast ratio of exactly one, so the word was not dim but absent. The comment
+sitting above it is why it got through, and it is the instructive part: it
+reasoned about the colour the **border** goes to when a button is toggled,
+rejected `Ahp::muted` as "grey on grey", and never looked at the fill at all.
+`Ahp::muted` on bone is legible. The option rejected for being illegible was
+the more legible of the two.
+
+Of every control on the strip this is the one that had to be readable in that
+exact state. The argument for clearing the override in "Reset this strip" is
+that a strip left on `never` is silent and somebody cannot see why, and a blank
+white button is the thing that would have told them.
+
+**Right clicking the new button cycled the override and opened the menu
+together**, which from `automatic` advances to `always`: a live input opened,
+the insert taken out of delay compensation, and then a menu with "Always
+monitor this input" already ticked, so the state looks like it was asked for.
+Escape leaves the microphone open. The tooltip the change itself adds tells
+people to right click, so it is a path the feature advertises.
+
+`juce::Button` does not filter on which mouse button and the strip is a mouse
+listener on its own buttons, and **this project has audited that exact hazard
+twice and written it down both times**, including the note at the control room
+that "the hazard was known and the guard written one control too narrowly".
+Then it was written one control too narrowly again. The `arm` button next door
+had the same hole and had had it since before either of the other guards was
+written, so both are fixed here: a right click on `arm` was a take that
+silently did not happen, or one that silently did.
+
+### The prose findings, which are most of them
+
+Seven, and the pattern in them is worth more than any one.
+
+**The five millisecond equivalence was wrong, in the sentence correcting
+another wrong figure.** The first version of that paragraph cited a four
+millisecond Pro Tools crossfade as a floor on monitor path gain changes, which
+overstates a punch boundary behaviour. The correction replaced it with Ardour's
+declick figure and claimed five milliseconds was "the same quantity rather than
+a comparison". Ardour's is a one pole **time constant**: 63 per cent of the way
+there at 5 ms and about 23 ms from done. `GainRamp` is a linear slew that
+arrives, so a full travel takes exactly 5 ms. Same digits, different
+quantities, and the engine's transition is about five times the faster of them.
+`GainRamp.h` already said in its own words that nobody publishes a figure for
+this, so the second version was quietly contradicting another header and
+borrowing an authority it explicitly denies. No number is quoted there now:
+`GainRamp.h` is where the argument lives.
+
+**A citation was stretched to cover something it does not say.** `always`
+beating the toolbar's gate was justified with Logic's "the Record Enable button
+and the auto input monitoring feature do not affect software monitoring", which
+is about the arm and the automatic rule and says nothing about a studio wide
+switch. The behaviour is right and the reference for it is Ardour, read as
+bytes: it has a **session wide** `MonitorChoice` of the same type and the same
+four values as the per route one, and the per route one returns before it is
+reached. Two references, each covering a different half, cited separately now.
+
+**An example that pointed at a gap that does not exist.** Both engine call
+sites and the header said an assignment to input 7 on a two input device is
+assigned and does not resolve. `InputSource::resolve` **clamps**, so that strip
+is monitored from input 2 and resolves perfectly well; `valid` is false for one
+reason only, a device with no input channels at all. The asymmetry between the
+two callers is real and the direction the implication needs still holds. The
+example was the thing a reader would use to judge how far apart the readings
+are, and it was wrong.
+
+**`parameter_descriptor.cc:214` was cited as a default and is a range bound**
+(`lower = MonitorAuto`), so Ardour's shipped default is twice over and not
+three times. **The explicit return was cited at its branch**, `:6629`, rather
+than at the return itself, `:6641`. Both now say what is there.
+
+**A comment said the submenu was above the project wide one** and gave the
+reading order mirroring the precedence order as the reason, while the code
+added it below. The code moved rather than the comment, because the argument
+was right.
+
+**A tooltip named the one pair of things that cannot be the cause.** It said
+the question this control generates is "I set it to always and I still cannot
+hear myself" and that the answer is the toolbar's monitoring control or the
+project rule. Those two are exactly what `always` outranks. It now names the
+causes that really can silence such a strip, in the order to check them.
+
+**And `Choice`'s own documentation had aged into a false claim**, two hundred
+lines above the section that was rewritten for precisely that reason: "`off` is
+nothing" stopped being true of an overriding insert the moment this landed. The
+Latency section was rewritten on that argument and this sentence was missed in
+the same pass, which is as neat a demonstration of the failure as this file
+has.
+
+**This entry was wrong about where its own state lives**, which is corrected
+in the paragraph at the top. The 12-03 entry's lesson was that a claim about
+where insert state lives survived five nights because the nights that copied it
+were the nights nobody checked it, and this entry quoted that lesson and then
+repeated the error underneath it.
+
+### What is deliberately not done, and the one hazard in it
+
+**The toolbar still says "Monitor: off" and does not say a strip can override
+it.** `MainComponent.cpp` is held by #77, and that file owns the monitoring
+combo box, its item text and its tooltip.
+
+The hazard is specific rather than cosmetic, so it is named rather than left to
+be found. A microphone on a strip set to `always`, speakers on, the room starts
+to ring: the obvious move is the toolbar's monitoring control, and selecting
+"Monitor: off" will not stop it, because that is what `always` means and what
+every reference that layers these two does. Nothing at the toolbar says so.
+
+Three things make it a gap rather than a reason to hold the work. The strip's
+own tooltip says it plainly, including "Use headphones: it stays open even with
+monitoring switched off up there", which is where somebody who set the override
+is looking. The state cannot arrive by accident any more now that the right
+click hole is closed: it takes a deliberate choice on one strip. And the same
+judgement was made on 11-26 for the same file, over the dim amount and the
+control room light, on the argument that holding features on a file lock with
+no known end date is worse. What is owed when `MainComponent.cpp` comes free:
+the combo box items and tooltip should say that a strip can override them, and
+the toolbar should show when any strip is doing so. That is the fourth thing
+owed on that file now.
+
+**No per send override**, for the reason the 12-03 entry gave about per send
+polarity: a send is a copy of a strip that already carries the strip's answer.
+
+**No punch awareness**, which is the gap `MonitorRule.h` has carried since
+11-25 and which this does not close. Avid's four phase Auto Input definition is
+now quoted at it so the shortfall can be read rather than inferred. An override
+settles the punch for one strip by answering for the whole pass instead of per
+phase, which is the honest workaround and not the fix.
+
+### Citation drift, fixed while the file was open
+
+Ardour moves these every release, and this is the second session running to
+re-find the same lines. `MonitorRule.h` cited `route.cc:6622` for the explicit
+early return, which is `:6629` now and is the null guard at the old number;
+`:6710` and `:6722` are `:6715` and `:6727`; `types.h:536` is `:537`;
+`disk_reader.cc:500` is `:502`; `audio_track.cc:190` is `:191` for the signature
+and `:197` for the `RecordMode` read. The durable citation is the function name
+plus the commit rather than the line, and the header's style is changed to that.
+
+
 ## 2026-12-03: the input stage of a mixer strip, which the studio diagnoses and cannot fix
 
 ### What was looked at

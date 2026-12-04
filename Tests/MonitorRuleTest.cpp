@@ -4,10 +4,18 @@
 //
 // The input space here is finite and small: three choices, three rules, two
 // transport states, two input states and three capture states, which is 108
-// states. So this enumerates all of them rather than sampling, which is the
-// one case where exhaustion beats the randomised testing this project usually
-// prefers. Nothing can be missed by a generator that never happened to
-// produce it.
+// states, and three per insert overrides on top of that, which is 324. So
+// this enumerates all of them rather than sampling, which is the one case
+// where exhaustion beats the randomised testing this project usually prefers.
+// Nothing can be missed by a generator that never happened to produce it, and
+// a randomised pass over an already exhausted finite space would add nothing
+// but running time, so there deliberately is not one.
+//
+// Both enumerations are kept rather than the smaller being replaced. The 108
+// state one runs with `Override::automatic`, which is what proves the
+// override changed nothing for a project saved before it existed: every
+// property below is asserted of the old table, under the new code, through
+// the default every such project loads as.
 //
 // What is deliberately not here is a transcription of the table into an
 // expected array. A table checked against a second copy of itself proves the
@@ -27,6 +35,26 @@
 //    both are written into files: the rule into an .ahp, the choice into the
 //    settings file as a combo box id. Moving either silently changes what
 //    every existing file means.
+//  - `inputAudible` implies `mayBeAudible`, over the whole space. This is the
+//    most important check in the file and the reason the second predicate
+//    exists at all. The first is what the audio callback asks per block; the
+//    second is what `AudioEngine::updateLatency` asks to decide whether an
+//    insert is exempt from delay compensation, and it may not read the arm,
+//    the recorder or the transport because those change without a graph
+//    update. If the engine can open a live input on an insert the graph did
+//    not exempt, the player hears themselves through the full compensation
+//    delay of whatever plugins are loaded elsewhere. Nothing errors, nothing
+//    crackles, no meter moves. This implication is the only thing in front of
+//    that.
+//  - and `mayBeAudible` has to be TIGHT as well as sound, because a
+//    `mayBeAudible` that just returned `hasInput` would satisfy the
+//    implication and be useless: it would exempt strips that can never be
+//    heard, which is the thing `Override::never` exists to stop.
+//  - the three overrides must DIFFER, for the same reason the three rules
+//    must. `automatic` and `always` agree on every state the gate and the
+//    rule already say yes to, and `automatic` and `never` agree on every
+//    state they say no to, so a collapsed override passes a great many
+//    per value checks.
 // ---------------------------------------------------------------------------
 
 #include "MonitorRule.h"
@@ -56,12 +84,14 @@ void check (bool condition, const std::string& what)
 using MonitorRule::Capture;
 using MonitorRule::Choice;
 using MonitorRule::Insert;
+using MonitorRule::Override;
 using MonitorRule::Rule;
 using MonitorRule::Transport;
 
-const Choice  allChoices[]  { Choice::off, Choice::armed, Choice::always };
-const Rule    allRules[]    { Rule::whileArmed, Rule::whileRecording, Rule::tapeMachine };
-const Capture allCaptures[] { Capture::idle, Capture::armed, Capture::recording };
+const Choice   allChoices[]   { Choice::off, Choice::armed, Choice::always };
+const Rule     allRules[]     { Rule::whileArmed, Rule::whileRecording, Rule::tapeMachine };
+const Capture  allCaptures[]  { Capture::idle, Capture::armed, Capture::recording };
+const Override allOverrides[] { Override::automatic, Override::always, Override::never };
 
 const char* choiceText (Choice c)
 {
@@ -99,19 +129,54 @@ const char* captureText (Capture c)
     return "?";
 }
 
-/** One cell of the table, so a failure can say which one it was. */
+const char* overrideText (Override o)
+{
+    switch (o)
+    {
+        case Override::automatic: return "automatic";
+        case Override::always:    return "forcedOn";
+        case Override::never:     return "forcedOff";
+    }
+
+    // Only a bad cast reaches here, and the bad cast enumeration below relies
+    // on being able to name what it is testing.
+    return "?";
+}
+
+/** One cell of the table, so a failure can say which one it was.
+
+    `overrideChoice` defaults to `automatic`, which is what lets the 108 state
+    enumeration below stay exactly what it was: it is the whole old table,
+    asserted of the new code, through the value every project saved before the
+    override existed loads as. */
 struct State
 {
-    Choice  choice;
-    Rule    rule;
-    Capture capture;
-    bool    rolling, hasInput;
+    Choice   choice;
+    Rule     rule;
+    Capture  capture;
+    bool     rolling, hasInput;
+    Override overrideChoice = Override::automatic;
+
+    Insert insert() const
+    {
+        return Insert { .hasInput       = hasInput,
+                        .capture        = capture,
+                        .overrideChoice = overrideChoice };
+    }
 
     bool audible() const
     {
         return MonitorRule::inputAudible (choice, rule,
-                                          Transport { .rolling = rolling },
-                                          Insert { .hasInput = hasInput, .capture = capture });
+                                          Transport { .rolling = rolling }, insert());
+    }
+
+    /** The graph's question, asked of the same state. Deliberately given only
+        the three things `updateLatency` can honestly fill, which is what the
+        header's signature already enforces: the capture state and the
+        transport are not among them. */
+    bool mayBe() const
+    {
+        return MonitorRule::mayBeAudible (choice, overrideChoice, hasInput);
     }
 
     bool armedOrRecording() const { return capture != Capture::idle; }
@@ -122,7 +187,8 @@ struct State
         return std::string (choiceText (choice)) + "/" + ruleText (rule)
              + (rolling  ? " rolling" : " stopped")
              + (hasInput ? " input"   : " noInput")
-             + " " + captureText (capture);
+             + " " + captureText (capture)
+             + " override=" + overrideText (overrideChoice);
     }
 };
 
@@ -140,6 +206,25 @@ std::vector<State> everyState()
     return states;
 }
 
+/** The same space again with the override dimension added, which is what every
+    check about the override sweeps. Kept separate from `everyState` rather
+    than replacing it, so that the old table's properties keep being asserted
+    under `automatic` on their own. */
+std::vector<State> everyStateWithOverride()
+{
+    std::vector<State> states;
+
+    for (auto o : allOverrides)
+        for (const auto& s : everyState())
+        {
+            State withOverride = s;
+            withOverride.overrideChoice = o;
+            states.push_back (withOverride);
+        }
+
+    return states;
+}
+
 /** Whether this insert is one the `armed` choice passes at all, which is the
     gate every rule sits behind. */
 bool participates (const State& s)
@@ -150,9 +235,9 @@ bool participates (const State& s)
 //==============================================================================
 void theWholeTable()
 {
-    std::printf ("Every state, enumerated\n");
-
     const auto states = everyState();
+
+    std::printf ("Every state, enumerated: %zu states\n", states.size());
 
     // 3 choices * 3 rules * 3 capture states * 2 * 2. Pinned so that adding a
     // rule or a capture state without extending this enumeration fails here
@@ -476,6 +561,515 @@ void theNames()
 }
 
 //==============================================================================
+/** The whole space with the override in it, and the one property the second
+    predicate exists to guarantee.
+
+    `inputAudible` is what the audio callback asks once a block, with the
+    transport and the recorder in hand. `mayBeAudible` is what
+    `AudioEngine::updateLatency` asks under the graph lock to decide whether an
+    insert is exempt from delay compensation, and it may not read the arm, the
+    recorder or the transport, because all three change without a graph update.
+    So the second has to be an over-approximation of the first, everywhere.
+
+    Nothing else in this file can see a break in it. An insert the engine opens
+    an input on, and the graph did not exempt, is the fault with no symptom: no
+    error, no crackle, no meter moving, just a player hearing themselves
+    through the full compensation delay of whatever plugins happen to be loaded
+    on other strips, and the only clue being that the studio feels further
+    away than it did yesterday.
+*/
+void thePredicatesAgree()
+{
+    const auto states = everyStateWithOverride();
+
+    std::printf ("Every state with the override, and the implication the graph rests on: %zu states\n",
+                 states.size());
+
+    // 3 choices * 3 rules * 3 capture states * 2 transport * 2 input * 3
+    // overrides. Pinned for the reason the 108 is: adding a dimension without
+    // extending the enumeration should fail here rather than quietly test
+    // part of the space.
+    check (states.size() == 324, "the enumeration is not the whole space: "
+                                 + std::to_string (states.size()) + " states");
+
+    check ((int) MonitorRule::numOverrides
+               == (int) (sizeof (allOverrides) / sizeof (allOverrides[0])),
+           "numOverrides disagrees with the overrides this test knows about, so part of "
+           "the space is going untested");
+
+    for (const auto& s : states)
+        if (s.audible())
+            check (s.mayBe(),
+                   "the audio path would open a live input the compensation graph did not "
+                   "exempt, so the player hears themselves through the whole plugin delay "
+                   "with nothing to say so: " + s.text());
+
+    // Sound is not enough. A `mayBeAudible` that returned `hasInput` and
+    // nothing else satisfies the implication above and is useless: it exempts
+    // strips no player can ever be heard through, which is the saving
+    // `Override::never` exists to make. So every state the graph says yes to
+    // has to be a state the audio path can really reach, over some transport
+    // and some capture state, since those are the two the graph is not allowed
+    // to look at.
+    for (auto choice : allChoices)
+        for (auto o : allOverrides)
+            for (int hasInput = 0; hasInput < 2; ++hasInput)
+            {
+                if (! MonitorRule::mayBeAudible (choice, o, hasInput != 0))
+                    continue;
+
+                bool reachable = false;
+
+                for (auto rule : allRules)
+                    for (auto capture : allCaptures)
+                        for (int rolling = 0; rolling < 2; ++rolling)
+                            reachable = reachable
+                                     || MonitorRule::inputAudible (choice, rule,
+                                                                   Transport { .rolling = rolling != 0 },
+                                                                   Insert { .hasInput       = hasInput != 0,
+                                                                            .capture        = capture,
+                                                                            .overrideChoice = o });
+
+                check (reachable,
+                       std::string ("the graph exempts an insert from compensation that no "
+                                    "transport or capture state can make audible, so the "
+                                    "exemption is being paid for nothing: ")
+                           + choiceText (choice) + " override=" + overrideText (o)
+                           + (hasInput != 0 ? " input" : " noInput"));
+            }
+}
+
+//==============================================================================
+/** The override's precedence, cell by cell against the sentence each cell
+    comes from. */
+void theOverridePrecedence()
+{
+    std::printf ("What the override outranks, and the one thing it does not\n");
+
+    const auto states = everyStateWithOverride();
+
+    for (const auto& s : states)
+    {
+        const bool audible = s.audible();
+
+        // The cell the header says this was most likely to get wrong. Ardour
+        // reaches it with one click on a recording track: an explicit
+        // MonitorDisk returns from Route::monitoring_state() before the
+        // session's record state, the transport or the arm is read at all.
+        // So `never` means never, including while a take is running and
+        // including under Choice::always.
+        if (s.overrideChoice == Override::never)
+            check (! audible,
+                   "an insert set to never monitor was audible, so the reamp return or the "
+                   "talkback microphone is in the room after all: " + s.text());
+
+        // Logic's wording for the equivalent control: "the Record Enable
+        // button and the auto input monitoring feature do not affect software
+        // monitoring", and "This works when Logic Pro is stopped or playing."
+        // So the arm, the rule and the transport are all beneath it, and so is
+        // the gate: Choice::off may not take it away.
+        if (s.overrideChoice == Override::always && s.hasInput)
+            check (audible,
+                   "an insert set to always monitor was silent, which is the whole purpose "
+                   "Apple state for their own control: " + s.text());
+
+        // The one thing no override outranks. Nothing in the header may make a
+        // socket audible that the device does not have, which is why that test
+        // sits in front of the override in both predicates rather than behind
+        // it: an override that defeats a gate also defeats whatever sanity
+        // check lives behind that gate.
+        if (! s.hasInput)
+        {
+            check (! audible,
+                   "an override made an insert with no input audible: " + s.text());
+            check (! s.mayBe(),
+                   "an override made the graph exempt an insert with no input: " + s.text());
+        }
+    }
+
+    // `automatic` changing nothing is asserted by theWholeTable above, which
+    // is the entire old table of 108 states run through the new code. It runs
+    // under `automatic` because that is the default member initialiser, so
+    // this is the line that makes that true rather than incidental: a project
+    // saved before the override existed has no attribute to read, loads as
+    // the default, and must monitor exactly as it always has.
+    check (Insert {}.overrideChoice == MonitorRule::defaultOverride,
+           "an insert with no override set does not start on the default, so the 108 state "
+           "table above is no longer being checked under automatic");
+    check (MonitorRule::defaultOverride == Override::automatic,
+           "the default override is no longer the one that changes nothing, so every project "
+           "saved before this existed now monitors differently");
+
+    // And `automatic` really does defer rather than decide: under it the
+    // answer has to be the gate's and the rule's, which is what every check in
+    // theWholeTable asserts. Stated here as the two ends of it, because a
+    // mutation that made `automatic` return a constant would be caught there
+    // and the reader of this function should not have to go and find out.
+    check (! MonitorRule::inputAudible (Choice::off, Rule::whileArmed, Transport {},
+                                        Insert { .hasInput = true, .capture = Capture::recording,
+                                                 .overrideChoice = Override::automatic }),
+           "automatic did not defer to a gate that is off");
+    check (MonitorRule::inputAudible (Choice::always, Rule::whileRecording, Transport { .rolling = true },
+                                      Insert { .hasInput = true, .capture = Capture::idle,
+                                               .overrideChoice = Override::automatic }),
+           "automatic did not defer to a gate that is on");
+}
+
+//==============================================================================
+/** The check that catches two overrides having quietly become one.
+
+    The same shape as theRulesDiffer above and for the same reason, which is
+    sharper here than it is there. `automatic` and `always` return the same
+    thing on every state the gate and the rule already say yes to, and
+    `automatic` and `never` return the same thing on every state they say no
+    to, so a collapsed override passes a very large majority of the checks in
+    this file. Only the cells below separate them.
+*/
+void theOverridesDiffer()
+{
+    std::printf ("The three overrides are distinguishable, at the cells that separate them\n");
+
+    const auto audibleUnder = [] (Choice choice, Override o, Capture capture, bool rolling)
+    {
+        return MonitorRule::inputAudible (choice, MonitorRule::defaultRule,
+                                          Transport { .rolling = rolling },
+                                          Insert { .hasInput = true, .capture = capture,
+                                                   .overrideChoice = o });
+    };
+
+    // automatic against always: the gate is off, so only something that
+    // outranks the gate can be heard. This is the cell the latency section is
+    // about, because forcing a strip on while Choice::off is set has to make
+    // the graph exempt it too.
+    check (! audibleUnder (Choice::off, Override::automatic, Capture::armed, false),
+           "automatic was audible with the gate off, so it is not deferring to the gate");
+    check (audibleUnder (Choice::off, Override::always, Capture::armed, false),
+           "always was silent with the gate off, so it does not outrank the gate and Logic's "
+           "sentence about its own control is not implemented");
+    check (audibleUnder (Choice::off, Override::automatic, Capture::armed, false)
+               != audibleUnder (Choice::off, Override::always, Capture::armed, false),
+           "automatic and always agree with the gate off, so they are one override");
+
+    // And always has to outrank the arm as well as the gate, which is the
+    // ordinary use Apple name: "You can turn on input monitoring to monitor
+    // audio tracks that are not enabled for recording."
+    check (audibleUnder (Choice::armed, Override::always, Capture::idle, true),
+           "always was silent on an unarmed strip, which is the use Apple state for it");
+
+    // automatic against never: the gate is on and a take is running, which is
+    // every reason to be audible at once. Only something that outranks all of
+    // them is silent here.
+    check (audibleUnder (Choice::always, Override::automatic, Capture::recording, true),
+           "automatic was silent with the gate on, so it is not deferring to the gate");
+    check (! audibleUnder (Choice::always, Override::never, Capture::recording, true),
+           "never was audible with the gate on under a running take, which is the cell the "
+           "header says this was most likely to get wrong");
+    check (audibleUnder (Choice::always, Override::automatic, Capture::recording, true)
+               != audibleUnder (Choice::always, Override::never, Capture::recording, true),
+           "automatic and never agree with the gate on, so they are one override");
+
+    // always against never, which differ everywhere there is an input at all.
+    // Taken under the gate being off so that the only thing deciding is the
+    // override itself.
+    check (audibleUnder (Choice::off, Override::always, Capture::idle, false)
+               != audibleUnder (Choice::off, Override::never, Capture::idle, false),
+           "always and never agree, so they are one override");
+
+    // The graph's predicate has to tell them apart too, or the compensation
+    // saving `never` is for does not happen and the exemption `always` needs
+    // is not granted. Three distinct answers from one argument.
+    check (! MonitorRule::mayBeAudible (Choice::off, Override::automatic, true),
+           "the graph exempts an insert whose gate is off and whose override defers");
+    check (MonitorRule::mayBeAudible (Choice::off, Override::always, true),
+           "the graph does not exempt an insert forced on with the gate off, which is the "
+           "latency bug the second predicate exists to prevent");
+    check (! MonitorRule::mayBeAudible (Choice::always, Override::never, true),
+           "the graph still exempts an insert nobody can be heard through, so the saving "
+           "never is for is not being made");
+    check (MonitorRule::mayBeAudible (Choice::always, Override::automatic, true),
+           "the graph does not exempt an insert on the gate and the default override, so an "
+           "insert on automatic has lost the compensation behaviour it always had");
+
+    // Pairwise, over the whole space, so that a collapse anywhere else is
+    // caught even if the cells above happen to survive it.
+    for (size_t a = 0; a < 3; ++a)
+        for (size_t b = a + 1; b < 3; ++b)
+        {
+            bool differsSomewhere = false;
+
+            for (const auto& s : everyState())
+            {
+                State first = s, second = s;
+                first.overrideChoice  = allOverrides[a];
+                second.overrideChoice = allOverrides[b];
+
+                differsSomewhere = differsSomewhere
+                                || first.audible() != second.audible();
+            }
+
+            check (differsSomewhere,
+                   std::string ("overrides ") + overrideText (allOverrides[a]) + " and "
+                       + overrideText (allOverrides[b])
+                       + " behave identically in all 108 states, so the menu offers two "
+                         "names for one thing");
+        }
+}
+
+//==============================================================================
+/** The override's stored numbers, which go into an .ahp once per insert and
+    are therefore fixed for ever. */
+void whatTheOverrideStores()
+{
+    std::printf ("The override's stored numbers\n");
+
+    // Pinned by name rather than read back from the header, the way the rule's
+    // are: these are in every project file saved by a build that has this.
+    check (MonitorRule::overrideToStored (Override::automatic) == 0, "automatic is not 0");
+    check (MonitorRule::overrideToStored (Override::always)    == 1, "always is not 1");
+    check (MonitorRule::overrideToStored (Override::never)     == 2, "never is not 2");
+
+    // And the enumerators' own numbers, for the reason the three `Choice`
+    // values are pinned above rather than because anything reads them today.
+    // Nothing casts an `Override` to or from an `int` yet, so these three are
+    // currently unobservable through this header's own interface. They will
+    // not stay that way: the toolbar already casts a combo box id minus one
+    // straight to `Choice`, and the strip's menu already addresses its items
+    // as `50 + i`, so the first call site that writes `(Override) (result -
+    // 60)` instead of `overrideAt (result - 60)` makes them load bearing with
+    // nothing to announce it. Pinned here so that reordering the enum fails
+    // beside the sentence saying why rather than in whichever view got there
+    // first.
+    check ((int) Override::automatic == 0, "Override::automatic is not 0");
+    check ((int) Override::always    == 1, "Override::always is not 1");
+    check ((int) Override::never     == 2, "Override::never is not 2");
+
+    // A value nothing defines, arriving from a bad cast, has to store as the
+    // default's number too. This is the one path by which an unrecognised
+    // override gets written into a project file, and storing it as anything
+    // else would turn a bad cast in memory into a bad setting on disk that
+    // then loads as something somebody has to hear to discover.
+    for (int bad : { -1, 3, 17 })
+        check (MonitorRule::overrideToStored ((Override) bad) == 0,
+               "an override cast from " + std::to_string (bad) + " stored as "
+                   + std::to_string (MonitorRule::overrideToStored ((Override) bad))
+                   + " rather than as the default");
+
+    for (auto o : allOverrides)
+        check (MonitorRule::overrideFromStored (MonitorRule::overrideToStored (o)) == o,
+               std::string (overrideText (o)) + " did not survive a round trip");
+
+    // Menu order is stored order, position by position. A rotation of the
+    // three is a set of three and would pass a check written as a set, while
+    // putting the deferring value somewhere other than first.
+    std::vector<int> seen ((size_t) MonitorRule::numOverrides, 0);
+
+    for (int i = 0; i < MonitorRule::numOverrides; ++i)
+    {
+        const int stored = MonitorRule::overrideToStored (MonitorRule::overrideAt (i));
+        check (stored >= 0 && stored < MonitorRule::numOverrides,
+               "overrideAt gave something outside the list at index " + std::to_string (i));
+        check (stored == i, "menu position " + std::to_string (i) + " holds the override stored as "
+                                + std::to_string (stored));
+
+        if (stored >= 0 && stored < MonitorRule::numOverrides)
+            ++seen[(size_t) stored];
+    }
+
+    for (int i = 0; i < MonitorRule::numOverrides; ++i)
+        check (seen[(size_t) i] == 1,
+               "override " + std::to_string (i) + " appears " + std::to_string (seen[(size_t) i])
+                   + " times in menu order");
+
+    check (MonitorRule::overrideAt (0) == MonitorRule::defaultOverride,
+           "the first override in the menu is not the one an unreadable setting falls back to");
+
+    // Anything that is not one of the three has to land on `automatic`
+    // specifically, and the reason is worth stating in the failure: this is
+    // per insert and a project has sixteen of them, so an unreadable value
+    // becoming `never` is a strip silently gone dead, and becoming `always` is
+    // a live microphone in somebody's headphones they did not ask for.
+    // numOverrides is in the sweep because it is the first number a fourth
+    // value would take, and until there is one it has to fall back like any
+    // other.
+    const int nonsense[] { -1, 3, 4, 7, 99, -1000, 1000, INT_MIN, INT_MAX,
+                           MonitorRule::numOverrides };
+
+    for (int stored : nonsense)
+        check (MonitorRule::overrideFromStored (stored) == Override::automatic,
+               "a stored override of " + std::to_string (stored) + " did not fall back to "
+               "automatic, so an unreadable per insert value either kills a strip or puts a "
+               "live microphone in somebody's headphones");
+
+    check (MonitorRule::overrideFromStored (MonitorRule::overrideToStored (MonitorRule::defaultOverride))
+               == MonitorRule::defaultOverride,
+           "the default override does not round trip");
+}
+
+//==============================================================================
+/** The words on the strip and in the menu.
+
+    Two of these are vocabulary rather than behaviour, and both are the kind of
+    thing that regresses silently because nothing about the code looks wrong.
+*/
+void theOverrideNames()
+{
+    std::printf ("The override's names\n");
+
+    const auto lowered = [] (const char* s)
+    {
+        std::string out;
+
+        for (const char* p = s; *p != '\0'; ++p)
+            out += (char) ((*p >= 'A' && *p <= 'Z') ? *p - 'A' + 'a' : *p);
+
+        return out;
+    };
+
+    std::vector<std::string> longNames, shortNames;
+
+    for (auto o : allOverrides)
+    {
+        const char* longName  = MonitorRule::overrideName (o);
+        const char* shortName = MonitorRule::overrideShortName (o);
+
+        check (longName != nullptr && *longName != '\0',
+               std::string ("no menu name for ") + overrideText (o));
+        check (shortName != nullptr && *shortName != '\0',
+               std::string ("no strip name for ") + overrideText (o));
+
+        if (longName == nullptr || shortName == nullptr)
+            continue;
+
+        longNames.push_back (longName);
+        shortNames.push_back (shortName);
+
+        // `Choice::off` is the gate, so an "off" anywhere in this control is
+        // two offs in one feature, one global and one per insert, with nothing
+        // on screen to say which is which.
+        check (lowered (longName).find ("off") == std::string::npos,
+               std::string ("the menu name for ") + overrideText (o) + " says \"off\", which "
+               "collides with Choice::off, the gate");
+        check (lowered (shortName).find ("off") == std::string::npos,
+               std::string ("the strip name for ") + overrideText (o) + " says \"off\", which "
+               "collides with Choice::off, the gate");
+
+        // And the strip already has a mute button eight rows down, so a second
+        // control reading "mute" would be read as the first one.
+        check (lowered (shortName) != "mute",
+               std::string ("the strip name for ") + overrideText (o) + " is \"mute\", which "
+               "the strip's own mute button already is");
+    }
+
+    for (size_t a = 0; a < longNames.size(); ++a)
+        for (size_t b = a + 1; b < longNames.size(); ++b)
+        {
+            check (longNames[a] != longNames[b],
+                   "two overrides share the menu name \"" + longNames[a] + "\"");
+            check (shortNames[a] != shortNames[b],
+                   "two overrides share the strip name \"" + shortNames[a] + "\"");
+        }
+
+    // Both fallbacks are held to the same two rules as the three real names.
+    // A bad cast is the only way to reach them, and what reaches the strip is
+    // whatever they return: an empty fallback is a blank control, and one that
+    // said "off" or "mute" would be read as the gate or as the mute button
+    // exactly as a real name would. The short fallback has to be the same
+    // width as the rest for the same reason the rest are.
+    for (int bad : { -1, 3, 17 })
+    {
+        const char* longFallback  = MonitorRule::overrideName ((Override) bad);
+        const char* shortFallback = MonitorRule::overrideShortName ((Override) bad);
+
+        check (longFallback != nullptr && *longFallback != '\0',
+               "the menu name for an override cast from " + std::to_string (bad) + " is empty");
+        check (shortFallback != nullptr && *shortFallback != '\0',
+               "the strip name for an override cast from " + std::to_string (bad) + " is empty, "
+               "so the control would draw blank");
+
+        if (longFallback == nullptr || shortFallback == nullptr)
+            continue;
+
+        check (lowered (longFallback).find ("off") == std::string::npos,
+               "the menu name fallback says \"off\", which collides with Choice::off");
+        check (lowered (shortFallback).find ("off") == std::string::npos,
+               "the strip name fallback says \"off\", which collides with Choice::off");
+        check (lowered (shortFallback) != "mute",
+               "the strip name fallback is \"mute\", which the strip's own mute button already is");
+
+        if (! shortNames.empty())
+            check (std::string (shortFallback).size() == shortNames[0].size(),
+                   "the strip name fallback \"" + std::string (shortFallback) + "\" is not the "
+                   "width the other three are");
+    }
+
+    // All one width, because the three share one 16 pixel row on a 66 pixel
+    // strip and the longest state is what decides whether the text fits. An
+    // audit on this strip has already measured a 12 pixel font smeared into 13
+    // pixels of text.
+    for (size_t i = 1; i < shortNames.size(); ++i)
+        check (shortNames[i].size() == shortNames[0].size(),
+               "the strip names are not all one width: \"" + shortNames[0] + "\" is "
+                   + std::to_string (shortNames[0].size()) + " characters and \""
+                   + shortNames[i] + "\" is " + std::to_string (shortNames[i].size())
+                   + ", so the widest one decides the fit and nobody chose it");
+}
+
+//==============================================================================
+/** An override value this header does not define, which only a bad cast can
+    produce.
+
+    Enumerating valid enum values alone cannot see this, and what it hides is
+    the two predicates disagreeing about what an unrecognised override means.
+    The header says both must fall through to the `automatic` path, in so many
+    words, and for a reason: if they disagreed, the implication the graph rests
+    on would fail for exactly the values nobody tests by hand. So the bad casts
+    are enumerated too.
+
+    Safe to write. `Override` is a scoped enumeration with no explicit base, so
+    its underlying type is `int` and its range is the whole of `int`: holding a
+    value outside the three is well defined and the sanitizers agree.
+*/
+void aBadCastFallsThroughToAutomatic()
+{
+    const int badValues[] { -1, 3, 4, 17, -99 };
+
+    std::printf ("An override value nothing defines behaves as automatic, in both predicates: "
+                 "%zu states\n",
+                 (sizeof (badValues) / sizeof (badValues[0])) * everyState().size());
+
+    for (int bad : badValues)
+    {
+        const auto cast = (Override) bad;
+
+        for (const auto& s : everyState())
+        {
+            State viaCast = s, viaAutomatic = s;
+            viaCast.overrideChoice      = cast;
+            viaAutomatic.overrideChoice = Override::automatic;
+
+            // Silence rather than automatic would be the guard defeating the
+            // feature it guards: taking a player's input away over an integer
+            // nobody recognises.
+            check (viaCast.audible() == viaAutomatic.audible(),
+                   "an override cast from " + std::to_string (bad) + " did not behave as "
+                   "automatic in inputAudible: " + viaCast.text());
+
+            // And the implication has to survive it, which is the whole reason
+            // the two have to fall through the same way.
+            if (viaCast.audible())
+                check (viaCast.mayBe(),
+                       "an override cast from " + std::to_string (bad) + " opens an input the "
+                       "graph does not exempt, so the two predicates disagree about a value "
+                       "neither of them defines: " + viaCast.text());
+
+            check (viaCast.mayBe() == viaAutomatic.mayBe(),
+                   "an override cast from " + std::to_string (bad) + " did not behave as "
+                   "automatic in mayBeAudible: " + viaCast.text());
+        }
+    }
+}
+
+//==============================================================================
 /** The decision has to be a function of its arguments and nothing else.
     Cheap, and it is what makes the whole table testable away from a device:
     no history, no order dependence, no state behind it. */
@@ -483,18 +1077,26 @@ void itIsAFunction()
 {
     std::printf ("The decision depends on its arguments and nothing else\n");
 
-    const auto states = everyState();
-    std::vector<bool> first;
-    first.reserve (states.size());
+    const auto states = everyStateWithOverride();
+    std::vector<bool> firstAudible, firstMayBe;
+    firstAudible.reserve (states.size());
+    firstMayBe.reserve (states.size());
 
     for (const auto& s : states)
-        first.push_back (s.audible());
+    {
+        firstAudible.push_back (s.audible());
+        firstMayBe.push_back (s.mayBe());
+    }
 
     // Backwards, so an answer that depended on the order it was asked in, or
     // on anything left behind by the call before, disagrees with itself.
     for (size_t i = states.size(); i-- > 0;)
-        check (states[i].audible() == first[i],
-               "the answer changed on a second call: " + states[i].text());
+    {
+        check (states[i].audible() == firstAudible[i],
+               "inputAudible changed on a second call: " + states[i].text());
+        check (states[i].mayBe() == firstMayBe[i],
+               "mayBeAudible changed on a second call: " + states[i].text());
+    }
 }
 
 } // namespace
@@ -509,6 +1111,12 @@ int main()
     whatIsStored();
     theDefaults();
     theNames();
+    thePredicatesAgree();
+    theOverridePrecedence();
+    theOverridesDiffer();
+    whatTheOverrideStores();
+    theOverrideNames();
+    aBadCastFallsThroughToAutomatic();
     itIsAFunction();
 
     std::printf ("\n");
