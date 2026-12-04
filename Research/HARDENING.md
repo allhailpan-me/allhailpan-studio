@@ -7,6 +7,35 @@ Newest first.
 
 ---
 
+## 2026-12-04: the per insert monitor override, merged hours before this run
+
+### What is being looked at
+
+`Source/MonitorRule.h` and `Tests/MonitorRuleTest.cpp` as #104 left them this
+morning, together with the engine wiring in `AudioEngine.cpp` and
+`AudioEngine.h`, the save and load in `ProjectIO.cpp`, and the strip control in
+`MixerComponent.h`.
+
+Picked over a header with no test because there is no longer one worth taking:
+every JUCE free header in `Source` has a test except `Fx/Unit.h`, which nothing
+in the tree includes and which four nights running have passed over for that
+reason. This is the alternative CLAUDE.md ranks next, an audit of recently
+merged work, and #104 is the strongest instance of it available: it merged at
+11:26 UTC today, it changes what the device callback adds to sixteen inserts,
+it moves the delay compensation graph, and it adds per insert state to the
+project file. Three of the four categories CLAUDE.md says to check an audio
+change against apply to it at once, and the audit it already had was run inside
+the same night that wrote it.
+
+### In progress
+
+- [ ] independently mutation test `MonitorRule.h` against the test as merged,
+      rather than taking #104's claimed 60 of 62 on trust
+- [ ] the cross file seam: the two predicates are called from two files with
+      two different readings of `hasInput`, so the implication the header rests
+      on is not the one the test enumerates
+- [ ] every comment and published claim #104 touched, read against the code
+
 ## 2026-12-03: the input stage at the head of every strip, merged the same day
 
 ### What is being looked at
