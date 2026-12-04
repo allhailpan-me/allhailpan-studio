@@ -173,10 +173,21 @@ The 12-03 entry did this lane a favour by re-deriving a deferral rather than
 copying it, and the candidate it unlocked is the one taken tonight. Its words:
 the per insert monitor override "is now a live candidate for any night: nothing
 holds it". Re-checked rather than taken on trust, and it is still true. The new
-state is an atomic in `AudioEngine::InsertControls`, saved at the `INSERT`
-element of `ProjectIO::save`, restored in `load`, reset in
-`ProjectIO::resetEngine`, and not undoable because no mixer state is. Every one
-of those files is free.
+state is one atomic per insert, saved at the `INSERT` element of
+`ProjectIO::save`, restored in `load`, reset in `ProjectIO::resetEngine`, and
+not undoable because no mixer state is. Every one of those files is free.
+
+**Corrected after the audit, because this entry had that in the wrong place,
+and it is the second entry running to make the same mistake about the same
+thing.** It said the state is an atomic in `AudioEngine::InsertControls`. It is
+not: it is a separate `std::array<std::atomic<MonitorRule::Override>,
+kNumInserts>` declared beside `insertInput` and `insertArmed`, which is the
+group it belongs to, and `AudioEngine.h` argues for that placement at the
+declaration. The 12-03 entry's own lesson was that a claim about where insert
+state lives went uncorrected for five nights because the nights that copied it
+were the nights nobody checked it. This entry quoted that lesson and then
+repeated the error in the paragraph under it. The code was always right; the
+record was not.
 
 | Candidate | Verdict |
 |---|---|
@@ -411,6 +422,145 @@ than extending it.
 - **Any documented ramp for a per track monitor toggle in Reaper, Logic or
   Cubase.** Nothing in any of them. Absence from the manual is not absence from
   the product.
+
+### The audit, and the two things that shipped broken in the first version
+
+The `auditor` agent was given the diff and `CLAUDE.md`, and it ran twenty four
+mutations of its own against the real header on top of the test author's
+thirty eight. It could not break the invariant, the compensation graph, the
+export path, the file format, the four things new state needs, the strip's
+pixel budget or the test, and it says what it tried so nobody repeats it. What
+it found was the interface and the prose.
+
+**One of the three states of the new control drew invisible**, which is the
+finding worth the most. This look and feel fills a toggled button with
+`buttonOnColourId`, which is set application wide to `Ahp::bone`, and the first
+version wrote `Ahp::bone` as the text colour for `never`: bone on bone, a
+contrast ratio of exactly one, so the word was not dim but absent. The comment
+sitting above it is why it got through, and it is the instructive part: it
+reasoned about the colour the **border** goes to when a button is toggled,
+rejected `Ahp::muted` as "grey on grey", and never looked at the fill at all.
+`Ahp::muted` on bone is legible. The option rejected for being illegible was
+the more legible of the two.
+
+Of every control on the strip this is the one that had to be readable in that
+exact state. The argument for clearing the override in "Reset this strip" is
+that a strip left on `never` is silent and somebody cannot see why, and a blank
+white button is the thing that would have told them.
+
+**Right clicking the new button cycled the override and opened the menu
+together**, which from `automatic` advances to `always`: a live input opened,
+the insert taken out of delay compensation, and then a menu with "Always
+monitor this input" already ticked, so the state looks like it was asked for.
+Escape leaves the microphone open. The tooltip the change itself adds tells
+people to right click, so it is a path the feature advertises.
+
+`juce::Button` does not filter on which mouse button and the strip is a mouse
+listener on its own buttons, and **this project has audited that exact hazard
+twice and written it down both times**, including the note at the control room
+that "the hazard was known and the guard written one control too narrowly".
+Then it was written one control too narrowly again. The `arm` button next door
+had the same hole and had had it since before either of the other guards was
+written, so both are fixed here: a right click on `arm` was a take that
+silently did not happen, or one that silently did.
+
+### The prose findings, which are most of them
+
+Seven, and the pattern in them is worth more than any one.
+
+**The five millisecond equivalence was wrong, in the sentence correcting
+another wrong figure.** The first version of that paragraph cited a four
+millisecond Pro Tools crossfade as a floor on monitor path gain changes, which
+overstates a punch boundary behaviour. The correction replaced it with Ardour's
+declick figure and claimed five milliseconds was "the same quantity rather than
+a comparison". Ardour's is a one pole **time constant**: 63 per cent of the way
+there at 5 ms and about 23 ms from done. `GainRamp` is a linear slew that
+arrives, so a full travel takes exactly 5 ms. Same digits, different
+quantities, and the engine's transition is about five times the faster of them.
+`GainRamp.h` already said in its own words that nobody publishes a figure for
+this, so the second version was quietly contradicting another header and
+borrowing an authority it explicitly denies. No number is quoted there now:
+`GainRamp.h` is where the argument lives.
+
+**A citation was stretched to cover something it does not say.** `always`
+beating the toolbar's gate was justified with Logic's "the Record Enable button
+and the auto input monitoring feature do not affect software monitoring", which
+is about the arm and the automatic rule and says nothing about a studio wide
+switch. The behaviour is right and the reference for it is Ardour, read as
+bytes: it has a **session wide** `MonitorChoice` of the same type and the same
+four values as the per route one, and the per route one returns before it is
+reached. Two references, each covering a different half, cited separately now.
+
+**An example that pointed at a gap that does not exist.** Both engine call
+sites and the header said an assignment to input 7 on a two input device is
+assigned and does not resolve. `InputSource::resolve` **clamps**, so that strip
+is monitored from input 2 and resolves perfectly well; `valid` is false for one
+reason only, a device with no input channels at all. The asymmetry between the
+two callers is real and the direction the implication needs still holds. The
+example was the thing a reader would use to judge how far apart the readings
+are, and it was wrong.
+
+**`parameter_descriptor.cc:214` was cited as a default and is a range bound**
+(`lower = MonitorAuto`), so Ardour's shipped default is twice over and not
+three times. **The explicit return was cited at its branch**, `:6629`, rather
+than at the return itself, `:6641`. Both now say what is there.
+
+**A comment said the submenu was above the project wide one** and gave the
+reading order mirroring the precedence order as the reason, while the code
+added it below. The code moved rather than the comment, because the argument
+was right.
+
+**A tooltip named the one pair of things that cannot be the cause.** It said
+the question this control generates is "I set it to always and I still cannot
+hear myself" and that the answer is the toolbar's monitoring control or the
+project rule. Those two are exactly what `always` outranks. It now names the
+causes that really can silence such a strip, in the order to check them.
+
+**And `Choice`'s own documentation had aged into a false claim**, two hundred
+lines above the section that was rewritten for precisely that reason: "`off` is
+nothing" stopped being true of an overriding insert the moment this landed. The
+Latency section was rewritten on that argument and this sentence was missed in
+the same pass, which is as neat a demonstration of the failure as this file
+has.
+
+**This entry was wrong about where its own state lives**, which is corrected
+in the paragraph at the top. The 12-03 entry's lesson was that a claim about
+where insert state lives survived five nights because the nights that copied it
+were the nights nobody checked it, and this entry quoted that lesson and then
+repeated the error underneath it.
+
+### What is deliberately not done, and the one hazard in it
+
+**The toolbar still says "Monitor: off" and does not say a strip can override
+it.** `MainComponent.cpp` is held by #77, and that file owns the monitoring
+combo box, its item text and its tooltip.
+
+The hazard is specific rather than cosmetic, so it is named rather than left to
+be found. A microphone on a strip set to `always`, speakers on, the room starts
+to ring: the obvious move is the toolbar's monitoring control, and selecting
+"Monitor: off" will not stop it, because that is what `always` means and what
+every reference that layers these two does. Nothing at the toolbar says so.
+
+Three things make it a gap rather than a reason to hold the work. The strip's
+own tooltip says it plainly, including "Use headphones: it stays open even with
+monitoring switched off up there", which is where somebody who set the override
+is looking. The state cannot arrive by accident any more now that the right
+click hole is closed: it takes a deliberate choice on one strip. And the same
+judgement was made on 11-26 for the same file, over the dim amount and the
+control room light, on the argument that holding features on a file lock with
+no known end date is worse. What is owed when `MainComponent.cpp` comes free:
+the combo box items and tooltip should say that a strip can override them, and
+the toolbar should show when any strip is doing so. That is the fourth thing
+owed on that file now.
+
+**No per send override**, for the reason the 12-03 entry gave about per send
+polarity: a send is a copy of a strip that already carries the strip's answer.
+
+**No punch awareness**, which is the gap `MonitorRule.h` has carried since
+11-25 and which this does not close. Avid's four phase Auto Input definition is
+now quoted at it so the shortfall can be read rather than inferred. An override
+settles the punch for one strip by answering for the whole pass instead of per
+phase, which is the honest workaround and not the fix.
 
 ### Citation drift, fixed while the file was open
 

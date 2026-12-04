@@ -686,6 +686,18 @@ private:
                                 "players are recorded at the same time.");
                 arm.onClick = [this]
                 {
+                    // The same guard as the solo button's and the override's,
+                    // and this one was already missing before either of them
+                    // was written. Fixed here rather than left, because the
+                    // lesson recorded at the control room's guard is that this
+                    // hazard gets fixed one control at a time and the one
+                    // nobody looked at is the one that keeps it. A right click
+                    // on this button armed or disarmed the strip and opened
+                    // the menu together, which is a take that silently did not
+                    // happen or one that silently did.
+                    if (juce::ModifierKeys::getCurrentModifiers().isPopupMenu())
+                        return;
+
                     owner.engine.setInsertArmed (index, ! owner.engine.isInsertArmed (index));
                     refresh();
                     owner.edited();
@@ -694,6 +706,27 @@ private:
                 monitorOverride.setClickingTogglesState (false);
                 monitorOverride.onClick = [this]
                 {
+                    // juce::Button does not filter on which mouse button and
+                    // the strip is a mouse listener on this one, so without
+                    // this a right click would cycle the override and open the
+                    // menu at the same time. On this control that is worse
+                    // than on the solo button next door, which carries the
+                    // same guard: from automatic, one right click advances to
+                    // always, which opens a live input, takes the insert out
+                    // of delay compensation, and then shows a menu with
+                    // "Always monitor this input" already ticked, so the state
+                    // looks like it was asked for. Escape leaves the
+                    // microphone open.
+                    //
+                    // And the tooltip below sends people here to right click,
+                    // so it is a path this feature advertises rather than an
+                    // unlikely one. An audit found it, which is the second
+                    // time on this strip: the note on the control room's own
+                    // guard records the first, where "the hazard was known and
+                    // the guard written one control too narrowly".
+                    if (juce::ModifierKeys::getCurrentModifiers().isPopupMenu())
+                        return;
+
                     // Cycles in declaration order, which is menu order:
                     // automatic, always, never, and round. Through overrideAt
                     // rather than by casting the integer, so the one place that
@@ -872,31 +905,66 @@ private:
                                            assignment.assigned ? Ahp::bone : Ahp::muted);
                 //
                 // Both overriding states are toggled on, so both take the
-                // button's on fill, and the word in them is what tells them
-                // apart. The text colour says which kind of override it is:
-                // the red every live thing in this mixer uses for always, and
-                // ordinary text for never, which is a deliberate absence
-                // rather than an alert. Not Ahp::muted for never, which is
-                // what the border goes to when a button is toggled, so it
-                // would have been grey on grey.
+                // button's on fill, which is Ahp::bone: this look and feel
+                // fills a toggled button with buttonOnColourId and nothing
+                // here overrides it. So the text colour has to contrast with
+                // bone, and the one that reads at all on it is the palette's
+                // own answer, Ahp::black, which is what textColourOnId is set
+                // to application wide.
+                //
+                // The first version of this wrote Ahp::bone for never, which
+                // is bone on bone: a contrast ratio of exactly 1, so the word
+                // was not dim, it was absent. An audit found it, and the
+                // comment that stood here is why it got through. It reasoned
+                // about the colour the border goes to when a button is
+                // toggled and rejected Ahp::muted as "grey on grey", having
+                // never looked at the fill, and the option it rejected is the
+                // more legible of the two. Worth keeping the correction
+                // visible, because of all the controls on this strip this is
+                // the one that must be readable in exactly that state: the
+                // argument for clearing it in "Reset this strip" below is that
+                // a strip left on never is silent and somebody cannot see why,
+                // and a blank button is the thing that would have told them.
+                //
+                // Red for always, because the palette's rule is red only for
+                // what is live, and black for never, which is a deliberate
+                // absence rather than an alert.
                 monitorOverride.setColour (juce::TextButton::textColourOnId,
-                                           o == MonitorRule::Override::always ? Ahp::rec : Ahp::bone);
+                                           o == MonitorRule::Override::always ? Ahp::rec : Ahp::black);
 
-                // Naming the project wide rule in the tooltip rather than only
-                // this strip's state, because the question this control
-                // generates is "I set it to always and I still cannot hear
-                // myself", and the answer is somewhere else: either the
-                // toolbar's monitoring control or the rule. A tooltip that
-                // names both is the difference between finding that in a second
-                // and unplugging cables.
+                // What this tooltip has to answer, and the first version of it
+                // answered a different question. It said the support question
+                // is "I set it to always and I still cannot hear myself" and
+                // that the answer is the toolbar's monitoring control or the
+                // project rule. An audit pointed out that those two are the
+                // one pair of things that cannot be the cause under always,
+                // since always outranks both by design. So the causes it names
+                // now are the ones that really can silence a strip set to
+                // always, in the order somebody should check them.
+                //
+                // The project rule is still printed, because it is the answer
+                // to the other question this control generates, which is what
+                // Automatic actually does on this strip, and that is genuinely
+                // somewhere else.
+                //
+                // And it says plainly that always survives the toolbar's own
+                // monitoring control, which is the behaviour every reference
+                // that layers these two has and is the one somebody would
+                // least expect. See the note in the pull request about the
+                // toolbar end of that, which this cannot reach.
                 monitorOverride.setTooltip (
                     juce::String ("Monitoring for this strip: ")
                         + MonitorRule::overrideName (o)
                         + ".\nClick to cycle, or right click the strip to choose."
-                        + "\n\nAlways is heard whatever the transport, the arm and the project "
-                          "settings say, which is how you hear yourself on a strip you have not "
-                          "armed. Never is heard under nothing at all, including while it is "
-                          "being recorded."
+                        + "\n\nAlways is heard whatever the transport, the arm, the project rule "
+                          "and the toolbar's own monitoring control say, which is how you hear "
+                          "yourself on a strip you have not armed. Use headphones: it stays open "
+                          "even with monitoring switched off up there. Never is heard under "
+                          "nothing at all, including while it is being recorded."
+                        + "\n\nIf a strip set to Always is silent, it is not the monitoring "
+                          "settings, which it overrides. Check that an input is selected above, "
+                          "then the mute, the fader, whether something else is soloed, and the "
+                          "monitor level."
                         + "\n\nThe project rule this strip follows on Automatic: "
                         + MonitorRule::name (owner.engine.getMonitorRule()) + ".");
             }
@@ -1253,14 +1321,16 @@ private:
                 monitoring.addItem (50 + i, MonitorRule::name (r), true, r == currentRule);
             }
 
-            m.addSubMenu ("Input monitoring, for the whole project", monitoring);
-
-            // This strip's own answer, in its own submenu beside the project
-            // wide one and above it in the reading order, which is the order
-            // they are consulted in: the strip's answer outranks the project's.
-            // Offered as well as the button because a three state button cannot
-            // tell you which way round it cycles, and because a menu can carry
-            // the full sentence for each state where a 66 pixel strip cannot.
+            // This strip's own answer, above the project wide one, because
+            // that is the order they are consulted in: the strip's answer
+            // outranks the project's. The first version of this added it
+            // below, under a comment claiming it was above, which an audit
+            // found. A menu draws in insertion order, so it goes first.
+            //
+            // Offered as well as the button because a three state button
+            // cannot tell you which way round it cycles, and because a menu
+            // can carry the full sentence for each state where a 66 pixel
+            // strip cannot.
             //
             // Not offered on insert 0, which takes no input, so there is
             // nothing on it to monitor. The engine refuses it too: this is the
@@ -1280,6 +1350,8 @@ private:
 
                 m.addSubMenu ("Input monitoring, for this strip", perStrip);
             }
+
+            m.addSubMenu ("Input monitoring, for the whole project", monitoring);
 
             // Image-Line's manual calls this Auto-map: "This will
             // automatically map each input on your audio device to a unique

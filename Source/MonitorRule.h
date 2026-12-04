@@ -235,23 +235,35 @@
     `GainRamp::levelSeconds`, which is the five milliseconds every other level
     in the mixer travels at.
 
-    **And five milliseconds is the same figure Ardour uses for exactly this
-    transition**, which is worth having because it is the same quantity rather
-    than a comparison. `DiskReader::DeclickAmp` (`disk_reader.cc:1675-1684`) is
-    a one pole with `a = 800 / sample_rate` applied once every four samples, so
-    its time constant is `4 / 800`, five milliseconds, at every sample rate,
-    and 40 dB of it takes about 23 ms. Ardour's own comment approximates the
-    same thing as "~ 1/50Hz to fade by 40dB".
+    **Nobody publishes a figure for this and `GainRamp.h` is where that is
+    settled**, so no number is quoted here. That header says in its own words
+    that five milliseconds is this project's own choice, names the range the
+    references span, and is the one place the argument lives.
 
-    This file used to cite instead a four millisecond Pro Tools figure, as "a
-    monitor only crossfade as a floor it always applies". That overstated what
-    the source says, and the correction is recorded rather than quietly made.
+    Two corrections sit in this paragraph's history, and both are recorded
+    rather than quietly made, because each is the shape this project keeps
+    meeting: a number that is present, plausible and wrong.
+
+    The first version cited a four millisecond Pro Tools figure as "a monitor
+    only crossfade as a floor it always applies". That overstated the source.
     The figure is real and is in the Pro Tools Reference Guide v6, but it is a
     **punch boundary** crossfade: with the written crossfade set to zero, Pro
     Tools still executes a 4 ms monitor only crossfade that is not written to
-    disk. `Punch.h` and the 11-07 backlog entry have it in its own context,
-    which is where it belongs. It was never a published floor on monitor path
-    gain changes, and nothing here depended on it being one.
+    disk. `Punch.h` and the 11-07 backlog entry have it in its own context.
+
+    The second version replaced it with Ardour's declick figure and claimed
+    five milliseconds was "the same quantity rather than a comparison". An
+    audit caught that, and it is the worse of the two because it was made in
+    the sentence correcting the first. Ardour's `DiskReader::DeclickAmp`
+    (`disk_reader.cc:1675-1684`) is a one pole with `a = 800 / sample_rate`
+    applied once every four samples, which is a **time constant** of `4 / 800`,
+    five milliseconds: 63 per cent of the way there at 5 ms and about 23 ms
+    from done. `GainRamp` is a **linear slew that arrives**, so a full travel
+    completes in exactly 5 ms. The same digits, different quantities, and the
+    engine's transition is roughly five times the faster of them. A time
+    constant and a full travel time cannot be set equal, and `GainRamp.h`
+    already said nobody publishes one, so this file was quietly contradicting
+    it and borrowing an authority that header explicitly denies.
 
     That matters here because a transport aware rule switches monitoring at
     moments nothing used to switch it: the first beat of playback, the stop at
@@ -273,6 +285,16 @@ namespace MonitorRule
         `armed` is the only one the rule below applies to. `off` is nothing and
         `always` is everything with an input, and both are somebody stating an
         answer rather than asking for one.
+
+        **Both of those are now true only of the inserts that are not
+        overriding**, and this said `off` was nothing for a while after that
+        stopped being so. `Override::always` is read before this enum is, so an
+        insert set to it is heard with the gate off. That is the reference
+        behaviour and it is deliberate; the correction is recorded here because
+        the section headed "Latency" below was rewritten for exactly this
+        reason and this sentence two hundred lines above it was missed. A
+        comment that ages into a false claim is this project's commonest
+        defect.
     */
     enum class Choice
     {
@@ -417,8 +439,8 @@ namespace MonitorRule
         The override is read before the gate, before the rule, before the
         transport and before the arm. That is `Route::monitoring_state()`'s own
         order at commit `b38ef9be`: a null guard, then the per route explicit
-        request, which **returns** at `route.cc:6629`, then a session wide
-        `MonitorChoice`, which also returns, and only at `:6667-6673` are the
+        request, whose branch is at `route.cc:6629` and whose **return** is at
+        `:6641`, then a session wide `MonitorChoice`, which also returns, and only at `:6667-6673` are the
         session's record state, the transport, `auto_input` and the arm read at
         all.
 
@@ -457,8 +479,12 @@ namespace MonitorRule
         this existed, or one whose stored value is unreadable, monitors exactly
         as it always has. Ardour reaches the same place from the other
         direction, with `MonitorAuto = 0` as the shipped default of a new route
-        three times over (`monitor_control.cc:33`, `:59-61`,
-        `parameter_descriptor.cc:214`).
+        twice over: the constructor's member init (`monitor_control.cc:33`) and
+        the fallback in `set_state` when the property is absent (`:59-61`).
+        Twice and not the three times this claimed at first. The third citation
+        was `parameter_descriptor.cc:214`, which is `lower = MonitorAuto`, the
+        bottom of the automation range rather than a default. An audit found
+        it.
 
         **Deliberately not given bit semantics, and Ardour has a comment in its
         own loader explaining why.** It writes both a name and a number for the
@@ -483,10 +509,26 @@ namespace MonitorRule
         automatic = 0,
 
         /** Hear this input, whatever the gate, the rule, the transport and the
-            arm say. Logic's own wording for the equivalent: "the Record Enable
-            button and the auto input monitoring feature do not affect software
-            monitoring", and "This works when Logic Pro is stopped or playing."
-            Still subject to there being an input. */
+            arm say. Still subject to there being an input.
+
+            Two references, and each covers a different half of that, which is
+            worth separating because the first version cited one of them for
+            both. Logic's wording is about the arm and the automatic rule: "the
+            Record Enable button and the auto input monitoring feature do not
+            affect software monitoring", and "This works when Logic Pro is
+            stopped or playing." It says nothing about a studio wide monitoring
+            switch, and an audit was right that it was being stretched to cover
+            one.
+
+            What covers the gate is Ardour, read as bytes rather than from a
+            manual. It has a **session wide** `MonitorChoice` of the same type
+            and the same four values as the per route one
+            (`session_configuration_vars.inc.h:44`), and
+            `Route::monitoring_state()` reads the per route choice first and
+            returns, so the session wide one at `route.cc:6649` is never
+            reached. A per strip answer beating the project wide one is
+            therefore the published behaviour of the one reference that
+            publishes a model of this at all. */
         always = 1,
 
         /** Never hear this input, whatever anything says, including under a
@@ -730,14 +772,26 @@ namespace MonitorRule
 
         One asymmetry between the callers is deliberate and is worth stating
         here rather than only in the engine. `mixMonitorInput` passes
-        `hasInput` as "this assignment resolves to channels the device really
-        has", while `updateLatency` passes it as "an assignment exists at all",
-        which is the weaker test: an assignment to input 7 on a two input
-        device is the second and not the first. Weaker in the safe direction,
-        since resolving implies existing, so the implication above still holds
-        and the graph exempts a superset. That superset is the trade already
-        documented at `updateLatency`, and narrowing it would mean making the
-        graph depend on the device's channel count, which changes without one.
+        `hasInput` as "this assignment resolved against the open device", while
+        `updateLatency` passes it as "an assignment exists at all", which is
+        the weaker test.
+
+        How much weaker is smaller than the first version of this claimed, and
+        the claim was wrong rather than loose. It said an assignment to input 7
+        on a two input device is assigned and does not resolve. It does
+        resolve: `InputSource::resolve` **clamps** to the channels the device
+        has, so that strip is monitored from input 2, and `valid` comes back
+        false for one reason only, which is a device with no input channels at
+        all. An audit found it. The example mattered because it is the one a
+        reader would use to judge how far apart the two readings are, and it
+        pointed at a gap that does not exist.
+
+        The direction is what the implication needs and it holds: resolving
+        implies assigned, because `resolve` is only reached for an assigned
+        choice at all, so the graph exempts a superset of what can be heard.
+        That superset is the trade already documented at `updateLatency`.
+        Narrowing it would make the graph depend on whether a device with
+        inputs is open, which changes without a graph update.
     */
     inline constexpr bool mayBeAudible (Choice choice, Override overrideChoice,
                                         bool hasInput) noexcept

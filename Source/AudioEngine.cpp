@@ -497,13 +497,22 @@ void AudioEngine::updateLatency()
         // the graph anything.
         //
         // `assigned` rather than resolving the assignment against the device,
-        // which is the weaker of the two readings of "has an input": an
-        // assignment to input 7 on a two input device is assigned and does not
-        // resolve. Weaker in the safe direction, since resolving implies
-        // assigned, so this exempts a superset of what can actually be heard.
-        // Narrowing it would make the graph depend on the device's channel
-        // count, which changes without a graph update, which is the thing the
-        // paragraph above refuses to do.
+        // which is the weaker of the two readings of "has an input". Weaker in
+        // the safe direction: resolving implies assigned, because
+        // InputSource::resolve is only reached for an assigned choice, so this
+        // exempts a superset of what can actually be heard.
+        //
+        // How much of a superset is small, and the first version of this
+        // comment got it wrong rather than loose. It said an assignment to
+        // input 7 on a two input device is assigned and does not resolve.
+        // InputSource::resolve clamps to the channels the device has, so that
+        // strip is monitored from input 2 and resolves perfectly well; valid
+        // comes back false for one reason only, a device with no input
+        // channels at all. An audit found it.
+        //
+        // Narrowing this to the resolved reading would make the graph depend
+        // on whether a device with inputs is open, which changes without a
+        // graph update, which is the thing the paragraph above refuses to do.
         entry.monitored = i >= 1
                        && ! exportingFullyCompensated
                        && MonitorRule::mayBeAudible (
