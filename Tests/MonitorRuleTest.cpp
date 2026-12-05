@@ -84,6 +84,7 @@ void check (bool condition, const std::string& what)
 using MonitorRule::Capture;
 using MonitorRule::Choice;
 using MonitorRule::Insert;
+using MonitorRule::Media;
 using MonitorRule::Override;
 using MonitorRule::Rule;
 using MonitorRule::Transport;
@@ -92,6 +93,18 @@ const Choice   allChoices[]   { Choice::off, Choice::armed, Choice::always };
 const Rule     allRules[]     { Rule::whileArmed, Rule::whileRecording, Rule::tapeMachine };
 const Capture  allCaptures[]  { Capture::idle, Capture::armed, Capture::recording };
 const Override allOverrides[] { Override::automatic, Override::always, Override::never };
+const Media    allMedia[]     { Media::heard, Media::silenced };
+
+const char* mediaText (Media m)
+{
+    switch (m)
+    {
+        case Media::heard:    return "heard";
+        case Media::silenced: return "silenced";
+    }
+
+    return "?";
+}
 
 const char* choiceText (Choice c)
 {
@@ -177,6 +190,17 @@ struct State
     bool mayBe() const
     {
         return MonitorRule::mayBeAudible (choice, overrideChoice, hasInput);
+    }
+
+    /** Whether this insert's own arrangement should be heard, under a given
+        media setting. The other half of the same decision, asked of the same
+        state, which is what makes the complementarity below checkable at all:
+        one state, two questions, no second table to drift from the first. */
+    bool playback (Media media) const
+    {
+        return MonitorRule::playbackAudible (choice, rule,
+                                             Transport { .rolling = rolling },
+                                             insert(), media);
     }
 
     bool armedOrRecording() const { return capture != Capture::idle; }
@@ -1264,6 +1288,322 @@ void anUnrecognisedRuleIsSilence()
 /** The decision has to be a function of its arguments and nothing else.
     Cheap, and it is what makes the whole table testable away from a device:
     no history, no order dependence, no state behind it. */
+//==============================================================================
+/** The property the whole gate rests on: under `silenced` the input and the
+    arrangement are exactly complementary, so nothing these two controls can be
+    set to produces a strip that is silent on both counts.
+
+    Swept over the whole space with the override dimension in it, which is 648
+    states with the two media values, so this is exhaustion again rather than
+    sampling. The reason it is worth asserting rather than reading off the one
+    line of the implementation is that the one line is the implementation: what
+    this pins is the *claim*, so that an implementation which stops being one
+    line, or which grows a cell of its own, is caught. A gate rewritten as its
+    own copy of the table is exactly how the two would drift apart, and the
+    symptom would be a take that stopped playing while nothing was audible.
+*/
+void theGateIsAStrictSwitch()
+{
+    const auto states = everyStateWithOverride();
+
+    std::printf ("The gate is a switch, over %zu states x %d media\n",
+                 states.size(), MonitorRule::numMedia);
+
+    for (const auto& s : states)
+    {
+        // Ardour spells this by construction rather than by a rule: the disk
+        // gain goes to zero unless the MonitoringDisk bit is set
+        // (disk_reader.cc:330) and the disk is read into a scratch buffer
+        // instead of the output when MonitoringInput is set (:435), so the two
+        // cannot both reach the output except in the state that names both.
+        check (s.playback (Media::silenced) != s.audible(),
+               "under silenced the input and the arrangement must be "
+               "complementary: " + s.text());
+
+        // Nothing goes wholly quiet, under either value. This is the half a
+        // user would notice, and it is the reason the complementarity above is
+        // the right shape rather than merely a tidy one.
+        for (auto media : allMedia)
+            check (s.audible() || s.playback (media),
+                   std::string ("a strip must never be silent on both counts: ")
+                       + s.text() + " media=" + mediaText (media));
+    }
+}
+
+/** `heard` is the value that changes nothing, which is the whole argument for
+    it being the default: every project saved before this existed, and every
+    insert nobody has touched, must play its arrangement in every state.
+
+    Asserted over the whole space rather than at a few points, because "changes
+    nothing" is a claim about all of it. If this ever fails, a project that
+    nobody has opted into anything has gone quiet somewhere.
+*/
+void theDefaultChangesNothing()
+{
+    std::printf ("The default changes nothing\n");
+
+    check (MonitorRule::defaultMedia == Media::heard,
+           "the default must be heard, which is what every saved project did");
+
+    for (const auto& s : everyStateWithOverride())
+    {
+        check (s.playback (Media::heard),
+               "heard must play the arrangement in every state: " + s.text());
+        check (s.playback (MonitorRule::defaultMedia),
+               "the default must play the arrangement in every state: " + s.text());
+    }
+}
+
+/** The four phases Avid publish, as far as this engine can see them.
+
+    Pro Tools Menus Guide 10.1, p. 29, on Auto Input Monitoring: "when session
+    playback is stopped, Pro Tools monitors audio input", "When playback is
+    started for a punch-in, Pro Tools monitors existing track material up until
+    the punch point", "While punched in, the input signal is monitored", "On
+    punch-out, monitoring switches back to the existing track material."
+
+    Three of those four are reachable here and the fourth is not, and the
+    difference is the punch rather than this gate: `Capture::recording` is the
+    whole record pass rather than the punch window, which MonitorRule.h
+    documents at length. So the switch happens at the top of the take instead
+    of at the punch point, and what this asserts is the switching itself, which
+    is the part that was missing entirely.
+
+    Checked under `Rule::tapeMachine`, which is the rule Steinberg, Reaper and
+    Avid all name after the same machine.
+*/
+void theTapeMachinePhases()
+{
+    std::printf ("The tape machine's phases, with the arrangement gated\n");
+
+    const auto at = [] (Capture capture, bool rolling)
+    {
+        return State { .choice   = Choice::armed,
+                       .rule     = Rule::tapeMachine,
+                       .capture  = capture,
+                       .rolling  = rolling,
+                       .hasInput = true };
+    };
+
+    // "when session playback is stopped, Pro Tools monitors audio input"
+    const auto stopped = at (Capture::armed, false);
+    check (stopped.audible(), "stopped and armed: the input is heard");
+    check (! stopped.playback (Media::silenced),
+           "stopped and armed: the arrangement is gated");
+
+    // "Pro Tools monitors existing track material up until the punch point"
+    const auto rollingNotRecording = at (Capture::armed, true);
+    check (! rollingNotRecording.audible(),
+           "rolling and not recording: the input is not heard");
+    check (rollingNotRecording.playback (Media::silenced),
+           "rolling and not recording: the arrangement is heard, which is the "
+           "phase this gate exists to make reachable");
+
+    // "While punched in, the input signal is monitored"
+    const auto recording = at (Capture::recording, true);
+    check (recording.audible(), "recording: the input is heard");
+    check (! recording.playback (Media::silenced),
+           "recording: the arrangement is gated, which is the fault this "
+           "whole change is about");
+
+    // And the phase that separates this rule from whileRecording, which is one
+    // cell of the table: stopped, where the input is heard either way, so the
+    // arrangement is gated either way.
+    const auto idleStopped = at (Capture::idle, false);
+    check (! idleStopped.audible(), "stopped and idle: no input is heard");
+    check (idleStopped.playback (Media::silenced),
+           "stopped and idle: an unarmed strip plays its arrangement");
+}
+
+/** The override reaches the gate, and it reaches it the right way round.
+
+    This is the cell Ardour reaches by one click and the one most likely to be
+    got wrong: a strip told never to monitor must play its arrangement, under a
+    running take and everything else, because the thing that would have gated
+    it is not happening.
+
+    And the mirror of it: a strip told always to monitor has its arrangement
+    gated even where the project rule would have said nothing was audible,
+    including with the toolbar's own gate off, which is the precedence
+    `inputAudible` already implements and this proves is inherited rather than
+    reimplemented.
+*/
+void theOverrideReachesTheGate()
+{
+    std::printf ("The override reaches the gate\n");
+
+    for (auto choice : allChoices)
+        for (auto rule : allRules)
+            for (int rolling = 0; rolling < 2; ++rolling)
+                for (auto capture : allCaptures)
+                {
+                    const State never { .choice = choice, .rule = rule, .capture = capture,
+                                        .rolling = rolling != 0, .hasInput = true,
+                                        .overrideChoice = Override::never };
+
+                    check (never.playback (Media::silenced),
+                           "a strip overridden to never must play its "
+                           "arrangement: " + never.text());
+
+                    const State always { .choice = choice, .rule = rule, .capture = capture,
+                                         .rolling = rolling != 0, .hasInput = true,
+                                         .overrideChoice = Override::always };
+
+                    check (! always.playback (Media::silenced),
+                           "a strip overridden to always must have its "
+                           "arrangement gated: " + always.text());
+                }
+
+    // Nothing plugged in cannot be monitored, so nothing plugged in plays
+    // back, whatever the override says. The check that must survive an
+    // override sits in front of it, which is the rule MonitorRule.h states at
+    // `hasInput` and this is the gate inheriting it.
+    for (auto o : allOverrides)
+        for (auto choice : allChoices)
+        {
+            const State noInput { .choice = choice, .rule = Rule::whileArmed,
+                                  .capture = Capture::recording, .rolling = true,
+                                  .hasInput = false, .overrideChoice = o };
+
+            check (noInput.playback (Media::silenced),
+                   "a strip with no input must play its arrangement: "
+                       + noInput.text());
+        }
+}
+
+/** The media setting's file numbers, which are written into every `.ahp`.
+
+    Pinned by name rather than derived, for the reason the rule's and the
+    override's numbers are: moving one would leave every saved project meaning
+    something else, and it would still load and still play.
+*/
+void whatTheMediaStores()
+{
+    std::printf ("What the media setting stores\n");
+
+    check (MonitorRule::mediaToStored (Media::heard)    == 0, "heard stores 0");
+    check (MonitorRule::mediaToStored (Media::silenced) == 1, "silenced stores 1");
+
+    check (MonitorRule::mediaFromStored (0) == Media::heard,    "0 reads back as heard");
+    check (MonitorRule::mediaFromStored (1) == Media::silenced, "1 reads back as silenced");
+
+    for (auto m : allMedia)
+        check (MonitorRule::mediaFromStored (MonitorRule::mediaToStored (m)) == m,
+               std::string ("round trip: ") + mediaText (m));
+
+    // Every value reachable from the menu, exactly once, which is what stops a
+    // menu offering the same item twice or missing one.
+    int seenHeard = 0, seenSilenced = 0;
+
+    for (int i = 0; i < MonitorRule::numMedia; ++i)
+    {
+        if (MonitorRule::mediaAt (i) == Media::heard)    ++seenHeard;
+        if (MonitorRule::mediaAt (i) == Media::silenced) ++seenSilenced;
+    }
+
+    check (seenHeard == 1 && seenSilenced == 1,
+           "mediaAt must offer each value exactly once over numMedia");
+
+    // Anything that is not one of them falls back to the value that changes
+    // nothing, which is the mildest of the three fallbacks in this header: an
+    // unreadable number leaves the arrangement playing rather than silencing a
+    // strip with nothing on screen to say why.
+    const int nonsense[] { -1, 2, 3, 99, INT_MIN, INT_MAX };
+
+    for (int v : nonsense)
+        check (MonitorRule::mediaFromStored (v) == MonitorRule::defaultMedia,
+               "an unreadable stored media value falls back to the default: "
+                   + std::to_string (v));
+}
+
+/** A value this header does not define, which only a bad cast can produce,
+    must read as `heard`.
+
+    The opposite direction from an unrecognised `Rule`, which is silence, and
+    the same direction as an unrecognised `Override`. The rule behind all three
+    is in the header: silence is the safe answer only where there is no
+    obviously safe answer, and here there is one.
+
+    Worth a check of its own because the obvious way to write the function,
+    switching on the value that gates, puts the fallback on the wrong side and
+    nothing else in this file would notice.
+*/
+void aBadMediaCastIsHeard()
+{
+    std::printf ("A bad media cast is heard\n");
+
+    for (int raw : { -1, 2, 7, 1000 })
+    {
+        const auto bogus = static_cast<Media> (raw);
+
+        for (const auto& s : everyStateWithOverride())
+            check (s.playback (bogus),
+                   "an undefined media value must play the arrangement: "
+                       + s.text() + " raw=" + std::to_string (raw));
+
+        check (std::string (MonitorRule::mediaName (bogus))
+                   == std::string (MonitorRule::mediaName (Media::heard)),
+               "an undefined media value must be named as heard: "
+                   + std::to_string (raw));
+        check (MonitorRule::mediaToStored (bogus) == MonitorRule::mediaToStored (Media::heard),
+               "an undefined media value must store as heard: " + std::to_string (raw));
+    }
+}
+
+/** The two names must be different, non empty, and must not read as the
+    monitoring controls next to them in the same menu.
+
+    The last of those is the one with history: this menu already has three
+    monitoring items about the input, and a fourth item using the word
+    "monitor" about something else would be read as a fourth override. The
+    header says so at `mediaName` and this is the check that keeps it true.
+*/
+void theMediaNames()
+{
+    std::printf ("The media names\n");
+
+    const std::string heard    = MonitorRule::mediaName (Media::heard);
+    const std::string silenced = MonitorRule::mediaName (Media::silenced);
+
+    check (! heard.empty() && ! silenced.empty(), "both names must say something");
+    check (heard != silenced, "the two names must differ");
+
+    // The real rule, which the first version of this check did not encode.
+    // What keeps these apart from the three input items in the same menu is
+    // not that they avoid the word "monitor", which both of them use, but that
+    // in both the ARRANGEMENT is the subject and the input is what it happens
+    // under. So every one of these names must say "arrangement", and none may
+    // open with the word "monitor", which is how the override items open.
+    //
+    // The first version asserted only that a name saying "monitor" must also
+    // say "arrangement", which both strings satisfy and so would a string
+    // reading "Monitor this input, arrangement off". That is a check written
+    // to the code rather than to the claim, and an audit found it disagreeing
+    // with the comment above `mediaName`, which at the time said the word was
+    // avoided altogether.
+    for (auto m : allMedia)
+    {
+        const std::string name = MonitorRule::mediaName (m);
+
+        check (name.find ("arrangement") != std::string::npos,
+               "every media name must say what it is about, which is the "
+               "arrangement: " + name);
+
+        check (name.rfind ("Monitor", 0) != 0,
+               "a media name must not open with Monitor, which is how the "
+               "input items open: " + name);
+    }
+
+    // Neither may collide with an override's name, which is what somebody
+    // reading the two submenus side by side would be confused by.
+    for (auto o : allOverrides)
+    {
+        const std::string on = MonitorRule::overrideName (o);
+        check (on != heard && on != silenced,
+               "a media name must not be an override's name: " + on);
+    }
+}
+
 void itIsAFunction()
 {
     std::printf ("The decision depends on its arguments and nothing else\n");
@@ -1308,6 +1648,13 @@ int main()
     whatTheOverrideStores();
     theOverrideNames();
     aBadCastFallsThroughToAutomatic();
+    theGateIsAStrictSwitch();
+    theDefaultChangesNothing();
+    theTapeMachinePhases();
+    theOverrideReachesTheGate();
+    whatTheMediaStores();
+    aBadMediaCastIsHeard();
+    theMediaNames();
     anUnrecognisedRuleIsSilence();
     itIsAFunction();
 

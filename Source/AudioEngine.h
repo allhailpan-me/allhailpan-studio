@@ -688,6 +688,35 @@ public:
         return insertMonitorOverride[(size_t) insertIndex].load();
     }
 
+    /** Whether this insert's own arrangement is heard underneath its live
+        input while that input is being monitored.
+
+        The other half of monitoring, and until this existed the engine had
+        only one answer: the input was added and the clips went on playing. So
+        punching in meant hearing the previous take and the player at once.
+        MonitorRule.h has the five references, which disagree, and why the
+        default is the one that changes nothing.
+
+        No `updateLatency` here, unlike `setInsertMonitorOverride` next door,
+        and the reason is structural rather than a reading of the current
+        table: the compensation exemption is about whether an **input** can be
+        heard, and this setting cannot change that. `MonitorRule::playbackAudible`
+        reads `inputAudible` and never the reverse, so nothing the graph asks
+        can depend on it.
+
+        Insert 0 is refused, the way the input, the input stage and the
+        override are: the master takes no input, so there is never a monitored
+        input on it for an arrangement to be gated under. */
+    void setInsertMonitorMedia (int insertIndex, MonitorRule::Media media);
+
+    MonitorRule::Media getInsertMonitorMedia (int insertIndex) const noexcept
+    {
+        if (! juce::isPositiveAndBelow (insertIndex, kNumInserts))
+            return MonitorRule::defaultMedia;
+
+        return insertMonitorMedia[(size_t) insertIndex].load();
+    }
+
     /** Whether this insert's input is captured when recording starts.
 
         Image-Line's manual for FL Studio describes selecting an input as auto
@@ -1370,6 +1399,18 @@ private:
     // audio thread has to map one to the other.
     std::array<std::atomic<MonitorRule::Override>, kNumInserts> insertMonitorOverride {};
 
+    // Whether this insert's own clips are heard underneath a monitored input.
+    // Beside the override for the same reason the override sits beside the
+    // input and the arm: these four are what the monitoring and recording
+    // decisions are made from, they are indexed the same way, and they are
+    // saved, restored and reset together.
+    //
+    // Default constructed to zero, which is Media::heard by construction: the
+    // first entry is the safe fallback and the value that changes nothing, so
+    // a freshly built engine sums the arrangement and the input exactly as
+    // every version before this one did.
+    std::array<std::atomic<MonitorRule::Media>, kNumInserts> insertMonitorMedia {};
+
     // Audio thread only, per insert: the channels currently being heard
     // through it, which during a change lag the chosen ones until the fade
     // reaches silence, and the fade itself. Negative until the first block,
@@ -1381,6 +1422,56 @@ private:
     std::array<int, kNumInserts>   monitorActiveLeft  = [] { std::array<int, kNumInserts> a; a.fill (-1); return a; }();
     std::array<int, kNumInserts>   monitorActiveRight = [] { std::array<int, kNumInserts> a; a.fill (-1); return a; }();
     std::array<GainRamp::Ramp, kNumInserts> monitorRamps {};
+
+    // Audio thread only. The gain this insert's playlist clips are multiplied
+    // by, which is one until something asks for the arrangement to be gated
+    // under a monitored input, and the target it is travelling towards.
+    //
+    // Latched at one rather than ramped from zero, because a freshly opened
+    // device must not fade the arrangement in: the ramp's own argument for
+    // latch is that the first block of a render or a device change is not a
+    // gain change at all, and the first block of playback is the same moment.
+    //
+    // The target is computed once per block by updateClipGateTargets, before
+    // renderAudioClips reads it, because that loop runs over clips and then
+    // over samples: several clips can land on one insert, so the ramp is read
+    // through GainRamp::Ramp::gatedGain and advanced once afterwards, by
+    // advanceClipGates, rather than being stepped inside a loop that would
+    // step it once per clip.
+    //
+    // Advanced from the device callback rather than from renderAudioClips, so
+    // that they keep travelling while the transport is stopped. The reason is
+    // at advanceClipGates and it is an audit finding.
+    std::array<GainRamp::Ramp, kNumInserts> clipGateRamps
+        = [] { std::array<GainRamp::Ramp, kNumInserts> a; for (auto& r : a) r.value = 1.0; return a; }();
+    std::array<double, kNumInserts> clipGateTarget
+        = [] { std::array<double, kNumInserts> a; a.fill (1.0); return a; }();
+
+    // What one insert is doing about recording and monitoring, gathered from
+    // the atomics the decision needs. One function rather than the same six
+    // lines in mixMonitorInput and in updateClipGateTargets, because those
+    // two have to agree: the input and the arrangement are complementary
+    // under Media::silenced, and two copies of the gathering would be two
+    // places for a cell to be read in a different order.
+    //
+    // What that buys is "computed the same way", not "cannot disagree", and
+    // an audit was right to ask for the weaker word. This is called twice per
+    // block, once here and once in mixMonitorInput, with renderAudioClips
+    // between them, so an arm or a recorder that flips in that window is read
+    // at two instants and the gate decides from the earlier one. The
+    // consequence is bounded by one block of a five millisecond ramp, which
+    // is why it is documented rather than latched.
+    struct MonitorView
+    {
+        MonitorRule::Insert   state;   // what the decision in MonitorRule.h needs
+        InputSource::Resolved pick;    // which device channels it resolved to
+    };
+
+    MonitorView monitorViewFor (int insertIndex, int numInputChannels) noexcept;
+
+    void updateClipGateTargets (int numInputChannels) noexcept;
+
+    void advanceClipGates (int numSamples) noexcept;
 
 
     // Mix analysis. Measured on the audio thread, read by the interface.

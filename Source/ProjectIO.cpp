@@ -161,7 +161,18 @@ namespace
     // attribute does not only monitor differently: it aligns differently, by an
     // amount that depends on which plugins happen to be loaded. That is the
     // failure CLAUDE.md calls the one least able to announce that it is wrong.
-    constexpr int formatVersion = 13;
+    //
+    // Version 14 adds the per insert media setting, which says whether an
+    // insert's own clips are heard underneath a monitored input. The version 6
+    // case applies again and this one is the mildest of the three. An older
+    // build drops the attribute and writes the file back without it, so a
+    // strip somebody had set to silence its arrangement plays it again. That
+    // is the behaviour every build before 14 had, so nothing sounds broken and
+    // nothing is misaligned: unlike the override above, this setting does not
+    // move the compensation graph, because it cannot change whether an input
+    // is audible. The loss is a preference rather than a correctness matter,
+    // which is why the note is this short.
+    constexpr int formatVersion = 14;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -453,6 +464,15 @@ void ProjectIO::resetEngine (AudioEngine& engine)
     for (int i = 1; i < kNumInserts; ++i)
         engine.setInsertMonitorOverride (i, MonitorRule::defaultOverride);
 
+    // And the media setting beside it, for the same reason and with a milder
+    // consequence if it is forgotten: a strip set to silence its arrangement
+    // in one project would go on silencing it in the next one whenever its
+    // input was monitored, with a project file that says nothing about it.
+    // CLAUDE.md names the missing reset as the one that survives testing, and
+    // it survives it here too, because every test opens one project.
+    for (int i = 1; i < kNumInserts; ++i)
+        engine.setInsertMonitorMedia (i, MonitorRule::defaultMedia);
+
     // And the signature, for the same reason: the engine holds its own copy
     // for the click and the play head, so one left behind would click a new
     // project in the last one's meter. Both callers happen to set it from the
@@ -701,6 +721,13 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
             // overrideToStored.
             e->setAttribute ("monitorOverride",
                              MonitorRule::overrideToStored (engine.getInsertMonitorOverride (i)));
+
+            // Its number too, and the numbers are fixed for ever for the same
+            // reason: MonitorRule.h says so at mediaToStored, including the
+            // warning that they are not Reaper's numbers even though they look
+            // like them.
+            e->setAttribute ("monitorMedia",
+                             MonitorRule::mediaToStored (engine.getInsertMonitorMedia (i)));
         }
 
         // The two instructions, and not the answer: see the note on the
@@ -1162,6 +1189,18 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                     i, MonitorRule::overrideFromStored (
                            e->getIntAttribute ("monitorOverride",
                                MonitorRule::overrideToStored (MonitorRule::defaultOverride))));
+
+                // A file older than 14 carries no attribute and comes back as
+                // heard, which is what every build before 14 did, so an old
+                // project sounds exactly as it did. An unreadable value lands
+                // there too. Through the setter like the rest, although this
+                // one takes no graph lock and does not have to: going through
+                // it anyway is what keeps insert 0 refused in one place rather
+                // than in two.
+                engine.setInsertMonitorMedia (
+                    i, MonitorRule::mediaFromStored (
+                           e->getIntAttribute ("monitorMedia",
+                               MonitorRule::mediaToStored (MonitorRule::defaultMedia))));
             }
             // All three through the engine so the solo closure is recomputed
             // afterwards, the way the sends and the inputs below already are.
