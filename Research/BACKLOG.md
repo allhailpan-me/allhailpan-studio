@@ -157,6 +157,180 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-05: hearing the old take while you punch in, and the five references that disagree about it
+
+### What was looked at
+
+Nine open pull requests, every one a `harden/` branch, so there was no draft of
+this lane's own to finish. Between them they hold `Project.h`,
+`MainComponent.cpp`, `PianoRollComponent.cpp`, `PlaylistComponent.cpp`,
+`RELEASE_NOTES.md`, `Meter.h`, `SongLength.h`, `LoudnessMeter.h`, `TruePeak.h`,
+`Punch.h`, `NoteSelection.h`, `LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`,
+`Fx/Svf.h` and `Fx/BellMatch.h`. `Source/Synth` and `Source/Fx` are built by
+hand and out of bounds whatever the pull requests say.
+
+Every candidate the 12-04 entry listed is still held by one of those files, so
+this night took the one thing in that corner that both `MonitorRule.h` and the
+12-04 entry name as the next night and that nothing holds: what the
+arrangement does on a strip whose live input is being monitored.
+
+| Candidate | Verdict |
+|---|---|
+| **A per insert choice of whether the arrangement is heard under a monitored input** | **Chosen.** `MonitorRule.h` names it, the 12-04 entry names it, and the files it needs are all free: `MonitorRule.h`, `GainRamp.h`, `AudioEngine.{h,cpp}`, `MixerComponent.h`, `ProjectIO.cpp` and `Tests/MonitorRuleTest.cpp`. It is daily for this owner: punching in on a guitar part today means hearing the old take and yourself at once for the whole pass. |
+| A per strip delay to time align two microphones | **Deferred, fifth night.** Still `LatencyGraph.h`, still held by #72. The arithmetic belongs in that header and contriving a way around it would be worse than waiting. |
+| Loudness normalisation on export | Deferred, sixth night. `ExportJob` still takes its depth and dither as constructor arguments in `MainComponent.cpp`. |
+| The dim amount persisted, and a control room light on the toolbar | Deferred on `MainComponent.cpp`, owed since 11-26. |
+| A per send panner | **Rejected for tonight, and worth keeping listed.** `SendTap.h` names it and names its established default (Ardour ships `link-send-and-route-panner` true), so it is well specified and the file is free. It loses to this one on how often it is reached: a send pan is a mixing refinement, and hearing the old take over yourself is in the way of every punch in. |
+| Markers and a tempo map | Still the two largest known gaps in the arranging half, still `Project.h`, still bigger than one night. |
+| A compressor | Still the largest missing effect and still out of lane. |
+
+### Why this is worth a night
+
+The engine adds a monitored input to an insert and leaves the arrangement's own
+clips on that insert playing. So punching in on a guitar part means hearing the
+previous take and the guitar at the same time, for the whole record pass,
+because this studio begins the recorder before the transport rolls and ends it
+after it stops.
+
+### The specification, and the thing that changed the design
+
+The `dsp-researcher` agent was given seven questions and told to read primary
+sources. It sparse cloned Ardour at
+`b38ef9be00ffaaf297ea3cb72b84bbfb39d8904c`, the same commit `MonitorRule.h`
+already cites, and read `libs/ardour` and `gtk2_ardour` as bytes. It read
+Avid's Pro Tools Menus Guide 10.1, Avid's web user guide and Pro Tools First
+12.3 help, Steinberg's shared Cubase and Nuendo topics and the Cubase Pro 11
+Operation Manual, the Reaper User Guide 7.26 and the ReaScript API reference,
+Apple's current Logic Pro guides and the 9.1.6 manual, and Harrison's Mixbus
+32C v6 manual. It wrote no code and tagged every claim as read-from-source,
+read-from-manual or inference.
+
+**The headline is that the five references do not agree, and not at the
+edges.** They disagree about the central question.
+
+| Reference | What the track's own playback does under a monitored input | Source |
+|---|---|---|
+| **Ardour** | **Switched off.** `MonitorState` is one three valued decision over input and disk together, and `disk_reader.cc:330` drives the disk gain to zero unless the `MonitoringDisk` bit is set. Hearing both is a named state, `MonitoringCue == MonitoringInput \| MonitoringDisk` | read-from-source |
+| **Pro Tools** | **Switched off**, in four phases around the punch. Avid: "monitors existing track material up until the punch point", "While punched in, the input signal is monitored", "On punch-out, monitoring switches back to the existing track material" | read-from-manual |
+| **Cubase / Nuendo** | **Summed, stated flatly.** "If you use monitoring via Nuendo, the input signal is mixed with the audio playback." The four Auto Monitoring modes gate the input only; the playback is never gated | read-from-manual |
+| **Reaper** | **Switched off by default, with a per track option to sum**, named "Monitor track media when recording", `I_RECMONITEMS`, 0 off and 1 on | read-from-manual |
+| **Logic Pro** | **Summed.** "When Auto Input Monitoring is off, you hear the track's regions and its input signal during playback." The control gates the input, never the regions | read-from-manual |
+
+**So what this studio does today is not a bug by every reference's standard: it
+is exactly Cubase's documented behaviour and exactly Logic's.** It is wrong by
+two of five. That is why this is built as a choice with the summing behaviour
+as its default rather than as a fix, and why the header says so rather than
+implying every studio agrees.
+
+**And the control is Reaper's, not Ardour's, which is the finding that changed
+the design.** Both `MonitorRule.h` and the 12-04 entry named the missing
+feature as Ardour's `RecordMode { RecLayered, RecNonLayered, RecSoundOnSound }`.
+Reading the bytes shows that is the wrong name to borrow, for a reason worth
+not relearning:
+
+- `AudioTrack::get_input_monitoring_state` (`audio_track.cc:190-203`) tests
+  `rmode == RecSoundOnSound` **and nothing else**. `RecLayered` and
+  `RecNonLayered` produce byte identical monitoring on an audio track in every
+  branch at every monitoring model. **For audio, the layering half of
+  `RecordMode` is invisible to monitoring.**
+- What Layered against Non-Layered actually decides is how regions are laid
+  down: `track.cc:1331` passes `RecNonLayered == rmode` as `auto_partition` to
+  `Playlist::add_region`, which trims whatever already occupies the span, and
+  sound on sound instead sets `Properties::opaque` false
+  (`track.cc:1114`) so lower layers are still read. Ardour's own tooltip
+  (`application_bar.cc:430`) says it: "**SoundOnSound**: Behaves like
+  *Layered*, except underlying regions will be audible."
+- So `RecordMode` is one enum doing two unrelated jobs, and a control that
+  gates playback and does nothing to how clips are laid down is not it.
+
+**Reaper ships exactly the control this studio is about to build**, per track,
+two values, orthogonal to the monitoring rule, and documents the combinations.
+User Guide 7.26 section 3.16: "The record button context menu includes the
+option **Monitor track media when recording**. If you enable this when punching
+in, say, a guitar or vocals, regular Monitor Input will cause you to hear both
+the existing and the new material right up to the punch, and during the punch.
+Monitor Input (tape auto style) will monitor only the existing materials up to
+the punch, but both existing and new during the punch." The ReaScript reference
+gives the machine readable form: `I_RECMONITEMS : int * : monitor items while
+recording, 0=off, 1=on`, a per track integer sitting beside `I_RECMON`, which
+is the monitoring rule. **That is the shape this engine already has**, a per
+insert value orthogonal to a project rule, which is why it fits without
+inventing anything.
+
+**Four more findings that went into the build rather than the notes.**
+
+**Ardour's figures, for the ramp, and the honest conclusion that none of them
+is this one.** `DiskReader::DeclickAmp` (`disk_reader.cc:1679-1684`) is a one
+pole exponential held in four sample steps, `a = 800/sr` per step, so a time
+constant of 5.0 ms that is sample rate independent, snapped at
+`GAIN_COEFF_DELTA = 1e-5` after about 57.6 ms. The main outs mute for
+`MonitoringSilence` is a different constant and cadence, `a = 156.825/sr` per
+sample, 25 Hz, about 73 ms. The loop boundary fade is 31.3 ms and linear.
+**Nobody publishes a figure for how long gating a track's own playback should
+take**, so this uses `GainRamp::levelSeconds`, the studio's own 5 ms linear
+travel, and says that it is the studio's choice rather than borrowed. The near
+coincidence with Ardour's 5 ms is a trap `MonitorRule.h` already warns about:
+one is a linear slew that arrives, the other a time constant that is 63 per
+cent of the way there.
+
+**Ardour's punch in is a crossfade, not a switch, and this engine gets that for
+free.** At `disk_reader.cc:386-394` the `MonitoringDisk` bit is re-ORed back in
+for the length of the fade, through a non committing ringbuffer read
+(`:475-491`), so the disk is summed into the input while it fades out: for
+about 58 ms after a punch in, Ardour plays the input plus the old take falling
+away underneath. Here the clip gate falls over the same 5 ms that the monitor
+ramp rises, so the overlap happens by construction. Nothing had to be written
+for it, which is worth recording so nobody later removes the overlap thinking
+it is sloppy.
+
+**Ardour does not declick a non realtime export** (`disk_reader.cc:345-350`),
+which is a smaller version of the rule this engine already has: a bounce has no
+monitoring in it at all.
+
+**And two factual corrections to `MonitorRule.h`, found by reading the bytes it
+cites.** The header said hearing both at once is "reached only through
+`RecSoundOnSound` record mode or inside the record pre-roll window". There are
+four routes, and the one a user actually meets is two clicks away:
+`RouteUI::monitor_release` (`route_ui.cc:923-942`) XORs one bit per button, so
+pressing In and then Disk leaves `monitoring_choice() == MonitorCue`, which
+`route.cc:6629-6641` returns directly. The other two are the session wide
+`MonitorChoice` and the pre-roll window. The sentence was true of the automatic
+path and did not say so. The second correction is that
+`AudioTrack::get_input_monitoring_state` begins at `audio_track.cc:191` at that
+commit rather than at 197, which is the `get_record_mode()` read inside it.
+
+### What was built
+
+`MonitorRule::Media { heard, silenced }`, per insert, defaulting to `heard`
+because that is what every project saved before tonight was doing, so no
+existing mix moves: the same argument `SendTap::defaultTap` makes.
+
+The decision is `MonitorRule::playbackAudible`, and it is written in terms of
+`inputAudible` rather than beside it, which is what makes the tape machine
+behaviour fall out instead of being implemented twice. Under
+`Rule::tapeMachine` the input is not audible during playback, so the
+arrangement is heard; the input is audible once the pass starts, so the
+arrangement is gated; and the per insert override, the arm and the transport
+all reach the gate through the one function that already reads them.
+
+### What is deliberately not in it, named rather than left to be found
+
+- **The gate is per insert and there is no project wide default.** Reaper's is
+  per track only and has the same gap. Sixteen strips means sixteen settings
+  for somebody who wants the tape behaviour everywhere, and a project wide
+  default with the per insert value overriding it is the obvious next night in
+  this corner.
+- **An instrument channel folded into the same insert is not gated**, only the
+  playlist's audio clips. The arrangement's audio on a strip is what a player
+  records over; an instrument that happens to fold there is a different source,
+  and gating it would be a surprise nobody asked for.
+- **Nothing here reaches a punch.** `Capture::recording` is still the whole
+  record pass rather than the punch window, for the reason `MonitorRule.h`
+  already sets out at length, so the gate closes when the pass begins and not
+  at the punch point. Avid's four phase definition is the primary source
+  showing exactly what that costs, and it is quoted at the header rather than
+  left as a general regret.
+
 ## 2026-12-04: a per insert monitor override, and the premise it breaks
 
 ### What was looked at
