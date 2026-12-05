@@ -1156,6 +1156,151 @@ static void checkStepGuards()
 // 9. Thousands of generated gestures, because hand picked cases have
 //    repeatedly been the weaker half of a test in this project.
 
+/** The closed form read must equal the iteration, exactly.
+
+    `valueAfter` exists so that a gain can be read at an arbitrary offset into
+    a block by a loop that is not a loop over samples:
+    `AudioEngine::renderAudioClips` loops over clips and then over samples, and
+    several clips can land on one insert, so stepping the ramp in there would
+    step it once per clip. The arrangement's own gate reads it that way.
+
+    Everything about that rests on one equality: the value `valueAfter (t, s, n)`
+    gives must be the value `next (t, s)` gives on its `n + 1`th call, because
+    `next` advances before it returns. A closed form one step out of agreement
+    with the iteration is a gain half a sample away from every other gain in
+    the mixer, which is the shape of fault nothing would ever report: no click,
+    no level error, nothing to see.
+
+    Not bitwise equality, and the first version of this check asked for that
+    and failed, which is worth recording rather than quietly relaxing. Adding
+    one step `n` times and multiplying one step by `n` round differently, so
+    the two disagree on about one sample in 260. Measured over 102 million
+    samples at every step the mixer uses, the worst disagreement was 8.7e-15,
+    which is 1.9e-12 of one step.
+
+    So the bound asserted here is a fraction of one step rather than zero, and
+    it is set twelve orders of magnitude tighter than the thing it has to
+    catch: a real off by one in the closed form is out by a whole step, and
+    rounding is out by a millionth of a millionth of one. A test that cannot
+    tell those apart would be useless, and this one has six orders of
+    magnitude of room either side.
+
+    Two things are still exact, and both are pinned, because the engine
+    depends on them. A step of zero must hold the value bitwise, which is the
+    case a block of no travel produces. And both forms must arrive at exactly
+    `target`, because `settled` compares for equality and a ramp that stopped
+    a rounding error short of its target would never report itself settled.
+
+    Randomised over thousands of starts, targets, steps and lengths, including
+    the degenerate ones: a step of zero, a target already reached, and a step
+    far larger than the distance, all of which the clamp has to hold.
+*/
+static void checkTheClosedFormRead()
+{
+    std::mt19937 rng (0x3C7Fu);
+    std::uniform_real_distribution<double> gain (-0.5, 1.5);
+    std::uniform_int_distribution<int>     lengthDist (1, 512);
+    std::uniform_int_distribution<int>     kindDist (0, 2);
+
+    // A millionth of one step. Six orders of magnitude above the rounding this
+    // has to tolerate and six below the one step error it has to catch, so it
+    // is not a number that had to be tuned to make the test pass.
+    const double allowedFractionOfAStep = 1.0e-6;
+
+    double worstAbsolute = 0.0, worstFractionOfAStep = 0.0;
+    int    worstLag = 0;
+
+    for (int trial = 0; trial < 20000; ++trial)
+    {
+        const double start  = gain (rng);
+        const double target = gain (rng);
+
+        // Three kinds of step, because the interesting failures are at the
+        // ends: zero must hold, a step bigger than the whole distance must
+        // arrive on the first sample and stay there, and a realistic one must
+        // travel. Drawn once rather than redrawn per branch, which the first
+        // version did and which made the mix of kinds impossible to reason
+        // about.
+        const int kind = kindDist (rng);
+
+        const double step = kind == 0 ? 0.0
+                          : kind == 1 ? 10.0
+                          : GainRamp::stepPerSample (44100.0, GainRamp::levelSeconds)
+                                * (double) (1 + (int) (rng() % 64));
+
+        const int n = lengthDist (rng);
+
+        GainRamp::Ramp iterated; iterated.value = start;
+        GainRamp::Ramp read;     read.value     = start;
+
+        for (int i = 0; i < n; ++i)
+        {
+            const double byRead = read.valueAfter (target, step, i);
+            const double byNext = iterated.next (target, step);
+            const double diff   = std::fabs (byRead - byNext);
+
+            if (step == 0.0)
+            {
+                check (byRead == byNext,
+                       "a zero step must agree bitwise at sample " + std::to_string (i));
+                continue;
+            }
+
+            check (diff <= step * allowedFractionOfAStep,
+                   "valueAfter drifted from next by more than a millionth of a "
+                   "step at sample " + std::to_string (i));
+
+            // Arrival has to be exact in both, or `settled` can never fire.
+            if (byNext == target)
+                check (byRead == target,
+                       "the closed form must arrive at exactly the target, not "
+                       "near it, at sample " + std::to_string (i));
+
+            worstAbsolute        = std::max (worstAbsolute, diff);
+            worstFractionOfAStep = std::max (worstFractionOfAStep, diff / step);
+        }
+
+        // And the advance a caller owes the ramp must land it where the
+        // iteration left it, or the next block starts from the wrong gain.
+        read.advance (target, step, n);
+
+        const double landed = std::fabs (read.value - iterated.value);
+
+        check (step == 0.0 ? read.value == iterated.value
+                           : landed <= step * allowedFractionOfAStep,
+               "advance must land where the iteration did: n=" + std::to_string (n));
+
+        worstLag = std::max (worstLag, n);
+    }
+
+    // A zero length advance must not move the ramp, which is the case a block
+    // of no samples produces and the one an off by one in `advance` would
+    // show up in.
+    {
+        GainRamp::Ramp r; r.value = 0.25;
+        r.advance (1.0, 0.1, 0);
+        check (r.value == 0.25, "a zero sample advance must not move the ramp");
+    }
+
+    // The closed form must not overshoot, for the same reason the iteration
+    // must not: a gain past its target is momentarily wrong in a direction
+    // nothing clamps downstream.
+    {
+        GainRamp::Ramp up;   up.value   = 0.0;
+        GainRamp::Ramp down; down.value = 1.0;
+
+        for (int i = 0; i < 1000; ++i)
+        {
+            check (up.valueAfter (1.0, 0.01, i) <= 1.0, "no overshoot upward");
+            check (down.valueAfter (0.0, 0.01, i) >= 0.0, "no overshoot downward");
+        }
+    }
+
+    std::printf ("  closed form against the iteration over %d samples at most: "
+                 "worst %.3e, which is %.3e of one step\n",
+                 worstLag, worstAbsolute, worstFractionOfAStep);
+}
+
 static void checkRandomGestures()
 {
     std::mt19937 rng (0x9A1Du);
@@ -1261,6 +1406,9 @@ int main()
 
     std::printf (" the guards on the step\n");
     checkStepGuards();
+
+    std::printf (" the closed form read, against the iteration\n");
+    checkTheClosedFormRead();
 
     std::printf (" generated gestures\n");
     checkRandomGestures();

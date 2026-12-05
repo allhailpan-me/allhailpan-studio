@@ -260,6 +260,63 @@ namespace GainRamp
             return value;
         }
 
+        /** The value sample `n` of this block would get, without moving the
+            ramp, where `n` is zero based.
+
+            For a gain that is read inside a loop over something other than
+            samples. `AudioEngine::renderAudioClips` is the case this exists
+            for: it loops over clips and then over samples inside each one, so
+            several clips can land on the same insert, and calling `next`
+            there would advance that insert's ramp once per clip rather than
+            once per sample. The block then has to advance each ramp once, by
+            `advance` below, after everything that read it.
+
+            Equal to calling `next (target, step)` `n + 1` times and taking
+            the last answer, because `next` advances before it returns. That
+            equivalence is the whole correctness of this function and it is
+            what the test asserts, over randomised starts, targets, steps and
+            offsets: a closed form that drifts from the iteration by one step
+            is a gain half a sample out of agreement with every other gain in
+            the mixer, which is the shape of fault nothing would ever report.
+
+            **Equal to within floating point rounding, and not bitwise, which
+            the first version of this comment claimed.** Adding one step `n`
+            times and multiplying one step by `n` round differently, so the
+            two forms disagree on about one sample in 260 by a few parts in
+            ten thousand million million. Measured over 102 million samples at
+            every step the mixer uses, the worst disagreement was 8.7e-15,
+            which is 1.9e-12 of one step, and the test asserts that bound
+            rather than equality so that a genuine one step drift, which is
+            twelve orders of magnitude larger, still fails it.
+
+            Two places where it is exact rather than merely close, and the
+            test pins both because they are the ones the engine depends on: a
+            step of zero holds the value bitwise, and both forms arrive at
+            exactly `target` rather than near it, because the clamp is the
+            arrival rather than an epsilon. So a settled ramp is settled in
+            both forms, which is what `settled`'s exact comparison needs.
+
+            The clamp is `std::min` and `std::max` in the same direction
+            `next` uses, so an overshoot is impossible here for the same
+            reason it is impossible there, and a step of zero holds the value
+            rather than creeping.
+        */
+        double valueAfter (double target, double step, int n) const noexcept
+        {
+            const double travelled = step * (double) (n + 1);
+
+            return value < target ? std::min (target, value + travelled)
+                                  : std::max (target, value - travelled);
+        }
+
+        /** Moves the ramp as though `n` samples had been taken from it, which
+            is what a caller that read it through `valueAfter` owes it at the
+            end of the block. */
+        void advance (double target, double step, int n) noexcept
+        {
+            value = valueAfter (target, step, n - 1);
+        }
+
         /** Puts the ramp where it is going, for a moment that is not a gain
             change at all: the first block of an offline render, a device
             opening or changing its rate, or a path that has just been pointed

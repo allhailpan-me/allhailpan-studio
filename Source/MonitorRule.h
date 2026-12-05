@@ -81,24 +81,54 @@
     output when `MonitoringInput` is set (`:435`), and it is mixed back in
     only for the state that asks for both (`:502`). So in Ardour, monitoring
     your input means you are not hearing that track's existing material, and
-    hearing both at once is a state with a name, reached only through
-    `RecSoundOnSound` record mode or inside the record pre-roll window.
+    hearing both at once is a state with a name.
+
+    **There are four routes to that state, not the two this said at first, and
+    the one a user actually meets was the one missing.** What stood here was
+    "reached only through `RecSoundOnSound` record mode or inside the record
+    pre-roll window", which is true of the **automatic** path and did not say
+    so. The other two are the explicit choices, and they come first:
+    `RouteUI::monitor_release` (`route_ui.cc:923-942`) XORs one bit per button,
+    so pressing In and then Disk on one track leaves
+    `monitoring_choice() == MonitorCue`, which `route.cc:6629-6641` returns
+    directly, and the session wide `MonitorChoice` holds the same value with
+    the same meaning at `route.cc:6657`. **Ardour therefore already ships a per
+    track "hear both" control, two clicks away, as two latching buttons rather
+    than as a mode.** Corrected after reading those bytes again for the sake of
+    `Media` below, which is that control.
 
     Hearing both at once is what this studio does today, for the whole time a
     strip is armed. This rule does not create that state and cannot remove it:
     what it does is shrink it from "the entire time a strip is armed" to "only
     while a take is actually being recorded", under the rule somebody chose.
 
-    Removing it altogether is a different feature, and naming it is the point
-    of this paragraph. It is Ardour's `RecordMode { RecLayered, RecNonLayered,
-    RecSoundOnSound }`, a session setting that the monitoring decision reads
-    rather than decides (`AudioTrack::get_input_monitoring_state`,
-    `audio_track.cc:197`), and building it here means the
-    arrangement being able to gate one playlist track's clips while a take is
-    running. That is layered against sound on sound recording, which is a
-    control of its own with a night of its own. It is not added here as a
-    `disk` or `both` state that nothing could produce, because a declared
-    state nothing reaches is the failure this project keeps meeting.
+    **It is removable now, and `Media` below is the control that removes it.**
+    What stood here was that doing so is Ardour's `RecordMode { RecLayered,
+    RecNonLayered, RecSoundOnSound }` and a night of its own. The second half
+    was right and the first half was wrong, and the correction is kept because
+    it is the whole reason the control below is named after a different
+    studio.
+
+    `AudioTrack::get_input_monitoring_state` (`audio_track.cc:190-203`; the
+    line this file used to give for the function, `:197`, is the
+    `get_record_mode()` read inside it) tests `rmode == RecSoundOnSound` **and
+    nothing else**. `RecLayered` and `RecNonLayered` give byte identical
+    monitoring on an audio track, in every branch, at every monitoring model.
+    What the layering axis decides instead is how regions are laid down:
+    `track.cc:1331` hands `RecNonLayered == rmode` to `Playlist::add_region`
+    as its `auto_partition` argument, which trims whatever already occupies
+    the span, while sound on sound instead leaves `Properties::opaque` false
+    (`track.cc:1114`) so the layers underneath are still read. Ardour's own
+    tooltip says it (`application_bar.cc:430`): "**SoundOnSound**: Behaves
+    like *Layered*, except underlying regions will be audible."
+
+    So `RecordMode` is one enum doing two unrelated jobs, only one of which is
+    this one, and a control that gates playback and says nothing about how
+    clips are laid down is not it. `Media` below is Reaper's control instead,
+    which is two valued, per track, and orthogonal to the monitoring rule. It
+    is deliberately not a `disk` or `both` value added to `Override`: these
+    are two axes rather than four points on one, which is the shape Ardour's
+    two latching buttons already assert.
 
     ## What a punch still does, and why no rule in here can reach it
 
@@ -545,6 +575,178 @@ namespace MonitorRule
     inline constexpr Override defaultOverride = Override::automatic;
 
     //==========================================================================
+    /** Whether this insert's own arrangement is heard underneath a live input
+        that is being monitored.
+
+        Every enum above this one is about the input. This one is about the
+        other half, and until it existed the studio had no answer at all: a
+        monitored input is **added** to its insert and the insert's own clips
+        go on playing, so punching in on a guitar part means hearing the
+        previous take and the guitar at once, for the whole record pass, since
+        this studio begins the recorder before the transport rolls and ends it
+        after it stops.
+
+        ## The five references disagree, and that is why this is a choice
+
+        This is the one question in this header where reading the primary
+        sources did not produce a majority to follow. It produced a split, and
+        the split is on the central question rather than at an edge.
+
+        | Reference | The track's own playback under a monitored input |
+        |---|---|
+        | Ardour | **Switched off.** `MonitorState` is one decision over the input and the disk together, and the disk gain goes to zero unless the `MonitoringDisk` bit is set (`disk_reader.cc:330`) |
+        | Pro Tools | **Switched off**, in four phases around the punch, quoted in full in the punch section above |
+        | Cubase / Nuendo | **Summed**, stated flatly: "If you use monitoring via Nuendo, the input signal is mixed with the audio playback." Its four Auto Monitoring modes gate the input only |
+        | Logic Pro | **Summed**: "When Auto Input Monitoring is off, you hear the track's regions and its input signal during playback." The control gates the input and never the regions |
+        | Reaper | **Switched off by default, with a per track option to sum**, which is this control |
+
+        **So what this studio did before this enum existed is not a fault by
+        every reference's standard: it is exactly what Cubase documents and
+        exactly what Logic documents.** It is wrong by two of five. That is why
+        this is a choice rather than a fix, and why `heard` is the default: a
+        two to two split with the fifth reference shipping a switch is not a
+        mandate, and the honest resolution of a genuine disagreement is to
+        offer both and change nothing for anybody who does not ask.
+
+        ## This one is borrowed rather than synthesised, and the name is the
+        ## reference's own
+
+        `Override` above had to be invented because no reference ships that
+        shape. This is the opposite case. Reaper ships precisely this control:
+        per track, two valued, and orthogonal to the monitoring rule, which is
+        the shape this engine already has for the override against the project
+        rule. User Guide 7.26 section 3.16 names it and gives the whole table
+        in one sentence:
+
+            "The record button context menu includes the option **Monitor
+            track media when recording**. If you enable this when punching in,
+            say, a guitar or vocals, regular Monitor Input will cause you to
+            hear both the existing and the new material right up to the punch,
+            and during the punch. Monitor Input (tape auto style) will monitor
+            only the existing materials up to the punch, but both existing and
+            new during the punch."
+
+        And the ReaScript API reference gives the machine readable form, which
+        is the half that settles the shape: `I_RECMONITEMS : int * : monitor
+        items while recording, 0=off, 1=on`, a per track integer sitting beside
+        `I_RECMON`, which is the monitoring rule. Two separate per track
+        integers, neither folded into the other.
+
+        Named `Media` after Reaper's own word for the thing being gated, which
+        is also the one word that is not already taken on this strip. "Disk" is
+        Ardour's and is a lie here, because nothing in this engine reads a
+        clip off a disk during playback. "Playback" collides with the
+        transport. "Track" collides with the playlist's own tracks, which are
+        not inserts.
+
+        ## What is gated, exactly, and what is not
+
+        The playlist's audio clips on that insert, and nothing else.
+
+        An instrument channel folded into the same insert is **not** gated, and
+        that is a decision rather than an oversight. The arrangement's audio on
+        a strip is what a player is recording over, which is the thing in the
+        way; an instrument that happens to fold into the same insert is a
+        different source, and silencing somebody's synth because a microphone
+        on the same strip went live would be a surprise nobody asked for.
+        Ardour draws the line in the same place by construction, since what it
+        gates is the disk reader rather than the route.
+
+        ## It is a switch, so nothing goes silent
+
+        Under `silenced` the input and the arrangement are exactly
+        complementary: whenever one is audible the other is not, and whenever
+        the input is not audible the arrangement is. That is the property the
+        test asserts over the whole state space, and it is what makes this safe
+        to hand somebody. A strip with nothing plugged in plays back; a strip
+        whose override says `never` plays back; under `Rule::tapeMachine` the
+        arrangement is heard during playback and gated once the pass starts,
+        which is Avid's four phases as far as this engine can see them.
+
+        **The one way to silence an insert with these two controls is to ask
+        for it**, by setting the override to `never` on a strip you are
+        recording while the rest of the mixer plays: then the input is refused
+        and the arrangement is heard, which is still not silence.
+
+        ## No ramp lives in here, and no reference publishes one
+
+        The gate has to fade rather than switch, and the figure is the studio's
+        own rather than borrowed, which is said plainly because `CLAUDE.md`
+        asks for exactly that where no standard exists. Nobody publishes a
+        length for gating a track's own playback. Ardour has three different
+        constants for three neighbouring jobs, none of them this one: its disk
+        declick is a one pole with a 5.0 ms time constant held in four sample
+        steps and snapped at -100 dB after about 58 ms
+        (`disk_reader.cc:1679-1684`), its main outs mute for
+        `MonitoringSilence` is a per sample one pole at 25 Hz, about 73 ms
+        (`amp.cc:204`), and its loop boundary fade is linear over 31.3 ms
+        (`disk_reader.cc:2001`).
+
+        So the engine uses `GainRamp::levelSeconds`, which is what every other
+        gain in this mixer travels at. **The near coincidence with Ardour's
+        5 ms is a trap and not a confirmation**: one is a linear slew that
+        arrives in 5 ms and the other is a time constant that is 63 per cent of
+        the way there at 5 ms. This header already makes that distinction
+        elsewhere and it is the same distinction.
+
+        One consequence worth recording so that nobody later removes it
+        thinking it is sloppy. The arrangement falls over the same 5 ms that
+        the monitor ramp rises, so for those 5 ms both are audible. **That
+        overlap is the right behaviour and Ardour goes out of its way to get
+        it**: at `disk_reader.cc:386-394` it ORs the `MonitoringDisk` bit back
+        in for the length of its fade, through a deliberately non committing
+        ringbuffer read (`:475-491`), so that a punch in plays the input with
+        the old take falling away underneath rather than cutting between them.
+        Here it falls out of two independent ramps and costs nothing.
+
+        ## Numbered, and the first entry is the safe one
+
+        `heard` is first, is the default, and is what every project saved
+        before this existed was doing, so no saved mix moves and an unreadable
+        value changes nothing. That is the same argument `SendTap::defaultTap`
+        makes, and it is the stronger form of it: there the default merely
+        agreed with every reference, and here the default is also the only
+        value that cannot take something away from somebody who never opened
+        the menu.
+
+        Reaper's own default for this is **not published**: it is absent from
+        the User Guide 7.26 and from Cockos' wiki page on the audio recording
+        preferences, which is a stub. So the default here is argued from this
+        studio rather than claimed from Reaper, which is said rather than
+        papered over.
+
+        ## No graph update, and this time for a reason that cannot age
+
+        `Override` needed `updateLatency` called for it, and the "Latency"
+        section above carries the correction of a sentence that had claimed
+        otherwise. This one does not, and the reason is structural rather than
+        a property of the current table: **the compensation exemption is about
+        the input, and this enum cannot change whether an input is audible.**
+        `playbackAudible` reads `inputAudible` and never the other way round,
+        so `mayBeAudible` cannot depend on a `Media` it is not passed. A
+        version of this that did change the input's audibility would have to
+        take the graph lock, which is why it is written this way round.
+    */
+    enum class Media
+    {
+        /** The arrangement plays underneath a monitored input. Cubase's and
+            Logic's documented behaviour, Reaper's `I_RECMONITEMS = 1`, and
+            what this studio has always done. */
+        heard = 0,
+
+        /** The arrangement is silent on this insert while its input is
+            audible. Ardour's and Pro Tools' behaviour, and Reaper's
+            `I_RECMONITEMS = 0`. */
+        silenced = 1
+    };
+
+    inline constexpr int numMedia = 2;
+
+    /** What an insert that has never been told starts on. The value that
+        changes nothing. */
+    inline constexpr Media defaultMedia = Media::heard;
+
+    //==========================================================================
     /** What the transport is doing, latched once per block.
 
         Its own type rather than a loose bool so that it cannot be swapped
@@ -727,6 +929,61 @@ namespace MonitorRule
         // the player is monitoring through, and `ruleFromStored` means a
         // loaded project never arrives here.
         return false;
+    }
+
+    //==========================================================================
+    /** Whether this insert's own arrangement should be heard.
+
+        Written in terms of `inputAudible` rather than beside it, and that is
+        the whole design rather than a saving. Every input this decision has to
+        answer to, the gate, the rule, the transport, the arm, the recorder and
+        the per insert override, is already read by that function and read in
+        an order three paragraphs of this header argue for. A second expression
+        over the same six inputs would be a second place for them to be read in
+        a different order, and the two would then disagree in exactly the cells
+        nobody checks by hand. `mayBeAudible` is the precedent: it exists
+        because the graph and the audio path answering the same question from
+        two expressions is the fault this header was written to prevent.
+
+        What falls out of it for free is worth naming, because it would have
+        been real work to implement twice. Under `Rule::tapeMachine` the input
+        is not audible while the transport rolls and nothing is recording, so
+        the arrangement is heard; it becomes audible when the pass starts, so
+        the arrangement is gated; and it closes again when the pass ends. That
+        is Avid's four phase Auto Input Monitoring as closely as this engine
+        can see it, and the gap is the one the punch section above describes in
+        full: a pass here is the whole pass rather than the punch window, so
+        the switch happens at the top of the take rather than at the punch
+        point.
+
+        And the override reaches this for the same free: a strip set to `never`
+        is not monitored, so it plays back, under a running take and everything
+        else. Ardour reaches the same cell by the same route, by returning from
+        the per route choice before the record state is read.
+    */
+    inline constexpr bool playbackAudible (Choice choice, Rule rule,
+                                           Transport transport, Insert insert,
+                                           Media media) noexcept
+    {
+        // Tested for the value that gates rather than for the value that does
+        // not, so that anything this header does not define, which only a bad
+        // cast can produce, lands on `heard`. That is the opposite of the
+        // choice `inputAudible` makes for an unknown `Rule` and the same one
+        // it makes for an unknown `Override`, and the rule behind both is the
+        // same: silence is the safe answer only where there is no obviously
+        // safe answer. Here there is. `heard` is what every project did before
+        // this enum existed, so an unreadable value leaves the arrangement
+        // playing, and the alternative would be a strip that has gone quiet
+        // under a microphone with nothing on screen to say why.
+        if (media != Media::silenced)
+            return true;
+
+        // Exactly complementary, which is the property that makes this safe:
+        // whenever the input is not audible the arrangement is, so nothing in
+        // these two controls can produce a strip that is silent on both
+        // counts. Enumerated over the whole state space in the test rather
+        // than argued for here.
+        return ! inputAudible (choice, rule, transport, insert);
     }
 
     //==========================================================================
@@ -977,6 +1234,88 @@ namespace MonitorRule
         }
 
         return "auto";
+    }
+
+    //==========================================================================
+    /** The number a project stores for one insert's media setting.
+
+        Its own mapping rather than a shared helper over three enums, for the
+        reason `overrideToStored` gives: they are saved in different places and
+        will grow apart. The numbers are fixed for ever and a third value takes
+        2.
+
+        They are also Reaper's own numbers, which is a coincidence worth not
+        relying on: `I_RECMONITEMS` is 0 off and 1 on, where off is the gate,
+        so Reaper's 0 is this enum's 1. Nothing here reads a Reaper project and
+        nothing should be tempted to by a number that looks familiar.
+    */
+    inline constexpr int mediaToStored (Media media) noexcept
+    {
+        switch (media)
+        {
+            case Media::heard:    return 0;
+            case Media::silenced: return 1;
+        }
+
+        // The default's own number, written out rather than reached by
+        // calling back into this function, for the reason `ruleToStored`
+        // gives: a recursive fallback is one changed default away from not
+        // terminating.
+        return 0;
+    }
+
+    /** The media setting a stored number means, falling back to the default
+        for anything that is not one of them.
+
+        Falling back to `heard` is the same discipline as everywhere else in
+        this header and the consequence is the mildest of the three: an
+        unreadable value leaves the arrangement playing under a monitored
+        input, which is what every project did before this existed. Falling
+        back the other way would silence a strip's playback over an integer
+        nobody recognises.
+    */
+    inline constexpr Media mediaFromStored (int stored) noexcept
+    {
+        switch (stored)
+        {
+            case 0:  return Media::heard;
+            case 1:  return Media::silenced;
+            default: return defaultMedia;
+        }
+    }
+
+    /** The media settings in menu order, which is the order they are declared
+        in. */
+    inline constexpr Media mediaAt (int index) noexcept
+    {
+        return mediaFromStored (index);
+    }
+
+    /** What the menu calls each media setting.
+
+        Here rather than in the mixer, for the reason the other two name
+        functions give: the words somebody reads and the behaviour they get
+        both come out of this file and cannot drift apart.
+
+        Named after what is heard rather than after the control, which is the
+        one decision in these two strings. Reaper's own label, "Monitor track
+        media when recording", is a checkbox and reads as a single thing that
+        is on or off; these are two menu items that have to be readable side by
+        side, and "track media" is Reaper's vocabulary rather than this
+        studio's, which calls the thing on a strip the arrangement. The word
+        "monitor" is avoided in both, because every other monitoring item in
+        this menu uses it about the **input** and a third meaning of it in the
+        same menu would be read as a fourth override.
+    */
+    inline constexpr const char* mediaName (Media media) noexcept
+    {
+        switch (media)
+        {
+            case Media::heard:    return "Play the arrangement under a monitored input";
+            case Media::silenced: return "Silence the arrangement while monitoring this input";
+        }
+
+        return "Play the arrangement under a monitored input";
     }
 
     /** What the menu calls each rule.
