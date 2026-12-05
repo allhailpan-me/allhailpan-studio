@@ -1435,8 +1435,13 @@ private:
     // The target is computed once per block by updateClipGateTargets, before
     // renderAudioClips reads it, because that loop runs over clips and then
     // over samples: several clips can land on one insert, so the ramp is read
-    // through GainRamp::Ramp::valueAfter and advanced once afterwards rather
-    // than being stepped inside a loop that would step it once per clip.
+    // through GainRamp::Ramp::gatedGain and advanced once afterwards, by
+    // advanceClipGates, rather than being stepped inside a loop that would
+    // step it once per clip.
+    //
+    // Advanced from the device callback rather than from renderAudioClips, so
+    // that they keep travelling while the transport is stopped. The reason is
+    // at advanceClipGates and it is an audit finding.
     std::array<GainRamp::Ramp, kNumInserts> clipGateRamps
         = [] { std::array<GainRamp::Ramp, kNumInserts> a; for (auto& r : a) r.value = 1.0; return a; }();
     std::array<double, kNumInserts> clipGateTarget
@@ -1445,10 +1450,17 @@ private:
     // What one insert is doing about recording and monitoring, gathered from
     // the atomics the decision needs. One function rather than the same six
     // lines in mixMonitorInput and in updateClipGateTargets, because those
-    // two have to agree exactly: the input and the arrangement are
-    // complementary under Media::silenced, and two copies of the gathering
-    // could drift into gating the arrangement for an input that is not being
-    // heard, which is a strip that has gone silent with nothing to say why.
+    // two have to agree: the input and the arrangement are complementary
+    // under Media::silenced, and two copies of the gathering would be two
+    // places for a cell to be read in a different order.
+    //
+    // What that buys is "computed the same way", not "cannot disagree", and
+    // an audit was right to ask for the weaker word. This is called twice per
+    // block, once here and once in mixMonitorInput, with renderAudioClips
+    // between them, so an arm or a recorder that flips in that window is read
+    // at two instants and the gate decides from the earlier one. The
+    // consequence is bounded by one block of a five millisecond ramp, which
+    // is why it is documented rather than latched.
     struct MonitorView
     {
         MonitorRule::Insert   state;   // what the decision in MonitorRule.h needs
@@ -1458,6 +1470,8 @@ private:
     MonitorView monitorViewFor (int insertIndex, int numInputChannels) noexcept;
 
     void updateClipGateTargets (int numInputChannels) noexcept;
+
+    void advanceClipGates (int numSamples) noexcept;
 
 
     // Mix analysis. Measured on the audio thread, read by the interface.

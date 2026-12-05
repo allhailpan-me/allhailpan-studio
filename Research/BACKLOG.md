@@ -313,6 +313,118 @@ arrangement is heard; the input is audible once the pass starts, so the
 arrangement is gated; and the per insert override, the arm and the transport
 all reach the gate through the one function that already reads them.
 
+### The audit, which found the change broken, and what it cost
+
+The `auditor` agent was given the diff and told to assume it was wrong. It read
+the pre-change `mixMonitorInput` and `renderAudioClips`, `renderOffline`, the
+device callback, `updateLatency`, `latchGainRamps`, `InputSource::resolve`, both
+tests and the mutation log, reran the mutation harness itself, and wrote four
+scratch programs against the real headers to measure the claims. **It found one
+critical fault and five smaller ones, and the critical one would have shipped a
+studio that exports the wrong file.**
+
+**A bounce WAS gated, and chopped once per block.** The engine forced the ramp's
+**target** to one for a render and left the **read** alone. During a render
+nothing advances the ramp, because the live mixer is paused for the whole of
+one, so a gate frozen closed by live playback travelled from where it sat
+towards one over five milliseconds from the start of every block and then began
+again. The exported file carried an amplitude sawtooth at the block rate.
+Measured at 48 kHz: at 2048 samples the mean gain is 0.94, at 512 it is 0.77,
+and at 128, which is what somebody tracking a guitar is running, it is 0.27,
+which is **11.4 dB down and buzzing at 375 Hz**. Reproduced here independently
+before anything was changed.
+
+Three things about it are worth more than the fix.
+
+**The comment above it said the opposite of what the code did**, which is the
+defect this file keeps recording. It read "A BOUNCE IS NEVER GATED, whatever
+monitoring is doing ... this flag is exactly am I in a bounce and cannot go
+stale." Every clause of that is true and the conclusion does not follow: the
+flag was fine and the thing it was wired to was a target rather than a gain.
+The auditor named the shape exactly, and it is the shape the 11-27 entry
+recorded: a sentence that **reasons correctly about one quantity and concludes
+about another**. That entry was about a bin and a band. This one is about a
+target and a gain.
+
+**It was in the engine, which is why nothing could see it.** `CLAUDE.md` says
+that decisions moved back into the engine stop being testable, and this change
+moved one there and it was the one that was wrong. The fix is not a patched
+expression: the decision is now `GainRamp::Ramp::gatedGain`, which answers with
+the gain, and `Tests/GainRampTest.cpp` sweeps it over every ramp position,
+target, step and offset while rendering and asserts the answer is exactly one.
+That sweep is three lines. It would have failed on the first run.
+`checkABounceIsNeverGated` also reconstructs the old form and prints what it
+measured, so the figures above come from something that still runs rather than
+from a scratch file, and it asserts the old form really was more than 6 dB down
+at 128 samples, so nobody can later read the whole thing as a tidy up.
+
+**The mutation harness had named this exact gap and the number looked clean
+anyway.** Its own header said the bounce rule was the auditor's to cover rather
+than something it could reach, 27 of 27 were caught, and the feature was broken
+the whole time. A mutation score is a number about whatever the mutations can
+reach, and the honest reading of a list of things a harness cannot reach is not
+"these are covered elsewhere" but "these are the decisions still sitting
+somewhere nothing tests". Four mutations now reach `gatedGain`, including the
+fault exactly as it shipped.
+
+**The second finding was the same frozen ramp from the other end.** The ramps
+were advanced at the end of `renderAudioClips`, which only runs while the
+transport is moving, so a gate whose target had gone to zero while the
+transport was stopped, which is an armed strip with a microphone on it, was
+still wide open when somebody pressed play: the first five milliseconds of that
+strip's arrangement were a tick of the previous take, every time. And the
+mirror case faded an arrangement in at the top of the next playback. The
+advance is now `AudioEngine::advanceClipGates`, called once per block from the
+device callback outside the `sequencing` test.
+
+**Four smaller findings, all taken.**
+
+- **"Reset this strip" did not reset it.** That menu item's own comment makes
+  the general argument, written after an earlier audit found the input stage
+  missing from it: "a strip reset to its defaults and left holding one setting
+  nothing else holds is a strip that behaves differently with nothing on it to
+  say so." This was the fourth instance of it and the strongest, since a strip
+  left on `silenced` goes quiet whenever its input is monitored and a reset is
+  exactly what somebody reaches for. The audit quoted the function's own
+  comment back at it.
+- **A comment that said the opposite of its own strings.** `mediaName`'s doc
+  comment claimed the word "monitor" was avoided in both names. Both names use
+  it. The hazard it described is real, and what actually keeps these apart from
+  the three input items beside them is that the **arrangement** is the subject
+  in both. The comment now says that, and the test asserts it: the first
+  version of that check encoded a weaker rule which both strings happened to
+  satisfy, which is a test written to the code rather than to the claim.
+- **A source overstated in one paragraph and disclaimed in another.** The
+  reference table said Reaper's option is "switched off **by default**", and a
+  paragraph further down said Reaper's default for it is not published. Both
+  were in the same comment. The table now says what is sourced, which is the
+  behaviour with the option off, and points at the note.
+- **Two figures quoted from a measurement nobody kept.** `GainRamp.h` said the
+  closed form disagrees with the iteration on "about one sample in 260",
+  "measured over 102 million samples". The committed check sweeps three and a
+  half million and reports about one in seventy. The bound, 8.7e-15, was
+  honest. The rate and the count were from a scratch sweep, which is precisely
+  what `CLAUDE.md` asks a quoted number not to be, so the header now quotes the
+  bound only and says to read the rate off a run.
+
+**And three things the audit checked and did not find**, recorded because a
+clean finding is worth as much as a fault. The refactor of `mixMonitorInput`
+onto the shared gatherer is behaviour preserving cell for cell, including the
+zero input device and the unassigned insert, and no comment carrying an earlier
+audit finding was lost. The audio thread rules hold: no allocation, no lock, no
+logging, fixed bounds, everything inside the existing try lock. And
+`setInsertMonitorMedia` is right to take no graph lock and skip
+`updateLatency`, verified structurally rather than taken: `mayBeAudible` does
+not take a `Media` and `playbackAudible` calls `inputAudible` rather than the
+reverse, so no graph input can depend on it.
+
+One claim was softened rather than fixed. The header and the engine said the
+shared gatherer means the two decisions "cannot drift". They share the code and
+not the values: it is called twice per block with `renderAudioClips` between,
+so an arm flipping in that window is read at two instants. The consequence is
+bounded by one block of a five millisecond ramp, so it is documented rather
+than latched, with the weaker word.
+
 ### What is deliberately not in it, named rather than left to be found
 
 - **The gate is per insert and there is no project wide default.** Reaper's is
@@ -324,6 +436,14 @@ all reach the gate through the one function that already reads them.
   playlist's audio clips. The arrangement's audio on a strip is what a player
   records over; an instrument that happens to fold there is a different source,
   and gating it would be a surprise nobody asked for.
+- **For about ten milliseconds after somebody changes a strip's input while
+  monitoring it, that strip is quiet on both counts.** The monitor fades out,
+  swaps the channels at silence and fades back in, and the gate follows the
+  decision rather than that level on purpose, because following the level would
+  bring the arrangement back for those milliseconds and take it away again,
+  which is a flutter rather than a fade. The audit went looking for a both
+  silent path and this is the one it found; the header now says so rather than
+  stating an absolute.
 - **Nothing here reaches a punch.** `Capture::recording` is still the whole
   record pass rather than the punch window, for the reason `MonitorRule.h`
   already sets out at length, so the gate closes when the pass begins and not

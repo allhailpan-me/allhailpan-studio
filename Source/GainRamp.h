@@ -282,12 +282,21 @@ namespace GainRamp
             **Equal to within floating point rounding, and not bitwise, which
             the first version of this comment claimed.** Adding one step `n`
             times and multiplying one step by `n` round differently, so the
-            two forms disagree on about one sample in 260 by a few parts in
-            ten thousand million million. Measured over 102 million samples at
-            every step the mixer uses, the worst disagreement was 8.7e-15,
-            which is 1.9e-12 of one step, and the test asserts that bound
-            rather than equality so that a genuine one step drift, which is
-            twelve orders of magnitude larger, still fails it.
+            two forms disagree on a sizeable fraction of samples by a few
+            parts in ten thousand million million. The worst disagreement is
+            8.7e-15, which is 1.9e-12 of one step, and the test asserts that
+            bound rather than equality so that a genuine one step drift, which
+            is twelve orders of magnitude larger, still fails it.
+
+            The bound is the one `checkTheClosedFormRead` prints on every
+            run, and no rate is quoted here on purpose. An audit found the
+            first version of this comment giving a rate of one sample in 260
+            over 102 million samples, when the committed check sweeps three
+            and a half million and reports roughly one in seventy: both
+            figures were true of the thing that produced them and neither was
+            true of anything in the repository, which is what `CLAUDE.md`
+            asks a quoted number not to be. The check prints its own, so the
+            place to read it is a run.
 
             Two places where it is exact rather than merely close, and the
             test pins both because they are the ones the engine depends on: a
@@ -315,6 +324,60 @@ namespace GainRamp
         void advance (double target, double step, int n) noexcept
         {
             value = valueAfter (target, step, n - 1);
+        }
+
+        /** The gain a source gated by a monitoring decision gets at sample
+            `n`, which is `valueAfter` with the two exemptions that decide
+            whether it is read at all.
+
+            In here rather than as an expression in `renderAudioClips`,
+            because `CLAUDE.md` is explicit that a decision moved back into
+            the engine stops being testable, and this one proved it the hard
+            way. What the engine had was a target forced to one for a bounce
+            and the read left alone:
+
+                const double target = rendering ? 1.0 : clipGateTarget[i];
+                ... value == 1.0 && target == 1.0 ? 1.0 : valueAfter (...)
+
+            That reasons correctly about the target and concludes about the
+            gain. During a render nothing advances the ramp, because the live
+            mixer is paused, so a gate frozen closed by live playback
+            travelled from where it sat towards one over five milliseconds
+            **from the start of every block** and then started again. The
+            bounce came out with an amplitude sawtooth on it at the block
+            rate: measured at 48 kHz with a 128 sample buffer, which is what
+            somebody tracking a guitar is running, 11.4 dB down and buzzing at
+            375 Hz. Nothing errored, nothing on screen said anything, and the
+            playback the person had just heard was correct.
+
+            So `rendering` returns one as the **gain**, before the ramp is
+            consulted at all, and the test sweeps that over every ramp
+            position, target, step and offset. That sweep is three lines and it
+            would have caught it on the first run.
+
+            `rendering` is the caller's own answer to "is this a bounce". The
+            engine reads it from `offlineActive`, which is true for the whole
+            of `renderOffline` and false in the device callback, because the
+            callback returns early while a render owns the graph.
+        */
+        double gatedGain (double target, double step, int n, bool rendering) const noexcept
+        {
+            // A bounce is never gated, whatever monitoring is doing. The same
+            // rule AudioEngine::exportingFullyCompensated states for the
+            // compensation graph and for the same reason: a monitoring
+            // decision has no business in a rendered file.
+            if (rendering)
+                return 1.0;
+
+            // The ordinary case, which is every source on every strip that is
+            // not being monitored: the gate is open and staying open, so the
+            // block skips the read entirely. Exact equality rather than a
+            // threshold, which is reachable because the step is clamped rather
+            // than asymptotic, and it is the same test `settled` makes.
+            if (value == 1.0 && target == 1.0)
+                return 1.0;
+
+            return valueAfter (target, step, n);
         }
 
         /** Puts the ramp where it is going, for a moment that is not a gain

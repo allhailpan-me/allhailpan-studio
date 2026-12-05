@@ -598,7 +598,7 @@ namespace MonitorRule
         | Pro Tools | **Switched off**, in four phases around the punch, quoted in full in the punch section above |
         | Cubase / Nuendo | **Summed**, stated flatly: "If you use monitoring via Nuendo, the input signal is mixed with the audio playback." Its four Auto Monitoring modes gate the input only |
         | Logic Pro | **Summed**: "When Auto Input Monitoring is off, you hear the track's regions and its input signal during playback." The control gates the input and never the regions |
-        | Reaper | **Switched off by default, with a per track option to sum**, which is this control |
+        | Reaper | **Switched off, with a per track option to sum**, which is this control. Whether that option ships on or off is not published: see the note on defaults below, which an audit asked for after this row asserted a default the later paragraph disclaims |
 
         **So what this studio did before this enum existed is not a fault by
         every reference's standard: it is exactly what Cubase documents and
@@ -667,6 +667,18 @@ namespace MonitorRule
         for it**, by setting the override to `never` on a strip you are
         recording while the rest of the mixer plays: then the input is refused
         and the arrangement is heard, which is still not silence.
+
+        That is a property of this table and the engine has one window it does
+        not cover, which is said here rather than left as an absolute an audit
+        can take apart. `mixMonitorInput` fades its monitor out, swaps the
+        channels at silence and fades back in whenever the chosen input
+        changes, and this gate follows the decision rather than that level, on
+        purpose: following the level would bring the arrangement back for those
+        few milliseconds and take it away again, which is a flutter rather than
+        a fade. So for about ten milliseconds after somebody changes a strip's
+        input while monitoring it, that strip is quiet on both counts. The
+        alternative is worse and the window is a tenth of the time it takes to
+        notice.
 
         ## No ramp lives in here, and no reference publishes one
 
@@ -1302,10 +1314,24 @@ namespace MonitorRule
         media when recording", is a checkbox and reads as a single thing that
         is on or off; these are two menu items that have to be readable side by
         side, and "track media" is Reaper's vocabulary rather than this
-        studio's, which calls the thing on a strip the arrangement. The word
-        "monitor" is avoided in both, because every other monitoring item in
-        this menu uses it about the **input** and a third meaning of it in the
-        same menu would be read as a fourth override.
+        studio's, which calls the thing on a strip the arrangement.
+
+        **Both say the word "monitor", and the first version of this comment
+        claimed neither did.** The hazard it named is real: the sibling items
+        in the same menu are "Always monitor this input" and "Never monitor
+        this input", so a third item using that word loosely would be read as
+        a fourth override. What actually keeps these two apart is not avoiding
+        the word, it is that in both of them the **arrangement** is the subject
+        and the input is what it happens under, where in the override items the
+        input is the subject. "Monitor" appears only as a modifier of the
+        input, never as the verb the item is about.
+
+        That is the rule, and it is what `theMediaNames` asserts: every one of
+        these strings names the arrangement, and none of them begins with the
+        word. The first version of that check asserted something weaker which
+        both strings happened to satisfy, which is a test written to the code
+        rather than to the claim. An audit found the comment and the check
+        disagreeing with each other and with the strings.
     */
     inline constexpr const char* mediaName (Media media) noexcept
     {

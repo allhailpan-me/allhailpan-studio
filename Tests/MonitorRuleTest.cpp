@@ -1568,14 +1568,30 @@ void theMediaNames()
     check (! heard.empty() && ! silenced.empty(), "both names must say something");
     check (heard != silenced, "the two names must differ");
 
-    for (const auto* name : { heard.c_str(), silenced.c_str() })
+    // The real rule, which the first version of this check did not encode.
+    // What keeps these apart from the three input items in the same menu is
+    // not that they avoid the word "monitor", which both of them use, but that
+    // in both the ARRANGEMENT is the subject and the input is what it happens
+    // under. So every one of these names must say "arrangement", and none may
+    // open with the word "monitor", which is how the override items open.
+    //
+    // The first version asserted only that a name saying "monitor" must also
+    // say "arrangement", which both strings satisfy and so would a string
+    // reading "Monitor this input, arrangement off". That is a check written
+    // to the code rather than to the claim, and an audit found it disagreeing
+    // with the comment above `mediaName`, which at the time said the word was
+    // avoided altogether.
+    for (auto m : allMedia)
     {
-        const std::string n = name;
-        check (n.find ("onitor") != std::string::npos
-                   ? n.find ("rrangement") != std::string::npos
-                   : true,
-               "a media name that says monitor must also say arrangement, or it "
-               "will be read as one of the input items: " + n);
+        const std::string name = MonitorRule::mediaName (m);
+
+        check (name.find ("arrangement") != std::string::npos,
+               "every media name must say what it is about, which is the "
+               "arrangement: " + name);
+
+        check (name.rfind ("Monitor", 0) != 0,
+               "a media name must not open with Monitor, which is how the "
+               "input items open: " + name);
     }
 
     // Neither may collide with an override's name, which is what somebody

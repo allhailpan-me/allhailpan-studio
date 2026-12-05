@@ -33,11 +33,26 @@ What the mutations are aimed at, which is three separate things:
 WHAT THIS CANNOT REACH, said plainly rather than left to be assumed. JUCE
 cannot be compiled here, so the engine half of this change is not mutation
 tested: the per block target computation in `AudioEngine::updateClipGateTargets`,
-the per sample multiply in `renderAudioClips`, the ramp advance at the end of
-it, and above all the rule that a bounce is never gated. Those are covered by
-the `auditor` agent and by CI, not by this file. CLAUDE.md's standard is that a
-measured number has to still run and has to say what it measured, so the number
-this file reports is a number about two headers and not about the feature.
+the per sample multiply in `renderAudioClips`, and the ramp advance in
+`advanceClipGates`. Those are covered by the `auditor` agent and by CI, not by
+this file. CLAUDE.md's standard is that a measured number has to still run and
+has to say what it measured, so the number this file reports is a number about
+two headers and not about the feature.
+
+THE FIRST VERSION OF THIS PARAGRAPH NAMED ONE MORE THING, and that is the whole
+lesson of this night. It said the rule that a bounce is never gated was the
+auditor's rather than this file's, and the auditor duly found that the bounce
+WAS gated: the engine forced the ramp's target to one for a render and left the
+read alone, so a gate frozen closed by live playback chopped every exported
+clip at the block rate, 11.4 dB down and buzzing at 375 Hz on a 128 sample
+buffer. The decision has since been moved into `GainRamp::Ramp::gatedGain`
+where mutations 27 to 30 below reach it, and the sweep that pins it is
+`checkABounceIsNeverGated`.
+
+So the honest reading of the list above is not "these are covered elsewhere".
+It is "these are the decisions still sitting in the engine, and this project's
+own rule is that a decision moved back into the engine stops being testable".
+Every one of them is a candidate for the same treatment.
 
 The broken copies are compiled WITH THE SANITIZERS, with exactly the flags
 Tests/run.sh uses. CLAUDE.md records that four deliberate breakages of bounds
@@ -81,6 +96,12 @@ VALUE_AFTER = """            const double travelled = step * (double) (n + 1);
                                   : std::max (target, value - travelled);"""
 
 ADVANCE = "            value = valueAfter (target, step, n - 1);"
+
+RENDER_EXEMPTION = """            if (rendering)
+                return 1.0;"""
+
+OPEN_GATE_FAST_PATH = """            if (value == 1.0 && target == 1.0)
+                return 1.0;"""
 
 MEDIA_TO_STORED = """        switch (media)
         {
@@ -338,6 +359,38 @@ MUTATIONS = [
      'the gate is frozen wherever it started, so the fade never completes and never repeats',
      ADVANCE,
      "            value = valueAfter (target, step, -1);"),
+
+    # ---- the bounce exemption, which is the fault this change shipped ----
+    # The engine's own version of this was wrong and nothing could see it,
+    # which is why the decision now lives in a header. These four are the
+    # mutations that would have caught it.
+    ("GainRamp.h",
+     'a render is not exempt at all',
+     'a bounce carries whatever the live gate was doing, so a strip being monitored is gated in the exported file',
+     RENDER_EXEMPTION,
+     """            if (false)
+                return 1.0;"""),
+
+    ("GainRamp.h",
+     'a render forces the target rather than the gain',
+     'the fault exactly as it shipped: nothing advances the ramp during a render, so every exported clip is chopped at the block rate',
+     RENDER_EXEMPTION,
+     """            if (rendering)
+                return valueAfter (1.0, step, n);"""),
+
+    ("GainRamp.h",
+     'the exemption is inverted',
+     'live playback is ungated and the bounce is gated, which is the two halves exchanged',
+     RENDER_EXEMPTION,
+     """            if (! rendering)
+                return 1.0;"""),
+
+    ("GainRamp.h",
+     'the open gate fast path is not exact',
+     'an ungated clip is multiplied by something near one rather than by one, so every mix is slightly not itself',
+     OPEN_GATE_FAST_PATH,
+     """            if (value == 1.0 && target == 1.0)
+                return 0.999;"""),
 ]
 
 # A mutation that survives has to have a reason written here, and the harness

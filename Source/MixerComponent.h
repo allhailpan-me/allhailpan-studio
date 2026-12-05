@@ -1545,6 +1545,19 @@ private:
                         // gone quiet and they cannot see why.
                         safe->owner.engine.setInsertMonitorOverride (
                             safe->index, MonitorRule::defaultOverride);
+
+                        // And the media setting, which is the fourth instance
+                        // of the argument above and the strongest of them. A
+                        // strip left on silenced goes quiet whenever its input
+                        // is monitored, the only trace of it anywhere is a
+                        // line in one small button's tooltip, and a reset is
+                        // precisely what somebody reaches for when a take has
+                        // stopped playing and they cannot see why. Left out of
+                        // the first version of this change and found by an
+                        // audit quoting this function's own comment back at
+                        // it.
+                        safe->owner.engine.setInsertMonitorMedia (
+                            safe->index, MonitorRule::defaultMedia);
                     }
                 }
                 else if (result == 3)

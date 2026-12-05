@@ -1873,7 +1873,6 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     const double currentBpm     = bpm.load();
     const double beatsPerSample = currentBpm / 60.0 / sampleRate;
 
-
     // Read once per block, like the pan law, so that one block is clicked
     // under one signature. The tempo conversion above has no business knowing
     // about it: the signature moves bar lines and nothing else, so
@@ -2243,6 +2242,12 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 
             if (sequencing)
                 renderAudioClips (numSamples);
+
+            // After the clips have read the gates and before anything else
+            // this block, and outside the `sequencing` test on purpose: the
+            // gates have to keep travelling while the transport is stopped or
+            // they are stale the moment it starts. See advanceClipGates.
+            advanceClipGates (numSamples);
 
             // Input monitoring goes in here, so it is heard through the
             // insert's effects, but without the compensation delay the other
@@ -2915,11 +2920,17 @@ void AudioEngine::renderAudioClips (int numSamples)
     // reason: a monitoring decision has no business in a rendered file, and a
     // bounce that silenced whole tracks because a microphone was plugged in
     // would be the worst kind of playback against export divergence, since
-    // nothing about it looks wrong. One test rather than two mechanisms:
+    // nothing about it looks wrong.
+    //
     // renderOffline owns the graph for the whole of a render and the device
     // callback returns early while it does, so this flag is exactly "am I in
-    // a bounce" and cannot go stale.
-    const bool gating = ! offlineActive.load();
+    // a bounce" and cannot go stale. What it is handed to is GainRamp's
+    // gatedGain rather than used here, and that is the correction an audit
+    // forced: this used to force the ramp's TARGET to one and leave the read
+    // alone, which during a render is not the same thing at all, because
+    // nothing advances the ramp while the live mixer is paused. The whole
+    // measurement is at gatedGain.
+    const bool rendering = offlineActive.load();
 
     // The same travel every other gain in this mixer uses, from GainRamp.h.
     // No reference publishes a figure for this particular fade and the header
@@ -2927,35 +2938,17 @@ void AudioEngine::renderAudioClips (int numSamples)
     // different quantity that happens to share a number.
     const double gateStep = GainRamp::stepPerSample (sampleRate, GainRamp::levelSeconds);
 
-    // What the valueAfter reads below owe the ramps, taken once per insert
-    // after every clip has read them. Every insert and not only the ones that
-    // had a clip this block: a gate left part way through a fade on a strip
-    // whose clips have just run out would stay there, and would then be the
-    // gain the next clip on that strip started at.
-    //
-    // A lambda because there are two ways out of this function and both owe
-    // it. Nothing in it allocates: the captures are four scalars.
-    //
-    // Nothing is advanced during a bounce. The live mixer is paused for the
-    // whole of a render, so moving these would be moving the live session's
-    // state from inside an export, and the session has to be left undisturbed
-    // afterwards the way the transport position is.
-    auto advanceGates = [this, gating, gateStep, numSamples]
-    {
-        if (! gating)
-            return;
-
-        for (int i = 0; i < kNumInserts; ++i)
-            clipGateRamps[(size_t) i].advance (clipGateTarget[(size_t) i], gateStep, numSamples);
-    };
-
-    // After the gates are set up rather than at the top of the function,
-    // because an arrangement with no audio in it still owes them their travel.
+    // Nothing is advanced in here, in either direction, and that is a change
+    // from the first version of this function rather than an omission. The
+    // ramps are advanced once per block by advanceClipGates, from the device
+    // callback, whether or not anything is sequencing. Advancing them here
+    // meant they only moved while the transport was rolling, so a gate whose
+    // target had gone to zero while the transport was stopped was still wide
+    // open when somebody pressed play, and the first five milliseconds of
+    // that strip's arrangement were a tick of the previous take. An audit
+    // found it.
     if (snapshot.audio.empty())
-    {
-        advanceGates();
         return;
-    }
 
     double lo = blockBeats[0], hi = lo;
     for (int i = 1; i < numSamples; ++i)
@@ -2968,7 +2961,6 @@ void AudioEngine::renderAudioClips (int numSamples)
     for (auto& d : clipDelaySamples)
         widestClipDelay = std::max (widestClipDelay, d.load());
     lo -= widestClipDelay * beatsPerSample;
-
 
     for (const auto& clip : snapshot.audio)
     {
@@ -2985,19 +2977,17 @@ void AudioEngine::renderAudioClips (int numSamples)
 
         // Read rather than stepped, because this loop is over clips and then
         // over samples: several clips can land on one insert, and calling
-        // next() here would advance that insert's ramp once per clip. The
-        // ramps are advanced once each, after every clip has been read, at
-        // the end of this function.
+        // next() here would advance that insert's ramp once per clip.
+        //
+        // Asked per sample rather than hoisted into a "this block is not
+        // gated" flag, which the first version did. The decision is three
+        // comparisons and this loop already makes two function calls and a
+        // windowed sinc read per sample, so the saving was not measurable and
+        // the cost was a second copy of the decision beside the first. That
+        // second copy is exactly how the export fault below got in.
         const auto&  gate       = clipGateRamps[(size_t) insertIndex];
-        const double gateTarget = gating ? clipGateTarget[(size_t) insertIndex] : 1.0;
+        const double gateTarget = clipGateTarget[(size_t) insertIndex];
 
-        // The ordinary case, which is every clip on every strip that is not
-        // being monitored: the gate is open and is staying open, so the whole
-        // block skips the per sample read. Exact equality rather than a
-        // threshold, which is reachable because GainRamp's step is clamped
-        // rather than asymptotic and is the same test the ramp's own settled()
-        // makes.
-        const bool gateIdle = gate.value == 1.0 && gateTarget == 1.0;
 
         auto& dest = insertSlots[(size_t) insertIndex].buffer;
         auto* left  = dest.getWritePointer (0);
@@ -3086,7 +3076,7 @@ void AudioEngine::renderAudioClips (int numSamples)
             const float gain = clip.gain
                              * (float) compFadeGain (clip.fade, beat)
                              * (float) ClipFade::gainAt (clip.edgeFade, beat)
-                             * (float) (gateIdle ? 1.0 : gate.valueAfter (gateTarget, gateStep, i));
+                             * (float) gate.gatedGain (gateTarget, gateStep, i, rendering);
 
             const auto sample = ClipResampler::read (clipKernel, srcL, srcR, frames, frame, step);
 
@@ -3095,7 +3085,6 @@ void AudioEngine::renderAudioClips (int numSamples)
         }
     }
 
-    advanceGates();
 }
 
 void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
@@ -3454,6 +3443,38 @@ AudioEngine::MonitorView AudioEngine::monitorViewFor (int i, int numInputChannel
     back for those milliseconds and take it away again, which is a flutter
     rather than a fade.
 */
+/*  Advanced once per block, from the device callback, whether or not anything
+    is sequencing.
+
+    It used to be done at the end of renderAudioClips, which only runs while
+    the transport is moving, and that was wrong in both directions. A gate
+    whose target went to zero while the transport was stopped, which is an
+    armed strip with a microphone on it, was still wide open when somebody
+    pressed play, so the first five milliseconds of that strip's arrangement
+    were a tick of the previous take, every time. And the mirror case: a gate
+    left closed by a pass, on a strip no longer monitored, faded its
+    arrangement in over five milliseconds at the top of the next playback. An
+    audit found both.
+
+    Not called at all during a render. The live mixer is paused for the whole
+    of one, so moving these would be moving the live session's state from
+    inside an export, and the session has to be left exactly as it was
+    afterwards, the way the transport position is. What keeps a bounce
+    ungated is not this: it is GainRamp::gatedGain, which answers with the
+    gain rather than with a target, and the audit that forced that
+    distinction is recorded there.
+*/
+void AudioEngine::advanceClipGates (int numSamples) noexcept
+{
+    if (numSamples <= 0)
+        return;
+
+    const double step = GainRamp::stepPerSample (sampleRate, GainRamp::levelSeconds);
+
+    for (int i = 0; i < kNumInserts; ++i)
+        clipGateRamps[(size_t) i].advance (clipGateTarget[(size_t) i], step, numSamples);
+}
+
 void AudioEngine::updateClipGateTargets (int numInputChannels) noexcept
 {
     const auto mode = monitorMode.load();
