@@ -360,11 +360,15 @@ monitor override on 12-04 and tonight's arrangement gate. The 12-04 run also
 deferred, so this is the second deferral in a row on the same span, which is
 worth saying plainly rather than letting it sit.
 
-**The merged tree had not built on any platform.** The rule for merging is the
-tests plus two of three platforms, which the branch had: tests, Windows and
-Linux green, macOS still going. The rule for releasing is all three on the tree
-that would ship, and twenty five minutes after the merge the merged tree's run
-had not reported a single job.
+**macOS had not finished building the merged tree**, which is the same thing
+that held the 12-02 release. The rule for merging is the tests plus two of three
+platforms, which the branch had: tests, Windows and Linux green, macOS still
+going. The rule for releasing is all three on the tree that would ship. Twenty
+five minutes after the merge that run had reported nothing at all, which is what
+the first version of this paragraph said; by the time the entry was pushed the
+merged tree had tests, Linux and Windows green and macOS still in progress, so
+the paragraph is corrected rather than left standing. The merge rule was met on
+the merged tree and the release rule was not.
 
 **And a second session is live in this same corner right now.** A branch
 `fix/gate-prose-corrections` was pushed at 10:05, three minutes after the merge,
