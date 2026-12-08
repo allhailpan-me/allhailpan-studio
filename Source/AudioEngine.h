@@ -1430,7 +1430,8 @@ private:
     // Latched at one rather than ramped from zero, because a freshly opened
     // device must not fade the arrangement in: the ramp's own argument for
     // latch is that the first block of a render or a device change is not a
-    // gain change at all, and the first block of playback is the same moment.
+    // gain change at all, and the first block of playback is the same moment,
+    // which is what clipGatesNeedLatch below is for.
     //
     // The target is computed once per block by updateClipGateTargets, before
     // renderAudioClips reads it, because that loop runs over clips and then
@@ -1446,6 +1447,28 @@ private:
         = [] { std::array<GainRamp::Ramp, kNumInserts> a; for (auto& r : a) r.value = 1.0; return a; }();
     std::array<double, kNumInserts> clipGateTarget
         = [] { std::array<double, kNumInserts> a; a.fill (1.0); return a; }();
+
+    // Set on the start of playback edge and consumed inside the graph lock,
+    // after that block's targets have been computed.
+    //
+    // Nothing reads these gates while the transport is stopped, because
+    // renderAudioClips sits behind the `sequencing` test, but advanceClipGates
+    // keeps them travelling anyway. So under Rule::tapeMachine an armed,
+    // monitored strip's gate is sitting at silence when somebody presses play
+    // and its target for that block is unity, and slewed from there the first
+    // five milliseconds of the arrangement fade in: a downbeat at sample zero
+    // loses its attack, every time the transport starts. An audit found it,
+    // after the change that made these travel while stopped introduced it.
+    //
+    // A flag rather than the edge being acted on where it is found, for two
+    // reasons. The targets it has to latch to are computed further down, and
+    // latching to the ones left standing by a stopped transport latches the
+    // opposite answer under exactly that rule. And it is sticky, so a block
+    // the graph lock was not available for defers the latch to the first
+    // block that really reads the clips rather than dropping it.
+    //
+    // Audio thread only, like the ramps it is about.
+    bool clipGatesNeedLatch = false;
 
     // What one insert is doing about recording and monitoring, gathered from
     // the atomics the decision needs. One function rather than the same six

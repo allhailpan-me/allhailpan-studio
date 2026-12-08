@@ -1434,6 +1434,109 @@ static void checkABounceIsNeverGated()
     }
 }
 
+/*  A LATCHED GATE DOES NOT MOVE, which is what makes the engine's start of
+    playback latch a remedy rather than a shorter fade.
+
+    The clip gates travel while the transport is stopped, so under
+    `Rule::tapeMachine` an armed, monitored strip's gate is sitting at silence
+    when somebody presses play and its target for that block is unity.
+    `MonitorRuleTest` is what pins that cell. This is the other half of it:
+    what the gate does with such a block, read rather than argued.
+
+    The artifact is measured here rather than asserted, so the figure in the
+    notes comes from something that still runs, and the latched case is
+    asserted exactly rather than closely. Exactness is the claim that matters:
+    a latch that left the gate a thousandth short of unity would still put a
+    fade on the front of the arrangement, just a shorter one, and the whole
+    point of the clamp in `valueAfter` is that arrival is exact rather than
+    asymptotic.
+
+    The contrast is in here on purpose. A check that a latched ramp sits on its
+    target proves nothing on its own, because a ramp that arrived in one sample
+    would satisfy it too, which is the trap `checkSteadiness` already names.
+*/
+static void checkALatchedGateDoesNotMove()
+{
+    const double step = GainRamp::stepPerSample (48000.0, GainRamp::levelSeconds);
+
+    // The artifact, measured: a gate left at silence by a stopped transport,
+    // read from the first sample of playback with its target at unity.
+    {
+        GainRamp::Ramp slewed; slewed.value = 0.0;
+
+        double sum = 0.0;
+        int    below = 0;
+
+        for (int n = 0; n < 8192; ++n)
+        {
+            const double g = slewed.gatedGain (1.0, step, n, false);
+
+            if (n < 128)
+                sum += g;
+
+            if (g < 1.0)
+                ++below;
+        }
+
+        const double mean = sum / 128.0;
+
+        std::printf ("  unlatched, the arrangement arrives over %d samples "
+                     "(%.2f ms at 48 kHz) and the first 128 average %.3f, "
+                     "which is %.1f dB down\n",
+                     below, 1000.0 * (double) below / 48000.0, mean,
+                     20.0 * std::log10 (mean));
+
+        check (below > 0 && mean < 0.9,
+               "the unlatched gate must really fade, or the latch below is "
+               "being credited with nothing");
+    }
+
+    // Latched, at both ends of the travel, over a whole block rather than at
+    // its first sample: a gate that moved later in the block would put the
+    // fade a few milliseconds further in rather than remove it.
+    for (double target : { 0.0, 1.0 })
+        for (double from : { 0.0, 0.25, 1.0 })
+        {
+            GainRamp::Ramp gate; gate.value = from;
+            gate.latch (target);
+
+            for (int n = 0; n < 4096; ++n)
+                if (gate.gatedGain (target, step, n, false) != target)
+                {
+                    check (false, "a latched gate moved at sample "
+                               + std::to_string (n) + " of a block, from "
+                               + std::to_string (from) + " to "
+                               + std::to_string (target));
+                    break;
+                }
+        }
+
+    // And over generated values, because the two the gate really takes are not
+    // what makes this a property: `latch` is general, and the next thing to
+    // reach for it will not be a gate.
+    std::mt19937 rng (0x5C3Du);
+    std::uniform_real_distribution<double> level (0.0, 1.0);
+    std::uniform_int_distribution<int>     offsetDist (0, 4095);
+    std::uniform_int_distribution<int>     multiple (0, 32);
+
+    for (int trial = 0; trial < 50000; ++trial)
+    {
+        GainRamp::Ramp gate; gate.value = level (rng);
+
+        const double target = level (rng);
+
+        // A multiple of zero is in range deliberately: a step of nothing is
+        // the device that has not been told its rate yet, and a latch has to
+        // hold there too.
+        gate.latch (target);
+
+        check (gate.gatedGain (target, step * (double) multiple (rng),
+                               offsetDist (rng), false) == target,
+               "a latched ramp must read back exactly its target, at target "
+                   + std::to_string (target));
+    }
+}
+
 static void checkRandomGestures()
 {
     std::mt19937 rng (0x9A1Du);
@@ -1545,6 +1648,9 @@ int main()
 
     std::printf (" a bounce is never gated\n");
     checkABounceIsNeverGated();
+
+    std::printf (" a latched gate does not move\n");
+    checkALatchedGateDoesNotMove();
 
     std::printf (" generated gestures\n");
     checkRandomGestures();

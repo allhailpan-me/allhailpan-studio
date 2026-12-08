@@ -1993,6 +1993,20 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         .panicking = false,          // read inside scheduleMidi, from the atomic
     };
 
+    // The start of playback is not a gain change. Whatever the clip gates are
+    // holding, the arrangement was silent a sample ago, because clips are only
+    // read while `sequencing`, so there is nothing for a gate to fade from and
+    // a fade is all a slew can produce. Put where they are going instead,
+    // which is the argument GainRamp.h makes for latch and the one Ardour
+    // makes at amp.cc:409-428 when it reseeds a gain because the transport is
+    // not where it expected to be.
+    //
+    // Read before wasRunning is overwritten, and acted on inside the graph
+    // lock below rather than here, after updateClipGateTargets: the reason for
+    // both is at clipGatesNeedLatch.
+    if (isRunning && ! wasRunning)
+        clipGatesNeedLatch = true;
+
     wasRunning = isRunning;
 
     // ---- audio recording tap ----
@@ -2239,6 +2253,21 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             // the same gatherer, so the arrangement is gated exactly when the
             // input is heard.
             updateClipGateTargets (numInputChannels);
+
+            // The first block of playback, latched rather than slewed, for the
+            // reason at clipGatesNeedLatch. After the targets rather than
+            // before them, because the answer standing from a stopped
+            // transport is the opposite one under Rule::tapeMachine, which is
+            // the cell this exists for. And here rather than in
+            // latchGainRamps, which renderOffline also calls: a latch in there
+            // would move live state from inside an export.
+            if (clipGatesNeedLatch)
+            {
+                for (int i = 0; i < kNumInserts; ++i)
+                    clipGateRamps[(size_t) i].latch (clipGateTarget[(size_t) i]);
+
+                clipGatesNeedLatch = false;
+            }
 
             if (sequencing)
                 renderAudioClips (numSamples);

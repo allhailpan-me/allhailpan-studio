@@ -1604,6 +1604,87 @@ void theMediaNames()
     }
 }
 
+/** Which cells of the table the start of playback moves the gate in, which is
+    what the engine's start of playback latch exists for.
+
+    The gate holds its state across blocks, because it is a slew rate rather
+    than a ramp across the buffer, and `GainRamp.h`'s argument for `latch` is
+    that a discontinuity has to be put where it is going or the discontinuity
+    becomes a fade. Pressing play is such a moment in these cells and in no
+    others, so this enumerates the whole space and asserts which ones they are.
+
+    It pins the specification rather than the engine. Nothing here can see
+    whether the engine latches: that is one line at one call site with its
+    reason beside it. What it can see is whether the latch is still needed and
+    still needed in the same place, so that a later change which made a second
+    rule read the transport cannot quietly leave the engine answering for a
+    case nobody thought about.
+
+    The symptom is small and exact. Under `Rule::tapeMachine` an armed,
+    monitored strip hears its input while the transport is stopped, so its
+    arrangement is gated shut; press play, the input goes away and the
+    arrangement comes back. Slewed over five milliseconds instead of latched,
+    the first 128 samples of it average a fifth of their level and a downbeat
+    sitting at sample zero loses its attack. `GainRampTest` measures that.
+*/
+void theTransportEdgeMovesTheGate()
+{
+    std::printf ("Which cells the start of playback moves the gate in\n");
+
+    int flipping = 0, examined = 0;
+
+    for (const auto& s : everyStateWithOverride())
+    {
+        // Each cell is counted once, from its stopped side, so `flipping` is a
+        // count of cells rather than of the two directions through each.
+        if (s.rolling)
+            continue;
+
+        State rolling = s;
+        rolling.rolling = true;
+
+        for (auto media : allMedia)
+        {
+            ++examined;
+
+            const bool stopped = s.playback (media);
+            const bool moving  = rolling.playback (media);
+
+            if (stopped == moving)
+                continue;
+
+            ++flipping;
+
+            // The cell, named rather than only counted. Anything else arriving
+            // here is a new case for that one engine line to answer for.
+            check (media == Media::silenced,
+                   "the default media setting must not depend on the "
+                   "transport: " + s.text());
+            check (s.rule == Rule::tapeMachine,
+                   "only the tape machine rule may read the transport: " + s.text());
+            check (s.choice == Choice::armed && s.hasInput
+                       && s.capture == Capture::armed
+                       && s.overrideChoice == Override::automatic,
+                   "an unexpected cell moves when the transport starts: " + s.text());
+
+            // And the direction, which is the whole of why this needs a latch
+            // rather than a shorter slew: the gate is shut while stopped and
+            // open once rolling, so what a slew produces is a fade in on the
+            // front of the arrangement rather than a fade out after it.
+            check (! stopped && moving,
+                   "the gate must open when the transport starts, not close: "
+                       + s.text());
+        }
+    }
+
+    check (flipping == 1,
+           "exactly one cell moves when the transport starts, and this found "
+               + std::to_string (flipping));
+
+    std::printf ("  %d of %d cells move: armed, tape machine, silenced, with a "
+                 "take not yet running\n", flipping, examined);
+}
+
 void itIsAFunction()
 {
     std::printf ("The decision depends on its arguments and nothing else\n");
@@ -1651,6 +1732,7 @@ int main()
     theGateIsAStrictSwitch();
     theDefaultChangesNothing();
     theTapeMachinePhases();
+    theTransportEdgeMovesTheGate();
     theOverrideReachesTheGate();
     whatTheMediaStores();
     aBadMediaCastIsHeard();
