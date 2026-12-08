@@ -172,9 +172,17 @@ struct AutoCurvePoint
 // limit.
 inline constexpr double kMinAutoBendBias = 1.0 / 32.0;
 
-// Far more points than a drawn gesture needs: this is one every sixteenth for
-// sixty four bars. The cap exists so that a damaged or hostile project file
-// cannot hand the audio thread a list of any length it likes.
+// Far more points than a drawn gesture needs: in four four that is one every
+// sixteenth for two hundred and fifty six bars, since a bar holds sixteen of
+// them. The figure here read sixty four bars, which is the same arithmetic
+// with a factor of four missing. The cap exists so that a damaged or hostile
+// project file cannot hand the audio thread a list of any length it likes.
+//
+// Applied after the sort, not before, so what survives is the earliest four
+// thousand beats rather than whichever four thousand the file happened to
+// store first. Capping first takes the gaps out of the middle of a curve whose
+// points are not in order; capping after drops its tail, which is what the
+// span a curve covers is supposed to mean.
 inline constexpr size_t kMaxAutoCurvePoints = 4096;
 
 /** The bias parameter a bend amount asks for, in (0, 1). Half is a straight
@@ -182,7 +190,17 @@ inline constexpr size_t kMaxAutoCurvePoints = 4096;
     and the two must not be able to disagree. */
 inline double autoBendBias (double bend) noexcept
 {
-    if (! std::isfinite (bend))
+    // A NaN only. An infinity is not the same question and used to be given
+    // the same answer: this guard tested finiteness, so a bend of 1e300
+    // clamped to full travel and a bend of infinity came back as a straight
+    // line, which is the mildest shape there is rather than the steepest. A
+    // control whose direction reverses at one value is worse than one that
+    // refuses that value, and the clamp below already answers an infinity the
+    // way it answers every other number past the end of the travel.
+    //
+    // A NaN keeps the straight line because it has no direction to take, and
+    // that is what makes it the neutral answer rather than an arbitrary one.
+    if (std::isnan (bend))
         return 0.5;
 
     // (1 - bend) / 2 maps bend -> a and so -bend -> 1 - a, which is what makes
@@ -264,11 +282,30 @@ inline double autoCurveValueAt (const std::vector<AutoCurvePoint>& points,
     if (points.empty())
         return fallback;
 
-    if (! std::isfinite (beat))
+    // A NaN only, and the reason is the whole of why this guard exists: every
+    // comparison against a NaN is false, so it would reach the search below,
+    // whose predicate would be false for every point, and the iterator one
+    // past the end would be dereferenced. There is no right answer for a beat
+    // that is not a number, so it reads the first point and says so.
+    //
+    // This tested finiteness until an infinity was asked for. An infinity is a
+    // different question with an answer already written down two lines below:
+    // the curve holds flat outside the span it covers, so a beat infinitely
+    // late is the last point's value, which is what every finite beat up to
+    // 1e300 already read. Lumped in here it read the FIRST point instead, so
+    // the curve had a discontinuity at infinity against its own documented
+    // rule. Infinities now take the ordinary route and the clamps catch them.
+    if (std::isnan (beat))
         return points.front().value;
 
-    // Checked before the front, so that a curve whose points all share one
-    // beat reads as the last of them rather than the first.
+    // The order of these two is not what makes a stack of points on one beat
+    // read as the last of them, whatever an earlier version of this comment
+    // claimed. For any list normalisation produces the front beat is at or
+    // before the back beat, so the two tests are disjoint and swapping them
+    // changes nothing: measured at 0 disagreements over 1019580 readings of
+    // 60000 random sorted curves. What does decide it is the `>=` here, which
+    // is why a beat exactly on the last point does not reach the search, and
+    // `upper_bound` rather than `lower_bound` further down.
     if (beat >= points.back().beat)
         return points.back().value;
     if (beat < points.front().beat)
@@ -285,9 +322,13 @@ inline double autoCurveValueAt (const std::vector<AutoCurvePoint>& points,
     if (! (span > 0.0))
         return hi->value;   // unreachable with a sorted list; cheap insurance against one that is not
 
-    // t is strictly inside (0, 1) here, because beat is strictly between the
-    // two beats, but the shape function is exact at both ends anyway, so a
-    // point lands on its own value whatever rounding does to this division.
+    // t is in [0, 1) here, not strictly inside it: upper_bound puts the beat
+    // at or after lo and strictly before hi, so a beat landing exactly on a
+    // middle point gives a t of exactly zero. An earlier version of this
+    // comment said strictly inside, which would have made the next clause
+    // unnecessary, and the next clause is the one that matters: the shape
+    // function is exact at both ends, so a point lands on its own value
+    // whatever rounding does to this division.
     const double t = (beat - lo->beat) / span;
     return lo->value + (hi->value - lo->value) * autoCurveShape (t, lo->bend);
 }

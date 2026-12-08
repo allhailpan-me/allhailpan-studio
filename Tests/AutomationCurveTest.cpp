@@ -23,6 +23,19 @@
 //   continuous no step anywhere except where two points share a beat
 //   clamped    before the first point and after the last, the curve holds
 //   stable     normalising sorts, clamps, and drops nothing it should keep
+//   bent       the curve actually uses the bend, in the drawn direction and
+//              by the drawn amount
+//   defended   a beat, a value or a bend that is not a number is contained,
+//              and is contained at a pinned value rather than merely finitely
+//
+// The last two were added after mutation testing, and the first of them is
+// worth a word because its absence was not obvious. Every property above it is
+// satisfied by a straight line. So the shape function could be swept at twenty
+// thousand positions for nine bends, the point list could be swept over twelve
+// hundred random curves, and the lookup could still have stopped calling the
+// shape function altogether: a bend that did nothing, or did the opposite of
+// what was drawn, passed all of it. Research/automation-curve-mutations.py
+// keeps those two mutations, 23 and 24, so they cannot come back.
 // ---------------------------------------------------------------------------
 
 #include "AutomationCurve.h"
@@ -30,8 +43,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
+#include <vector>
 
 static int failures = 0;
 
@@ -135,6 +150,47 @@ static void testShape()
     // parameter write. A project file is not to be trusted this far.
     checkClose (autoCurveShape (std::nan (""), 0.0), 0.0, 0.0, "a NaN position is not contained");
     check (std::isfinite (autoCurveShape (0.5, std::nan (""))), "a NaN bend is not contained");
+
+    // And which defined value: a straight line. Asserting only that it is
+    // finite accepted a NaN bend read as full travel, which is the steepest
+    // shape there is rather than the mildest, so a damaged file would have
+    // loaded as a set of holds and steps where it should load as plain ramps.
+    checkClose (autoBendBias (std::nan ("")), 0.5, 0.0, "a NaN bend is not a straight line");
+    for (int i = 0; i <= 500; ++i)
+    {
+        const double t = i / 500.0;
+        checkClose (autoCurveShape (t, std::nan ("")), t, 1.0e-15,
+                    "a NaN bend does not behave as no bend");
+    }
+
+    // An infinite bend is a different question from a NaN one and must not get
+    // the same answer. A NaN has no direction, so a straight line is the
+    // neutral reading of it. An infinity does have a direction, and every
+    // finite bend approaching it clamps to full travel, so answering it with a
+    // straight line puts a reversal in the middle of the control: a bend of
+    // 1e300 was the steepest shape available and a bend of infinity was the
+    // mildest. Checked by walking out towards it rather than at infinity
+    // alone, because the fault was a discontinuity rather than a wrong value.
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double wild : { 1.0, 2.0, 1.0e9, 1.0e300, inf })
+    {
+        checkClose (autoBendBias (wild), kMinAutoBendBias, 0.0,
+                    "a bend past full travel is not full travel, at " + std::to_string (wild));
+        checkClose (autoBendBias (-wild), 1.0 - kMinAutoBendBias, 0.0,
+                    "a bend past full travel the other way is not full travel, at "
+                        + std::to_string (-wild));
+    }
+
+    // And the bias never turns back on itself anywhere, which is the property
+    // the reversal above broke. Walked over the whole travel and past both
+    // ends, with the infinities as the last step either side.
+    double previousBias = 2.0;
+    for (double bend : { -inf, -1.0e300, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 1.0e300, inf })
+    {
+        const double bias = autoBendBias (bend);
+        check (bias <= previousBias, "the bias reverses direction at bend " + std::to_string (bend));
+        previousBias = bias;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +366,209 @@ static void testHandPicked()
                     "a bend moved a flat segment");
 }
 
+// ---------------------------------------------------------------------------
+// That the curve actually uses the bend, which is the gap mutation testing
+// found and the reason this section exists.
+//
+// Everything above this point checks the shape function on its own, at twenty
+// thousand positions for each of nine bends, and the point list on its own,
+// over twelve hundred randomly generated curves. Neither of those notices if
+// the lookup stops calling the shape function. Replacing
+// `autoCurveShape (t, lo->bend)` with a plain `t`, or negating its argument,
+// passed the whole suite: the bend did nothing, or did the opposite of what
+// was drawn, and every property asserted over a point list, exact at its
+// points, bounded by its segment, monotonic within it, continuous at the
+// joins, in range, is satisfied by a straight line.
+//
+// So these checks are about the join between the two halves, and they are
+// written against the closed form the header documents rather than against
+// another evaluation of the same expression. A check that reimplements the
+// code it is checking demonstrates nothing.
+
+static void theBendShapesTheSegment()
+{
+    std::printf ("the bend reaching the curve\n");
+
+    // One segment, long enough that the midpoint beat is exact in binary and
+    // nothing here is about rounding.
+    const double b0 = 0.0, b1 = 8.0, mid = 4.0;
+
+    // Both directions of travel, because a bend holding back on a rise and a
+    // bend holding back on a fall are the same claim about position and
+    // opposite claims about value, and getting that round the wrong way is
+    // what inverting the argument looks like.
+    struct Segment { double from, to; const char* what; };
+    const Segment segments[] = { { 0.1, 0.9, "a rise" }, { 0.9, 0.1, "a fall" } };
+
+    for (auto seg : segments)
+    {
+        const std::string w = seg.what;
+        const double rise = seg.to - seg.from;
+
+        // The documented limit, read through the curve rather than through the
+        // shape function. At full bend the midpoint of a segment has travelled
+        // a thirty-second of the way, so a curve drawn from 0.1 to 0.9 with a
+        // full positive bend is at 0.125 half way along it. This single number
+        // pins the direction and the amount at once, and it is the header's
+        // own documented figure rather than an evaluation of the formula.
+        std::vector<AutoCurvePoint> hard { { b0, seg.from, 1.0 }, { b1, seg.to, 0.0 } };
+        checkClose (autoCurveValueAt (hard, mid), seg.from + rise / 32.0, 1.0e-12,
+                    w + ": a full bend does not hold the segment back by the documented amount");
+
+        std::vector<AutoCurvePoint> hardOther { { b0, seg.from, -1.0 }, { b1, seg.to, 0.0 } };
+        checkClose (autoCurveValueAt (hardOther, mid), seg.from + rise * 31.0 / 32.0, 1.0e-12,
+                    w + ": a full bend the other way does not run ahead by the documented amount");
+
+        // No bend is the straight line, exactly, through the curve as well as
+        // through the shape function.
+        std::vector<AutoCurvePoint> straight { { b0, seg.from, 0.0 }, { b1, seg.to, 0.0 } };
+        for (int i = 0; i <= 800; ++i)
+        {
+            const double beat = b0 + (b1 - b0) * i / 800.0;
+            checkClose (autoCurveValueAt (straight, beat),
+                        seg.from + rise * (beat - b0) / (b1 - b0), 1.0e-12,
+                        w + ": an unbent segment is not a straight line");
+        }
+
+        // Which side of the straight line a bend puts the curve, at every
+        // position inside the segment rather than only at its midpoint. A
+        // positive bend holds the value near the point it is leaving, so it is
+        // behind the line all the way along; negative is ahead of it all the
+        // way. Strict, because a bend that changed nothing would sit exactly
+        // on the line and that is what "the bend is never applied" looks like.
+        for (double bend : { 0.25, 0.5, 0.75, 1.0 })
+        {
+            std::vector<AutoCurvePoint> held  { { b0, seg.from, bend }, { b1, seg.to, 0.0 } };
+            std::vector<AutoCurvePoint> ahead { { b0, seg.from, -bend }, { b1, seg.to, 0.0 } };
+
+            for (int i = 1; i < 400; ++i)
+            {
+                const double beat  = b0 + (b1 - b0) * i / 400.0;
+                const double line  = seg.from + rise * (beat - b0) / (b1 - b0);
+                const double onward = (beat - b0) / (b1 - b0);   // the position, which is what is warped
+
+                // Said as a position rather than as a value, so that the rise
+                // and the fall are one claim instead of two with the
+                // inequality flipped between them.
+                const double heldPosition  = (autoCurveValueAt (held, beat)  - seg.from) / rise;
+                const double aheadPosition = (autoCurveValueAt (ahead, beat) - seg.from) / rise;
+
+                check (heldPosition < onward,
+                       w + ": a positive bend did not hold the curve back at beat " + std::to_string (beat));
+                check (aheadPosition > onward,
+                       w + ": a negative bend did not run the curve ahead at beat " + std::to_string (beat));
+
+                // And the two are mirror images of each other about the line,
+                // measured as positions, which is the property the header
+                // claims for equal and opposite bends.
+                checkClose (autoCurveShape (heldPosition, -bend), onward, 1.0e-9,
+                            w + ": equal and opposite bends are not mirror images through the curve");
+                (void) line;
+            }
+        }
+
+        // More bend holds it back further, so the control has a direction
+        // rather than merely an effect. A bend that is ignored gives the same
+        // reading for every amount, and a bend applied inverted gives them in
+        // the opposite order; both are mutations that survived without this.
+        double previous = 2.0;   // positions are at most one
+        for (double bend : { -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0 })
+        {
+            std::vector<AutoCurvePoint> pts { { b0, seg.from, bend }, { b1, seg.to, 0.0 } };
+            const double position = (autoCurveValueAt (pts, mid) - seg.from) / rise;
+
+            check (position < previous,
+                   w + ": turning the bend up did not hold the curve back further, at bend "
+                       + std::to_string (bend));
+            previous = position;
+        }
+    }
+
+    // The bend belongs to the segment it leaves, not to the whole curve. With
+    // three points and a bend on the first only, the second segment has to be
+    // straight: a bend read from the wrong point, or applied to every segment,
+    // shows up here and nowhere else.
+    std::vector<AutoCurvePoint> two { { 0.0, 0.0, 1.0 }, { 8.0, 0.5, 0.0 }, { 16.0, 1.0, 0.0 } };
+    checkClose (autoCurveValueAt (two, 4.0), 0.5 / 32.0, 1.0e-12,
+                "the first segment is not shaped by its own bend");
+    checkClose (autoCurveValueAt (two, 12.0), 0.75, 1.0e-12,
+                "the second segment was shaped by the first point's bend");
+}
+
+// ---------------------------------------------------------------------------
+// A beat that is not a number.
+//
+// The finite guard at the top of the lookup is the only thing in front of a
+// dereference of end(): with it removed, every comparison against a NaN is
+// false, so upper_bound's predicate is false for every point, it returns
+// end(), and hi->beat reads past the vector. Address sanitizer says so at once
+// once something asks, and until this was written nothing asked.
+//
+// Reachability is a separate question from whether the guard is held. The play
+// head advances by bpm / 60 / sampleRate, which is a NaN only if a device
+// reports a zero sample rate while the tempo is also zero, so this is probably
+// not reachable today. What makes it worth pinning is that nothing upstream
+// filters it either: AudioEngine::applyCurve is guarded by
+// `beat < curve.start || beat >= curve.end`, and both of those are false for a
+// NaN, so a non-finite play head is handed straight to this lookup.
+
+static void aBeatThatIsNotANumber()
+{
+    std::printf ("a beat that is not a number\n");
+
+    const double nan = std::nan ("");
+    const double inf = std::numeric_limits<double>::infinity();
+
+    std::vector<std::vector<AutoCurvePoint>> curves {
+        { { 4.0, 0.7, 0.0 } },                                              // one point
+        { { 0.0, 0.2, 0.8 }, { 8.0, 0.9, -0.8 } },                          // one segment, bent
+        { { 0.0, 0.1, 0.0 }, { 4.0, 0.8, 0.0 }, { 4.0, 0.3, 0.0 }, { 9.0, 0.6, 0.0 } },  // a step
+        { { 2.0, 0.4, 0.0 }, { 2.0, 0.5, 0.0 }, { 2.0, 0.6, 0.0 } },        // no span at all
+    };
+
+    for (size_t c = 0; c < curves.size(); ++c)
+    {
+        auto points = curves[c];
+        normaliseAutoCurve (points);
+        const std::string label = "curve " + std::to_string (c);
+
+        // Documented answer: the first point's value. A defined value matters
+        // more than which one, since the alternative is a read past the end
+        // of the list on the audio thread, but it is pinned so that changing
+        // it has to be a decision.
+        checkClose (autoCurveValueAt (points, nan), points.front().value, 0.0,
+                    label + ": a NaN beat does not read the first point");
+
+        // An infinity is a different question and must not get the same answer.
+        // A curve holds flat outside the span it covers, so a beat infinitely
+        // late is the last point's value: that is what every finite beat out
+        // to 1e300 already read, and reading the first point instead put a
+        // discontinuity at infinity into the one function in this header whose
+        // whole job is to hold flat out there. Walked out towards it for that
+        // reason rather than asserted at infinity alone.
+        for (double away : { 1.0, 1.0e6, 1.0e300, inf })
+        {
+            checkClose (autoCurveValueAt (points, points.back().beat + away), points.back().value, 0.0,
+                        label + ": a beat far ahead does not read the last point, "
+                            + std::to_string (away) + " past the end");
+            checkClose (autoCurveValueAt (points, points.front().beat - away), points.front().value, 0.0,
+                        label + ": a beat far behind does not read the first point, "
+                            + std::to_string (away) + " before the start");
+        }
+
+        // And whatever comes back is usable: a NaN reaching a parameter write
+        // would be a plugin handed a value it is entitled to do anything with.
+        check (std::isfinite (autoCurveValueAt (points, nan)), label + ": a NaN beat came back as a NaN");
+        check (std::isfinite (autoControlValue (AutoTargetKind::insertPan,
+                                                autoCurveValueAt (points, nan))),
+               label + ": a NaN beat reached a control as a NaN");
+    }
+
+    // An empty curve reads its fallback whatever the beat is, including a beat
+    // that is not a number, because the empty test comes first.
+    checkClose (autoCurveValueAt ({}, nan, 0.42), 0.42, 0.0, "an empty curve at a NaN beat lost its fallback");
+}
+
 static void testSharedBeats()
 {
     std::printf ("points sharing a beat\n");
@@ -425,6 +684,39 @@ static void testNormalise()
         many.push_back ({ (double) i, 0.5, 0.0 });
     normaliseAutoCurve (many);
     check (many.size() == kMaxAutoCurvePoints, "the point cap was not applied");
+
+    // Which four thousand are kept, and that is not the same check. The list
+    // above arrives already in beat order, so it cannot tell a cap applied
+    // after the sort from one applied before it: both leave four thousand
+    // points in ascending order. Shuffled, the difference is the whole curve.
+    // Capping first keeps four thousand points chosen by whatever order the
+    // file happened to store them in, which takes the gaps out of the middle
+    // of the curve; capping after the sort drops the tail, which is what the
+    // span the curve covers is supposed to mean.
+    std::vector<AutoCurvePoint> backwards;
+    for (size_t i = kMaxAutoCurvePoints + 500; i > 0; --i)
+        backwards.push_back ({ (double) (i - 1), 0.5 + 0.0001 * (double) (i % 3), 0.0 });
+    normaliseAutoCurve (backwards);
+    check (backwards.size() == kMaxAutoCurvePoints, "the point cap was not applied to a reversed list");
+    checkClose (autoCurveLastBeat (backwards), (double) (kMaxAutoCurvePoints - 1), 0.0,
+                "the cap kept points chosen by file order rather than the earliest beats");
+    for (size_t i = 0; i < backwards.size(); ++i)
+        if (backwards[i].beat != (double) i)
+        {
+            fail ("the cap did not keep the earliest beats, at index " + std::to_string (i));
+            break;
+        }
+
+    // Interleaved rather than merely reversed, which is what a hand edited or
+    // partly re-sorted file looks like: the surviving beats must still be the
+    // lowest ones present rather than every other one.
+    std::vector<AutoCurvePoint> woven;
+    for (size_t i = 0; i < kMaxAutoCurvePoints + 500; ++i)
+        woven.push_back ({ (double) ((i * 7919) % (kMaxAutoCurvePoints + 500)), 0.5, 0.0 });
+    normaliseAutoCurve (woven);
+    check (woven.size() == kMaxAutoCurvePoints, "the point cap was not applied to a woven list");
+    checkClose (autoCurveLastBeat (woven), (double) (kMaxAutoCurvePoints - 1), 0.0,
+                "the cap on a woven list did not keep the earliest beats");
 
     // Normalising twice is the same as once, which is what lets every edit
     // path call it without having to know whether somebody already did.
@@ -553,6 +845,29 @@ static void testControlRanges()
 
         check (std::isfinite (autoControlValue (kind, std::nan (""))),
                k + ": a NaN reading was not contained");
+
+        // Which value a NaN reading becomes, not merely that it is finite.
+        // Pointing it at the top of the travel instead of the bottom passed
+        // the finiteness check, and on a fader that is a strip jumping to
+        // +10 dB rather than to silence.
+        checkClose ((double) autoControlValue (kind, std::nan ("")),
+                    (double) autoControlValue (kind, 0.0), 0.0,
+                    k + ": a NaN reading does not land at the bottom of the travel");
+
+        // A reading out of range going in, which the inverse direction was
+        // already checked for and this one was not. The clamp here is what
+        // stands between a curve value that should not exist and a control
+        // write, and an insert's pan is the case that shows it: twice a
+        // reading of two, less one, is three.
+        for (double wild : { -5.0, -1.0e9, 1.5, 2.0, 1.0e9 })
+        {
+            const double out = (double) autoControlValue (kind, wild);
+            const double low = (double) autoControlValue (kind, 0.0);
+            const double high = (double) autoControlValue (kind, 1.0);
+            check (out >= std::min (low, high) && out <= std::max (low, high),
+                   k + ": an out of range reading left the control's travel ("
+                       + std::to_string (out) + " from " + std::to_string (wild) + ")");
+        }
         checkClose (autoCurveValueFor (kind, std::nan ("")), 0.0, 0.0,
                     k + ": a NaN control value was not contained");
     }
@@ -621,6 +936,8 @@ int main()
     std::printf ("automation curve\n");
     testShape();
     testHandPicked();
+    theBendShapesTheSegment();
+    aBeatThatIsNotANumber();
     testSharedBeats();
     testNormalise();
     testFarOut();
