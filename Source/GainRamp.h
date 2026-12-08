@@ -292,11 +292,18 @@ namespace GainRamp
             run, and no rate is quoted here on purpose. An audit found the
             first version of this comment giving a rate of one sample in 260
             over 102 million samples, when the committed check sweeps three
-            and a half million and reports roughly one in seventy: both
-            figures were true of the thing that produced them and neither was
-            true of anything in the repository, which is what `CLAUDE.md`
-            asks a quoted number not to be. The check prints its own, so the
-            place to read it is a run.
+            and a half million and reports roughly one in seventy. Those
+            figures were presumably true of whatever sweep produced them and
+            neither was true of anything in the repository, which is what
+            `CLAUDE.md` asks a quoted number not to be. The check prints its
+            own, so the place to read it is a run.
+
+            "Presumably" rather than "both were true", which is what stood
+            here. An audit pointed out that asserting they were is itself an
+            unverifiable claim stated as fact, in a paragraph whose whole
+            subject is not doing that. Nobody can now say what produced 1 in
+            260: the committed sweep gives 1 in 72, a plain sweep gives 1 in
+            78, and counting the zero step samples gives 1 in 107.
 
             Two places where it is exact rather than merely close, and the
             test pins both because they are the ones the engine depends on: a

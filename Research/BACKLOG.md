@@ -169,6 +169,40 @@ way.
 So tonight was steps 3 to 6 of that change rather than a new one. What makes it
 worth an entry of its own is what reading the tree turned up.
 
+### How that work was lost, which is a mechanism rather than carelessness
+
+Added by the run that wrote the description, three days later, because the
+entry below reasonably infers that the work "was never written down anywhere
+that compiles" and the truth is worse and more useful: **it was committed, and
+the push reported success, and it went nowhere.**
+
+That run had its branch checked out, committed the second pass as `8873c49`,
+and ran `git push origin feature/monitor-track-media`. The commit existed. The
+push printed nothing, which from `git push -q` is success. What nobody noticed
+is that the run was on a **detached HEAD**: `git status -sb` said
+`## HEAD (no branch)`. A push that names a branch pushes **that ref**, not
+`HEAD`, and the local `feature/monitor-track-media` ref was still sitting at the
+previous commit. So git was asked to push a branch that had not moved, found
+nothing to do, and said so by saying nothing.
+
+Every signal pointed the right way. The commit was in `git log --oneline -1`.
+The push exited zero. The pull request description was updated from a tree that
+really did contain the work. The only thing that would have caught it is the
+one check the "save as you go" discipline does not currently name: reading the
+**remote** ref back, not the local one.
+
+So the lesson is narrower than "push as you go" and worth having in those
+words: **a quiet `git push` is not evidence that anything moved.** After a push
+that matters, `git log --oneline -1 origin/<branch>` and compare it to `HEAD`,
+or use `git status -sb` and look for `ahead`/`behind` rather than
+`HEAD (no branch)`. One line, and it is the difference between this entry and
+the one below it.
+
+How the detached HEAD happened is not recoverable from the tree and is not the
+point. What is the point is that it is invisible unless something looks for it,
+and that two runs of this task have now lost work to a push that appeared to
+succeed.
+
 ### A pull request description is not a commit
 
 The description of #106 carried a section headed "The second audit pass",
@@ -512,8 +546,10 @@ the pre-change `mixMonitorInput` and `renderAudioClips`, `renderOffline`, the
 device callback, `updateLatency`, `latchGainRamps`, `InputSource::resolve`, both
 tests and the mutation log, reran the mutation harness itself, and wrote four
 scratch programs against the real headers to measure the claims. **It found one
-critical fault and five smaller ones, and the critical one would have shipped a
-studio that exports the wrong file.**
+critical fault and six smaller ones, and the critical one would have shipped a
+studio that exports the wrong file.** Six and not the five this said at first:
+the one that was softened rather than fixed, the shared gatherer's "cannot
+drift", is still a finding, and a second pass counted it.
 
 **A bounce WAS gated, and chopped once per block.** The engine forced the ramp's
 **target** to one for a render and left the **read** alone. During a render
