@@ -349,6 +349,37 @@ a cleanup would have destroyed it. Written down rather than quietly fixed,
 because a lesson recorded and then broken within the hour is better evidence for
 the rule than the rule.
 
+### The release decision, and why it is no again
+
+**No release cut tonight, and the two reasons are the two the standing question
+at the top of this file says are the only good ones.**
+
+The last tag is **v0.11.0**, cut on 12-03, and `main` is seven commits past it
+over five days, of which two are things the owner would notice: the per insert
+monitor override on 12-04 and tonight's arrangement gate. The 12-04 run also
+deferred, so this is the second deferral in a row on the same span, which is
+worth saying plainly rather than letting it sit.
+
+**The merged tree had not built on any platform.** The rule for merging is the
+tests plus two of three platforms, which the branch had: tests, Windows and
+Linux green, macOS still going. The rule for releasing is all three on the tree
+that would ship, and twenty five minutes after the merge the merged tree's run
+had not reported a single job.
+
+**And a second session is live in this same corner right now.** A branch
+`fix/gate-prose-corrections` was pushed at 10:05, three minutes after the merge,
+carrying "Two prose corrections the audits asked for, and the mechanism that
+lost a run's work". It is based on tonight's merge, so it is additive and
+nothing conflicts, but the 12-02 entry already records that two sessions
+dispatching a release build over the same span would be worse than neither
+doing it, and four queued CI runs across three branches is what that looks like
+from the outside.
+
+The next run in this lane should check whether all three platforms came green on
+the merged tree and, if the prose branch has landed too, cut v0.12.0 rather
+than defer a third time. The notes for both user visible changes are already
+written and sitting under the v0.11.0 heading.
+
 ## 2026-12-05: hearing the old take while you punch in, and the five references that disagree about it
 
 ### What was looked at
