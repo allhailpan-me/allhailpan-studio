@@ -1121,6 +1121,32 @@ void AudioEngine::setInsertMonitorOverride (int index, MonitorRule::Override o)
     updateLatency();
 }
 
+void AudioEngine::setInsertMonitorMedia (int index, MonitorRule::Media media)
+{
+    // Insert 0 is refused rather than clamped, the way the input, the input
+    // stage and the override are: the master takes no input, so there is
+    // never a monitored input on it for an arrangement to be gated under, and
+    // a setting stored there would be one that saves, loads and does nothing.
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    insertMonitorMedia[(size_t) index].store (media);
+
+    // No graph lock and no updateLatency, which is the difference from
+    // setInsertMonitorOverride above and is deliberate rather than an
+    // omission. The compensation exemption is about whether a live input can
+    // be heard, and this setting cannot change that: MonitorRule::playbackAudible
+    // reads inputAudible and never the reverse, so nothing updateLatency asks
+    // can depend on it. CLAUDE.md names a forgotten updateLatency as the
+    // compensation fault least able to announce itself, so the reason it is
+    // absent is written here rather than left for somebody to infer.
+    //
+    // A plain store with no lock is also all the audio thread needs. It reads
+    // this once per block in updateClipGateTargets and the answer only moves
+    // a ramp target, so a change landing between two blocks is a 5 ms fade
+    // rather than a discontinuity.
+}
+
 void AudioEngine::startAudioRecording()
 {
     const auto   figures = getRecordFigures();
@@ -1967,6 +1993,31 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         .panicking = false,          // read inside scheduleMidi, from the atomic
     };
 
+    // The start of playback is not a gain change. Whatever the clip gates are
+    // holding, the arrangement was silent a sample ago, because clips are only
+    // read while `sequencing`, so there is nothing for a gate to fade from and
+    // a fade is all a slew can produce. Put where they are going instead,
+    // which is the argument GainRamp.h makes for latch and the one Ardour
+    // makes at amp.cc:409-428 when it reseeds a gain because the transport is
+    // not where it expected to be.
+    //
+    // Read before wasRunning is overwritten, and acted on inside the graph
+    // lock below rather than here, after updateClipGateTargets: the reason for
+    // both is at clipGatesNeedLatch.
+    //
+    // This is the first block after the TRANSPORT starts, which with a count
+    // in is a bar or two before the first block that reads a clip. That is
+    // still the right block to latch in, and the reason is an ordering
+    // elsewhere rather than anything here: startWithCountIn is only reached
+    // from MainComponent::toggleRecord, which calls startAudioRecording
+    // first, so every armed strip is already `recording` for the whole of the
+    // count and the targets this latches do not move between here and the
+    // punch. Said out loud because it is load bearing: a count in offered for
+    // plain playback, or recorders begun after the transport, would want the
+    // latch at the end of the count instead.
+    if (isRunning && ! wasRunning)
+        clipGatesNeedLatch = true;
+
     wasRunning = isRunning;
 
     // ---- audio recording tap ----
@@ -2206,8 +2257,37 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 }
             }
 
+            // Before the clips are rendered, because that is what reads it,
+            // and with the device's channel count because the decision asks
+            // whether each insert's input resolves against the open device.
+            // The same question mixMonitorInput asks a few lines below, from
+            // the same gatherer, so the arrangement is gated exactly when the
+            // input is heard.
+            updateClipGateTargets (numInputChannels);
+
+            // The first block of playback, latched rather than slewed, for the
+            // reason at clipGatesNeedLatch. After the targets rather than
+            // before them, because the answer standing from a stopped
+            // transport is the opposite one under Rule::tapeMachine, which is
+            // the cell this exists for. And here rather than in
+            // latchGainRamps, which renderOffline also calls: a latch in there
+            // would move live state from inside an export.
+            if (clipGatesNeedLatch)
+            {
+                for (int i = 0; i < kNumInserts; ++i)
+                    clipGateRamps[(size_t) i].latch (clipGateTarget[(size_t) i]);
+
+                clipGatesNeedLatch = false;
+            }
+
             if (sequencing)
                 renderAudioClips (numSamples);
+
+            // After the clips have read the gates and before anything else
+            // this block, and outside the `sequencing` test on purpose: the
+            // gates have to keep travelling while the transport is stopped or
+            // they are stale the moment it starts. See advanceClipGates.
+            advanceClipGates (numSamples);
 
             // Input monitoring goes in here, so it is heard through the
             // insert's effects, but without the compensation delay the other
@@ -2853,7 +2933,7 @@ void AudioEngine::applyModulation (double beat)
 
 void AudioEngine::renderAudioClips (int numSamples)
 {
-    if (snapshot.audio.empty() || numSamples <= 0)
+    if (numSamples <= 0)
         return;
 
     const double currentBpm     = bpm.load();
@@ -2865,6 +2945,50 @@ void AudioEngine::renderAudioClips (int numSamples)
     // amount is per insert, because a send can make one bus run later than
     // another.
     const double beatsPerSample = currentBpm / 60.0 / sampleRate;
+
+    // THE ARRANGEMENT'S OWN GATE, which is the other half of monitoring.
+    //
+    // An insert whose live input is being heard can have its own clips
+    // silenced underneath it, so that punching in gives the player themselves
+    // rather than themselves over the previous take. Which inserts those are
+    // was decided once by updateClipGateTargets before this function was
+    // called; MonitorRule.h has the five references, which disagree, and why
+    // the default is to hear both.
+    //
+    // A BOUNCE IS NEVER GATED, whatever monitoring is doing. This is the same
+    // rule as exportingFullyCompensated next door and it matters for the same
+    // reason: a monitoring decision has no business in a rendered file, and a
+    // bounce that silenced whole tracks because a microphone was plugged in
+    // would be the worst kind of playback against export divergence, since
+    // nothing about it looks wrong.
+    //
+    // renderOffline owns the graph for the whole of a render and the device
+    // callback returns early while it does, so this flag is exactly "am I in
+    // a bounce" and cannot go stale. What it is handed to is GainRamp's
+    // gatedGain rather than used here, and that is the correction an audit
+    // forced: this used to force the ramp's TARGET to one and leave the read
+    // alone, which during a render is not the same thing at all, because
+    // nothing advances the ramp while the live mixer is paused. The whole
+    // measurement is at gatedGain.
+    const bool rendering = offlineActive.load();
+
+    // The same travel every other gain in this mixer uses, from GainRamp.h.
+    // No reference publishes a figure for this particular fade and the header
+    // says so rather than borrowing Ardour's 5 ms time constant, which is a
+    // different quantity that happens to share a number.
+    const double gateStep = GainRamp::stepPerSample (sampleRate, GainRamp::levelSeconds);
+
+    // Nothing is advanced in here, in either direction, and that is a change
+    // from the first version of this function rather than an omission. The
+    // ramps are advanced once per block by advanceClipGates, from the device
+    // callback, whether or not anything is sequencing. Advancing them here
+    // meant they only moved while the transport was rolling, so a gate whose
+    // target had gone to zero while the transport was stopped was still wide
+    // open when somebody pressed play, and the first five milliseconds of
+    // that strip's arrangement were a tick of the previous take. An audit
+    // found it.
+    if (snapshot.audio.empty())
+        return;
 
     double lo = blockBeats[0], hi = lo;
     for (int i = 1; i < numSamples; ++i)
@@ -2890,6 +3014,20 @@ void AudioEngine::renderAudioClips (int numSamples)
 
         const int insertIndex = juce::jlimit (0, kNumInserts - 1, clip.insert);
         const double shift = clipDelaySamples[(size_t) insertIndex].load() * beatsPerSample;
+
+        // Read rather than stepped, because this loop is over clips and then
+        // over samples: several clips can land on one insert, and calling
+        // next() here would advance that insert's ramp once per clip.
+        //
+        // Asked per sample rather than hoisted into a "this block is not
+        // gated" flag, which the first version did. The decision is three
+        // comparisons and this loop already makes two function calls and a
+        // windowed sinc read per sample, so the saving was not measurable and
+        // the cost was a second copy of the decision beside the first. That
+        // second copy is exactly how the export fault below got in.
+        const auto&  gate       = clipGateRamps[(size_t) insertIndex];
+        const double gateTarget = clipGateTarget[(size_t) insertIndex];
+
 
         auto& dest = insertSlots[(size_t) insertIndex].buffer;
         auto* left  = dest.getWritePointer (0);
@@ -2977,7 +3115,8 @@ void AudioEngine::renderAudioClips (int numSamples)
             // with what was heard.
             const float gain = clip.gain
                              * (float) compFadeGain (clip.fade, beat)
-                             * (float) ClipFade::gainAt (clip.edgeFade, beat);
+                             * (float) ClipFade::gainAt (clip.edgeFade, beat)
+                             * (float) gate.gatedGain (gateTarget, gateStep, i, rendering);
 
             const auto sample = ClipResampler::read (clipKernel, srcL, srcR, frames, frame, step);
 
@@ -2985,6 +3124,7 @@ void AudioEngine::renderAudioClips (int numSamples)
             right[i] += sample.right * gain;
         }
     }
+
 }
 
 void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
@@ -3276,6 +3416,148 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     monitoring on or off mid-performance would otherwise click, and a click
     into a guitar amp simulator is loud.
 */
+AudioEngine::MonitorView AudioEngine::monitorViewFor (int i, int numInputChannels) noexcept
+{
+    const auto assignment = InputSource::assignmentFromStored (insertInput[(size_t) i].load());
+
+    // The resolved reading of "has an input" rather than the assigned one.
+    // That is the stronger of the two and it is the right one here, because
+    // what this answers is what can actually be heard this block. The graph
+    // uses the weaker reading on purpose, for the reason updateLatency gives:
+    // it may not depend on whether a device with inputs happens to be open.
+    const auto pick = assignment.assigned
+                        ? InputSource::resolve (assignment.choice, numInputChannels)
+                        : InputSource::Resolved{};
+
+    // This insert's own input recorder, not the instrument one. Testing the
+    // instrument recorder here meant that bouncing a plugin's output opened
+    // the monitor on every wired insert, mixing live microphones into the
+    // room during a take that had nothing to do with them. It is also what
+    // answers "is this strip being recorded" for the rules that ask,
+    // including through the count-in, since the recorders are begun before
+    // the transport rolls.
+    //
+    // The ladder rather than two flags handed over side by side: each branch
+    // names its own state, so there are no two same typed values here to
+    // exchange. MonitorRule::Capture carries what that was protecting
+    // against, which an audit found by exchanging them.
+    //
+    // The recorder first, because it outranks the arm: a take running on a
+    // strip whose arm was cleared under it is still being recorded.
+    const auto capture = inputRecorders[(size_t) i].isActive()
+                             ? MonitorRule::Capture::recording
+                             : insertArmed[(size_t) i].load()
+                                   ? MonitorRule::Capture::armed
+                                   : MonitorRule::Capture::idle;
+
+    // The resolved channels come back with the decision rather than being
+    // worked out again by the caller that needs them. One resolve per insert
+    // per block, and nothing to drift.
+    return { .state = { .hasInput = pick.valid,
+                        .capture  = capture,
+                        .overrideChoice = insertMonitorOverride[(size_t) i].load() },
+             .pick  = pick };
+}
+
+/*  WHAT THE ARRANGEMENT DOES UNDER A MONITORED INPUT
+
+    The other half of monitoring. Until this existed a monitored input was
+    added to its insert and the insert's own clips went on playing, so
+    punching in on a guitar part meant hearing the previous take and the
+    guitar at once for the whole pass. MonitorRule.h has the five references,
+    which genuinely disagree about whether that is right, and why the default
+    is the one that changes nothing.
+
+    Computed once per block, here, rather than inside renderAudioClips, for
+    two reasons. That loop runs over clips and then over samples, and several
+    clips can land on one insert, so a decision taken inside it would be taken
+    once per clip. And a target that moved between two clips on the same
+    insert would ramp them differently inside one block, which is two gains on
+    one strip.
+
+    The decision follows MonitorRule::inputAudible rather than the monitor
+    ramp's own level, and that distinction matters during an input change:
+    mixMonitorInput fades its monitor out, swaps the channels at silence and
+    fades back in, which is a few milliseconds at zero while the strip is
+    still being monitored. Following the level would bring the arrangement
+    back for those milliseconds and take it away again, which is a flutter
+    rather than a fade.
+*/
+/*  Advanced once per block, from the device callback, whether or not anything
+    is sequencing.
+
+    It used to be done at the end of renderAudioClips, which only runs while
+    the transport is moving, and that was wrong in both directions. A gate
+    whose target went to zero while the transport was stopped, which is an
+    armed strip with a microphone on it, was still wide open when somebody
+    pressed play, so the first five milliseconds of that strip's arrangement
+    were a tick of the previous take. And the mirror case: a gate left closed
+    by a pass, on a strip no longer monitored, faded its arrangement in over
+    five milliseconds at the top of the next playback. An audit found both.
+
+    THAT IS NOT WHAT FIXES EITHER OF THEM NOW, and this comment claimed it did
+    for one more night than it should have. Advancing while stopped only puts
+    a gate where it belongs if the transport sat stopped for long enough, which
+    is a remedy that depends on how long somebody waited before pressing play.
+    The thing that makes the start of playback exact is the latch at
+    clipGatesNeedLatch, and it covers both directions at once by not fading at
+    all. A reader who trusted the paragraph above and took that latch out would
+    put both artifacts straight back.
+
+    So what is left for this to do, outside the `sequencing` test, is smaller
+    than it was and worth stating rather than implying. While the transport
+    rolls it is the whole mechanism: it is what makes a gate travel when
+    somebody punches in, punches out or changes the setting mid take. While the
+    transport is stopped it decides nothing audible, because nothing reads
+    these gates then and the latch overwrites them at the edge. It is kept
+    unconditional so that these ramps are always travelling towards their
+    current target, and nothing reading one has to ask first whether the
+    transport was moving.
+
+    Not called at all during a render. The live mixer is paused for the whole
+    of one, so moving these would be moving the live session's state from
+    inside an export, and the session has to be left exactly as it was
+    afterwards, the way the transport position is. What keeps a bounce
+    ungated is not this: it is GainRamp::gatedGain, which answers with the
+    gain rather than with a target, and the audit that forced that
+    distinction is recorded there.
+*/
+void AudioEngine::advanceClipGates (int numSamples) noexcept
+{
+    if (numSamples <= 0)
+        return;
+
+    const double step = GainRamp::stepPerSample (sampleRate, GainRamp::levelSeconds);
+
+    for (int i = 0; i < kNumInserts; ++i)
+        clipGateRamps[(size_t) i].advance (clipGateTarget[(size_t) i], step, numSamples);
+}
+
+void AudioEngine::updateClipGateTargets (int numInputChannels) noexcept
+{
+    const auto mode = monitorMode.load();
+    const auto rule = monitorRule.load();
+
+    // Latched once before the loop, exactly as mixMonitorInput latches them,
+    // and for the same reason: every insert in one block has to be decided
+    // under one transport state, or an edge arriving mid loop would gate one
+    // strip's arrangement and not another's inside the same block.
+    const MonitorRule::Transport transport { playing.load() };
+
+    // Insert 0 takes no input, so there is never a monitored input on it for
+    // an arrangement to be gated under. Written rather than left to the loop
+    // bound below, because this array is read by index and an entry nothing
+    // ever writes is an entry somebody later assumes is meaningful.
+    clipGateTarget[0] = 1.0;
+
+    for (int i = 1; i < kNumInserts; ++i)
+        clipGateTarget[(size_t) i]
+            = MonitorRule::playbackAudible (mode, rule, transport,
+                                            monitorViewFor (i, numInputChannels).state,
+                                            insertMonitorMedia[(size_t) i].load())
+                  ? 1.0 : 0.0;
+}
+
 void AudioEngine::mixMonitorInput (const float* const* inputChannelData,
                                    int numInputChannels, int numSamples)
 {
@@ -3304,52 +3586,31 @@ void AudioEngine::mixMonitorInput (const float* const* inputChannelData,
 
     for (int i = 1; i < kNumInserts; ++i)
     {
-        const auto assignment = InputSource::assignmentFromStored (insertInput[(size_t) i].load());
         auto& ramp = monitorRamps[(size_t) i];
         const double rampValue = ramp.value;
 
-        const auto pick = assignment.assigned
-                            ? InputSource::resolve (assignment.choice, numInputChannels)
-                            : InputSource::Resolved{};
+        // Gathered by monitorViewFor rather than here, so that this and
+        // updateClipGateTargets cannot drift: under Media::silenced the
+        // arrangement is gated exactly when this input is heard, and two
+        // copies of the gathering would be two chances for those to disagree.
+        // The comments that stood here about which recorder is asked and why
+        // the ladder is a ladder are at that function.
+        const auto view = monitorViewFor (i, numInputChannels);
+        const auto& state = view.state;
+        const auto& pick  = view.pick;
 
         // The decision itself is in MonitorRule.h, with the sources for
         // every rule in it. Asked rather than decided here: it is a table
         // with a cell that two shipped behaviours differ by, and a table in
         // the device callback is a table nothing can test.
         //
-        // This insert's own recorder, not the instrument one. Testing the
-        // instrument recorder here meant that bouncing a plugin's output
-        // opened the monitor on every wired insert, mixing live microphones
-        // into the room during a take that had nothing to do with them.
-        // It is also what answers "is this strip being recorded" for the
-        // rules that ask, including through the count-in, since the
-        // recorders are begun before the transport rolls.
-
-        // The ladder rather than two flags handed over side by side: each
-        // branch names its own state, so there are no two same typed values
-        // here to exchange. MonitorRule::Capture carries what that was
-        // protecting against, which an audit found by exchanging them.
-        //
-        // The recorder first, because it outranks the arm: a take running on
-        // a strip whose arm was cleared under it is still being recorded.
-        const auto capture = inputRecorders[(size_t) i].isActive()
-                                 ? MonitorRule::Capture::recording
-                                 : insertArmed[(size_t) i].load()
-                                       ? MonitorRule::Capture::armed
-                                       : MonitorRule::Capture::idle;
-
-        // The override is this strip's own answer and outranks the choice, the
-        // rule, the transport and the arm, so it is part of the state rather
-        // than a second decision taken here. Read per insert inside the loop,
+        // The state it is asked about is gathered per insert inside the loop,
         // unlike the choice, the rule and the transport, which are latched
-        // before it: those are one answer for the whole mixer and this one is
-        // not, so there is nothing for a mid loop change to make inconsistent
-        // between two strips. A change to it also takes the graph lock and
-        // recomputes, so a block that straddles one has the ramp to cover it.
-        const MonitorRule::Insert state { .hasInput = pick.valid,
-                                          .capture  = capture,
-                                          .overrideChoice = insertMonitorOverride[(size_t) i].load() };
-
+        // before it: those are one answer for the whole mixer and the
+        // insert's is not, so there is nothing for a mid loop change to make
+        // inconsistent between two strips. A change to the override also
+        // takes the graph lock and recomputes, so a block that straddles one
+        // has the ramp to cover it.
         const bool listening = MonitorRule::inputAudible (mode, rule, transport, state);
 
         // Changing input is as much of a discontinuity as switching monitoring

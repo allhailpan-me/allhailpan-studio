@@ -966,7 +966,23 @@ private:
                           "then the mute, the fader, whether something else is soloed, and the "
                           "monitor level."
                         + "\n\nThe project rule this strip follows on Automatic: "
-                        + MonitorRule::name (owner.engine.getMonitorRule()) + ".");
+                        + MonitorRule::name (owner.engine.getMonitorRule()) + "."
+
+                        // The only place a strip says that its arrangement is
+                        // being gated. Printed only when it is, because a line
+                        // saying "the arrangement plays" on fifteen strips that
+                        // were never touched is noise that hides the one strip
+                        // where it does not. The strip has no room to draw this
+                        // and the menu only shows it while it is open, so a
+                        // take that stopped playing when the monitor opened
+                        // would otherwise have nothing anywhere to explain it.
+                        + (owner.engine.getInsertMonitorMedia (index) == MonitorRule::Media::silenced
+                               ? juce::String ("\n\nThis strip's own clips are silenced whenever its "
+                                               "input is heard, so a take on this strip stops playing "
+                                               "when monitoring opens and comes back when it closes. "
+                                               "Right click the strip to change it. A bounce is never "
+                                               "gated this way.")
+                               : juce::String()));
             }
 
             repaint();
@@ -1349,6 +1365,29 @@ private:
                 }
 
                 m.addSubMenu ("Input monitoring, for this strip", perStrip);
+
+                // The other half of monitoring, and its own submenu rather
+                // than two more items in the one above, because it is a
+                // different question about the same strip: that one says
+                // whether the input is heard, this one says what happens to
+                // the arrangement underneath it. Folded together they would
+                // read as five values of one control, which is the shape
+                // Ardour's RecordMode has and the reason MonitorRule.h gives
+                // for not copying it.
+                //
+                // Below rather than above, which is the order they are
+                // consulted in: this one reads the input's answer and never
+                // the reverse.
+                juce::PopupMenu media;
+                const auto currentMedia = owner.engine.getInsertMonitorMedia (index);
+
+                for (int i = 0; i < MonitorRule::numMedia; ++i)
+                {
+                    const auto v = MonitorRule::mediaAt (i);
+                    media.addItem (70 + i, MonitorRule::mediaName (v), true, v == currentMedia);
+                }
+
+                m.addSubMenu ("The arrangement on this strip, while monitoring", media);
             }
 
             m.addSubMenu ("Input monitoring, for the whole project", monitoring);
@@ -1426,6 +1465,23 @@ private:
                     safe->owner.edited();
                     return;
                 }
+                else if (result >= 70 && result < 70 + MonitorRule::numMedia
+                         && safe->index > 0)
+                {
+                    // mediaAt rather than a cast of the offset, which is the
+                    // same discipline the override above uses: the enum's own
+                    // numbers stay something only MonitorRule.h depends on.
+                    safe->owner.engine.setInsertMonitorMedia (
+                        safe->index, MonitorRule::mediaAt (result - 70));
+
+                    // This strip rather than the whole mixer, like the
+                    // override and unlike the project rule: nothing on any
+                    // other strip draws it. edited() because it is saved in
+                    // the project.
+                    safe->refresh();
+                    safe->owner.edited();
+                    return;
+                }
                 else if (result >= 50 && result < 50 + MonitorRule::numRules)
                 {
                     // The whole mixer is refreshed now, where this used to
@@ -1489,6 +1545,19 @@ private:
                         // gone quiet and they cannot see why.
                         safe->owner.engine.setInsertMonitorOverride (
                             safe->index, MonitorRule::defaultOverride);
+
+                        // And the media setting, which is the fourth instance
+                        // of the argument above and the strongest of them. A
+                        // strip left on silenced goes quiet whenever its input
+                        // is monitored, the only trace of it anywhere is a
+                        // line in one small button's tooltip, and a reset is
+                        // precisely what somebody reaches for when a take has
+                        // stopped playing and they cannot see why. Left out of
+                        // the first version of this change and found by an
+                        // audit quoting this function's own comment back at
+                        // it.
+                        safe->owner.engine.setInsertMonitorMedia (
+                            safe->index, MonitorRule::defaultMedia);
                     }
                 }
                 else if (result == 3)
