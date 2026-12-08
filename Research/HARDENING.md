@@ -32,9 +32,119 @@ claims and a chance that the test asserts fewer of them than the comment does.
 And the failure it would produce is the one CLAUDE.md says this codebase takes
 most seriously: automation that disagrees with the line drawn on the screen.
 
+### Mutation testing: 46 tried, 34 caught by the test, 1 would not compile
+
+`Research/automation-curve-mutations.py`, with the sanitizers and exactly the
+flags `Tests/run.sh` uses. Eleven survived. Four of those are genuine no-ops
+with the reasoning recorded against them in the harness, and the other seven
+are gaps.
+
+The test that was there is a strong one, and that is worth saying before the
+gaps are listed. It sweeps the shape function at 20000 positions for each of
+nine bends, checks that the two bend directions are inverse functions, pins the
+documented thirty-second of travel at the limit, and runs a property check over
+1200 randomly generated curves including stacked beats and bends past their
+range. Everything it looks at, it looks at hard. The gaps are all things it
+never looks at.
+
+### The gap that matters: nothing tied the shape to the lookup
+
+Two mutations survived that take the bend out of the curve entirely.
+
+| mutation | what it does | caught |
+|---|---|---|
+| 23 the bend is never applied | every segment a straight line whatever was drawn | no |
+| 24 the bend applied inverted | the bend control working the opposite way round | no |
+
+`autoCurveShape` had fourteen mutations aimed at it and caught all fourteen.
+`autoCurveValueAt` had thirteen and caught eleven. The two it missed are the
+ones that sever the join between them: replace the call to `autoCurveShape`
+with a plain `t` and the bend does nothing at all, negate its argument and the
+bend does the opposite of what was drawn. Every property the test asserts over
+a point list, exact at its points, bounded by its segment, monotonic within it,
+continuous at the joins, in range, is satisfied by a straight line, so the one
+thing the bend exists to do was the one thing nothing checked.
+
+What that would have been: the header's own example is a filter that sits
+closed for four bars and then opens over one. Drawn with a bend, played as a
+constant climb. The producer draws the shape, the lane draws it back, and the
+sweep is the wrong shape. Nothing errors.
+
+### The gap with a memory fault behind it: a beat that is not a number
+
+Mutation 14 removes `if (! std::isfinite (beat)) return points.front().value;`
+and survived. The test never reads a curve at a non-finite beat, and that guard
+is the only thing in front of a read past the end of the vector: with it gone, a
+NaN beat fails every comparison, `upper_bound` returns `end()` because its
+predicate is false for every point, and `hi->beat` dereferences it. Address
+sanitizer catches it immediately once something asks, which is the point. Two
+other mutations in the same function, 15 and 20, were caught exactly that way
+and printed a heap buffer overflow.
+
+Whether a non-finite beat is reachable today is a separate question and the
+honest answer is probably not: the play head advances by
+`currentBpm / 60.0 / sampleRate`, which is a NaN only if a device reports a zero
+sample rate while the tempo is also zero. What makes the guard worth a test
+anyway is that `AudioEngine::applyCurve` is reached with whatever the play head
+holds: the range test above it, `beat < curve.start || beat >= curve.end`, is
+false on both sides for a NaN, so a NaN play head does not get filtered out on
+the way in. The defence is correct and nothing held it.
+
+### Five smaller gaps
+
+- **5** `autoBendBias` answering a NaN bend with full travel instead of a
+  straight line. The test asserts only that the result is finite.
+- **28** the point cap applied before the sort rather than after, so an
+  over-long curve keeps four thousand points chosen by file order instead of
+  the four thousand earliest beats. The cap check feeds it a list that is
+  already in beat order, which cannot tell the two apart.
+- **37** the clamp in `autoControlValue` removed, and **38** its NaN fallback
+  pointing at the top of the travel instead of the bottom. Nothing passes that
+  function anything out of range or non-finite except through the inverse.
+
+### Four genuine no-ops, and three sentences that are not true of the code
+
+The no-ops are recorded in the harness with the argument for each. Three of
+them are insurance that cannot fire, and in two cases the comment above the
+insurance states a reason that is false. Measured rather than argued, in a
+scratch probe:
+
+- **The order of the two short circuits in `autoCurveValueAt` is a no-op.** Its
+  comment says it is checked before the front "so that a curve whose points all
+  share one beat reads as the last of them rather than the first". Swapping them
+  disagrees on **0 of 1019580 readings over 60000 randomly generated sorted
+  curves**, sampled at every point's own beat, a hair either side of it, every
+  segment midpoint and well outside both ends. The two tests are disjoint for
+  any list whose front beat is at or before its back beat, which is every list
+  normalisation produces. What actually makes a stack of points on one beat read
+  as the last of them is the `>=` in the back test and `upper_bound` rather than
+  `lower_bound`, and both of those are load bearing: mutation 15 loosens the
+  `>=` and address sanitizer catches it, mutation 18 is `lower_bound` and does
+  not compile.
+- **`t` is not strictly inside (0, 1).** The comment says it is, "because beat
+  is strictly between the two beats". It is not: at a middle point's own beat
+  `t` is exactly 0, measured. What is true is `lo->beat <= beat < hi->beat`, so
+  `t` is in [0, 1), and the clause after it, that the shape function is exact at
+  both ends anyway, is what makes the behaviour right.
+- **`t >= 1.0` could be `t > 1.0`.** Mutation 7 survived and is exactly a
+  no-op: at `t` of one the denominator is `s * 0 + 1`, so the division returns
+  one exactly for **0 of 4001 bends sampled across the whole range**. Kept as
+  it is, because the guard reads as the statement of exactness that it is.
+- **The cap's own arithmetic is wrong by a factor of four.** The comment calls
+  4096 points "one every sixteenth for sixty four bars". One every sixteenth is
+  sixteen a bar in four four, so 4096 is **256 bars**, not 64.
+
+None of these three sentences changes what the studio does. They are recorded
+because this project's log is full of the same shape: a sentence that reasons
+correctly about one quantity and concludes about another, and a comment claiming
+the opposite of what the code does. A reader who believed the first of them
+would defend the check order and never look at the `>=` that is actually
+holding the line.
+
 ### Still to do
 
-Everything. This note is committed first so the target is on record.
+Close the seven gaps in the test, correct the three sentences, re-run the
+mutations, run the suite.
 
 ---
 
