@@ -1574,8 +1574,7 @@ void theMediaNames()
     // both the ARRANGEMENT is the subject and the input is what it happens
     // under. So every one of these names must say "arrangement", and none may
     // open with the word "monitor", because a name that opened with it would
-    // be about monitoring rather than about the arrangement, and it is read
-    // directly beneath two items that are.
+    // be about monitoring rather than about the arrangement.
     //
     // The first version asserted only that a name saying "monitor" must also
     // say "arrangement", which both strings satisfy and so would a string
@@ -1584,13 +1583,20 @@ void theMediaNames()
     // with the comment above `mediaName`, which at the time said the word was
     // avoided altogether.
     //
-    // A second audit found the replacement's own justification wrong, and it
-    // is corrected here rather than quietly dropped. It said the word is "how
-    // the override items open". None of them opens with it: they are "Follow
-    // the project rule", "Always monitor this input" and "Never monitor this
-    // input", and in the two that use the word it is already a modifier of the
-    // input. The rule the check enforces is the right one; the sentence
-    // defending it described a string no item in that menu has.
+    // Two audits have now corrected the sentence defending this check rather
+    // than the check, and both corrections are kept because the pattern is the
+    // point. The first version said the word is "how the override items open".
+    // None of them opens with it: they are "Follow the project rule", "Always
+    // monitor this input" and "Never monitor this input", and in the two that
+    // use the word it is already a modifier of the input. The second version
+    // said these names are read directly beneath those items. They are not:
+    // `MixerComponent` puts the override items in one submenu and these in
+    // another, so the two sets are never in one list and what sits above a
+    // media name is its own submenu title.
+    //
+    // The rule being enforced never needed either claim. A name that opens
+    // with "monitor" is about monitoring rather than about the arrangement,
+    // wherever it is read, and that is the whole of it.
     for (auto m : allMedia)
     {
         const std::string name = MonitorRule::mediaName (m);

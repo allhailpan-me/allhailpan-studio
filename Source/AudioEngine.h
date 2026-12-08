@@ -1427,11 +1427,19 @@ private:
     // by, which is one until something asks for the arrangement to be gated
     // under a monitored input, and the target it is travelling towards.
     //
-    // Latched at one rather than ramped from zero, because a freshly opened
-    // device must not fade the arrangement in: the ramp's own argument for
-    // latch is that the first block of a render or a device change is not a
-    // gain change at all, and the first block of playback is the same moment,
-    // which is what clipGatesNeedLatch below is for.
+    // Initialised at one rather than at zero, because a studio that has just
+    // started must not fade the arrangement in: the ramp's own argument for
+    // latch is that a block which begins a signal is not a gain change at
+    // all, and the first block of playback is the same moment, which is what
+    // clipGatesNeedLatch below is for.
+    //
+    // That covers construction and the start of playback, and deliberately not
+    // a device re-open: latchGainRamps, which audioDeviceAboutToStart calls,
+    // latches the strip, input and send ramps and not these. A device changed
+    // mid travel therefore leaves its clip gates travelling, for the same
+    // reason the monitor ramps next door are left travelling, and the window
+    // is five milliseconds of a gate nothing reads unless the transport is
+    // already rolling.
     //
     // The target is computed once per block by updateClipGateTargets, before
     // renderAudioClips reads it, because that loop runs over clips and then
@@ -1464,8 +1472,18 @@ private:
     // reasons. The targets it has to latch to are computed further down, and
     // latching to the ones left standing by a stopped transport latches the
     // opposite answer under exactly that rule. And it is sticky, so a block
-    // the graph lock was not available for defers the latch to the first
-    // block that really reads the clips rather than dropping it.
+    // the graph lock was not available for defers the latch rather than
+    // dropping it.
+    //
+    // Precisely, it defers to the first block that TAKES THE GRAPH LOCK, which
+    // is not always the first block that reads a clip: the first block of a
+    // count in consumes it with the clips still silent, and a lock missed at
+    // the edge can hand it to a block in which the transport has already
+    // stopped again. Neither is audible, because nothing reads these gates in
+    // a block that renders no clips, but the distinction is written down
+    // because an audit asked for it and because reasoning about the block that
+    // reads clips while the code tests the block that holds the lock is how
+    // this project's faults usually start.
     //
     // Audio thread only, like the ramps it is about.
     bool clipGatesNeedLatch = false;

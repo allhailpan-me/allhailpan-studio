@@ -1445,11 +1445,29 @@ static void checkABounceIsNeverGated()
 
     The artifact is measured here rather than asserted, so the figure in the
     notes comes from something that still runs, and the latched case is
-    asserted exactly rather than closely. Exactness is the claim that matters:
-    a latch that left the gate a thousandth short of unity would still put a
-    fade on the front of the arrangement, just a shorter one, and the whole
-    point of the clamp in `valueAfter` is that arrival is exact rather than
-    asymptotic.
+    asserted exactly rather than closely.
+
+    WHY EXACTLY, stated correctly on the second attempt, because the first
+    attempt was this project's own named fault in the argument rather than in
+    the signal. It said a latch landing a thousandth short of unity would
+    still put a fade on the front of the arrangement, only a shorter one. It
+    would not, and the arithmetic says so without a measurement: one step at
+    48 kHz is 1/240, which is four times a thousandth, so the very first sample
+    clamps to unity and there is no fade at any rate this studio offers. An
+    audit caught it. Measured through this header at the four rates, a latch to
+    0.999 leaves zero samples below unity at every one of them, and a latch of
+    zero scaled by 0.999 is still exactly zero, so it settles too.
+
+    What inexactness really costs is narrower and is about the rest of the
+    mixer rather than about this gate: `gatedGain`'s fast path and `settled`
+    both compare for exact equality, deliberately, because that is what lets a
+    block that is not moving be one constant multiply. A latch that lands near
+    its target leaves every open gate paying a per sample read until the next
+    advance brings it back. The fade needs an error of a whole step before it
+    exists at all: measured, a latch landing a tenth short gives 22 samples
+    below unity at 44.1 kHz, 23 at 48 and 95 at 192, which is the artifact
+    below in miniature. `Research/monitor-media-mutations.py` carries both as
+    mutations, with that distinction written beside them.
 
     The contrast is in here on purpose. A check that a latched ramp sits on its
     target proves nothing on its own, because a ramp that arrived in one sample
@@ -1464,7 +1482,7 @@ static void checkALatchedGateDoesNotMove()
     {
         GainRamp::Ramp slewed; slewed.value = 0.0;
 
-        double sum = 0.0;
+        double sum = 0.0, sumsq = 0.0;
         int    below = 0;
 
         for (int n = 0; n < 8192; ++n)
@@ -1472,7 +1490,10 @@ static void checkALatchedGateDoesNotMove()
             const double g = slewed.gatedGain (1.0, step, n, false);
 
             if (n < 128)
-                sum += g;
+            {
+                sum   += g;
+                sumsq += g * g;
+            }
 
             if (g < 1.0)
                 ++below;
@@ -1480,11 +1501,15 @@ static void checkALatchedGateDoesNotMove()
 
         const double mean = sum / 128.0;
 
+        // Both figures, named, because they are not the same quantity and an
+        // audit was right to say so. The first is the average of the gain, and
+        // 20 log of an average gain is not a level; the second is the mean
+        // square, which is what `CLAUDE.md` asks a level to be measured as.
         std::printf ("  unlatched, the arrangement arrives over %d samples "
-                     "(%.2f ms at 48 kHz) and the first 128 average %.3f, "
-                     "which is %.1f dB down\n",
+                     "(%.2f ms at 48 kHz); over the first 128 the mean gain is "
+                     "%.4f and the energy is %.2f dB below unity\n",
                      below, 1000.0 * (double) below / 48000.0, mean,
-                     20.0 * std::log10 (mean));
+                     -10.0 * std::log10 (sumsq / 128.0));
 
         check (below > 0 && mean < 0.9,
                "the unlatched gate must really fade, or the latch below is "
@@ -1528,10 +1553,18 @@ static void checkALatchedGateDoesNotMove()
         // A multiple of zero is in range deliberately: a step of nothing is
         // the device that has not been told its rate yet, and a latch has to
         // hold there too.
+        //
+        // Drawn into named values rather than into the call's own arguments.
+        // Function arguments are indeterminately sequenced, so two draws in
+        // one expression generate a different sequence on another compiler,
+        // and `CLAUDE.md` records that exact pattern as a bug this project has
+        // already shipped once. An audit found it here.
+        const double thisStep = step * (double) multiple (rng);
+        const int    offset   = offsetDist (rng);
+
         gate.latch (target);
 
-        check (gate.gatedGain (target, step * (double) multiple (rng),
-                               offsetDist (rng), false) == target,
+        check (gate.gatedGain (target, thisStep, offset, false) == target,
                "a latched ramp must read back exactly its target, at target "
                    + std::to_string (target));
     }

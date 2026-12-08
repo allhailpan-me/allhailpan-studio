@@ -186,9 +186,9 @@ three were false of it:
 - The latch the description says was added does not exist. `grep` for anything
   latching `clipGateRamps` finds nothing at all.
 - `Research/BACKLOG.md`'s own reference table still said Reaper's option is
-  "switched off **by default**", which the correction note eleven paragraphs
-  further down in the same file already disclaims as unpublished. The note
-  describing the fix was committed; the fix was not.
+  "switched off **by default**", which a correction note further down the same
+  entry already disclaims as unpublished. The note describing the fix was
+  committed; the fix was not.
 - `MonitorRuleTest`'s failure message still said the word "Monitor" is "how the
   input items open". No item in that menu opens with it: they are "Follow the
   project rule", "Always monitor this input" and "Never monitor this input". The
@@ -219,9 +219,15 @@ the previous take at the top of a take. It also meant that under
 its arrangement is gated shut, and the moment somebody presses play the input
 goes away and the arrangement is wanted back. Slewed from silence at
 `GainRamp::levelSeconds` it arrives over **239 samples, which is 4.98 ms at
-48 kHz, and the first 128 samples of it average 0.269, which is 11.4 dB down**.
-A downbeat sitting at sample zero loses its attack, every time the transport
-starts. The old frozen ramp got that cell right by accident.
+48 kHz, and over the first 128 its mean gain is 0.269 and its energy is 10.2 dB
+below unity**. A downbeat sitting at sample zero loses its attack, every time
+the transport starts. The old frozen ramp got that cell right by accident.
+
+Both figures are quoted because they are not the same quantity. 0.269 is the
+average of the gain, and 20 log of an average gain is not a level; 10.2 dB is
+the mean square, which is what `CLAUDE.md` says a level has to be measured as.
+The check prints both, and an audit was right to point out that the first
+version of this entry printed one and called it the other.
 
 The start of playback is not a gain change, which is what `latch` is for, and
 `AudioEngine.h`'s own comment on those ramps **already claimed this moment as
@@ -233,8 +239,12 @@ found, because the answer left standing by a stopped transport is the opposite
 one under exactly that rule. In the device callback rather than in
 `latchGainRamps`, which `renderOffline` also calls and where it would move live
 state from inside an export. And the flag is sticky, so a block the graph lock
-was not available for defers the latch to the first block that really reads the
-clips rather than dropping it.
+was not available for defers the latch rather than dropping it. Precisely, it
+defers to the first block that takes the graph lock, which is not always the
+first block that reads a clip: an audit asked for that distinction and it is in
+the header, because reasoning about the block that reads clips while the code
+tests the block that holds the lock is how the faults in this file usually
+start.
 
 ### What is checked, and what still cannot be
 
@@ -250,9 +260,94 @@ halves either side of it, and both are:
 - `GainRampTest` measures the fade the latch removes, so the figures above come
   from something that still runs, and asserts that a latched gate reads back
   **exactly** its target over a whole block, at both ends of the travel and over
-  fifty thousand generated values. Exactness is the claim that matters: a latch
-  landing a thousandth short would still put a fade on the front of the
-  arrangement, only a shorter one.
+  fifty thousand generated values.
+
+### Why exactly, and what these two checks are actually worth
+
+Both of those paragraphs were written with a reason beside them that an audit
+then took apart, and the corrections are the useful part of the night.
+
+**The stated reason for asserting exactness was arithmetically false.** It said
+a latch landing a thousandth short of unity would still put a fade on the front
+of the arrangement, only a shorter one. It would not: one step at 48 kHz is
+1/240, four times a thousandth, so the first sample clamps to unity. Measured
+through the real header there are **zero samples below unity at 44.1, 48, 96 and
+192 kHz**, and a latch of zero scaled by 0.999 is still exactly zero, so it
+settles as well. What inexactness really costs is the exact comparison in
+`gatedGain`'s fast path and in `settled`, which is what lets a block that is not
+moving be one constant multiply, and a fade needs an error of a whole step: a
+tenth short gives 22 samples below unity at 44.1 kHz, 23 at 48 and 95 at 192.
+Both are mutations now, so neither number has to stand for the other. **A
+sentence that reasoned correctly about a fade and concluded about a thousandth,
+in the argument rather than in the signal, which is the 11-27 entry's shape
+again and in a paragraph that was itself about not doing that.**
+
+**And the new checks catch almost nothing the suite did not already catch.**
+The honest table, measured by deleting each new check and re-running the
+mutations rather than by reading the harness's first failure line:
+
+| mutation | caught with the new check deleted |
+|---|---|
+| the tape machine stops reading the transport | yes, by `theTapeMachinePhases` |
+| the tape machine's transport term inverted | yes, same |
+| a second rule reads the transport | yes, by the rule checks |
+| the latch does nothing | yes, by `checkSteadiness`'s two lines |
+| the latch lands a thousandth short | yes, same |
+| the latch is exact at one end only | yes, same |
+| the open gate fast path reached from either side | **no. Only the new check** |
+
+So the one that pays for itself is the **contrast measurement**, not any
+assertion about the latch: `check (below > 0 && mean < 0.9)` is the only thing
+in the suite that notices a fast path reachable from `value != 1, target == 1`,
+which would make every gate opening instantaneous and click on every punch out.
+That is the opposite of the emphasis the first version of this entry gave them.
+`theTransportEdgeMovesTheGate`'s value is real but forward looking: it catches
+nothing today and it fails the day a new rule or a new media value reads the
+transport, which is the only way that one engine line can quietly stop being in
+the right place.
+
+Worth keeping as a method rather than only as a correction. **A mutation score
+says nothing about which check earned it.** Reading the harness's output, all
+seven were caught and the new checks fired on every one; deleting the new check
+first is what shows that six of the seven were being caught by something else
+entirely.
+
+### What the audit found that was left alone, and why
+
+**A record press on a rolling transport gets no latch**, because
+`MainComponent::toggleRecord` stops, arms and starts again within microseconds
+on the message thread, so the audio thread never sees `playing` go false and no
+edge is found. The audit called it a fault: with `silenced` set, the first five
+milliseconds of a punch carry the old take at a mean gain of 0.731, fading out
+as the live input fades in.
+
+**That is the designed crossfade, not the artifact.** `MonitorRule.h` says the
+gate fades rather than switches, and the 12-05 entry argues at length that the
+arrangement falling over the same five milliseconds the monitor rises is right,
+citing Ardour going out of its way to get that overlap by ORing `MonitoringDisk`
+back in for the length of its own fade. The thing tonight's latch removes is
+different in kind: a fade **in** from silence at the start of playback is not a
+crossfade with anything, because nothing was playing a sample earlier, so it is
+a truncated attack rather than an overlap. Punching in and punching out are both
+crossfades with real signal on both sides, and both are left exactly as they
+were.
+
+What the audit was right about inside that finding is the comment:
+`advanceClipGates` claimed the tick was fixed "every time" and took sole credit
+for both directions, when the latch is what makes the start of playback exact
+and the unconditional advance decides nothing audible while the transport is
+stopped. That comment is corrected, including what the advance is still the
+whole mechanism for, which is every gate move while the transport rolls.
+
+### The lesson repeating, one commit later
+
+The audit found the seven mutations **unstaged in the working tree**, with the
+harness's own docstring paragraph about the latch, after this entry had been
+committed and pushed with its title about descriptions that are not commits.
+Everything the night claimed about mutation coverage existed in one checkout and
+a cleanup would have destroyed it. Written down rather than quietly fixed,
+because a lesson recorded and then broken within the hour is better evidence for
+the rule than the rule.
 
 ## 2026-12-05: hearing the old take while you punch in, and the five references that disagree about it
 
@@ -310,7 +405,7 @@ edges.** They disagree about the central question.
 | **Ardour** | **Switched off.** `MonitorState` is one three valued decision over input and disk together, and `disk_reader.cc:330` drives the disk gain to zero unless the `MonitoringDisk` bit is set. Hearing both is a named state, `MonitoringCue == MonitoringInput \| MonitoringDisk` | read-from-source |
 | **Pro Tools** | **Switched off**, in four phases around the punch. Avid: "monitors existing track material up until the punch point", "While punched in, the input signal is monitored", "On punch-out, monitoring switches back to the existing track material" | read-from-manual |
 | **Cubase / Nuendo** | **Summed, stated flatly.** "If you use monitoring via Nuendo, the input signal is mixed with the audio playback." The four Auto Monitoring modes gate the input only; the playback is never gated | read-from-manual |
-| **Reaper** | **Switched off, with a per track option to sum**, named "Monitor track media when recording", `I_RECMONITEMS`, 0 off and 1 on. Which of the two it ships on is not published: see the note under the open questions below, and the correction recorded on 12-05 | read-from-manual |
+| **Reaper** | **Switched off, with a per track option to sum**, named "Monitor track media when recording", `I_RECMONITEMS`, 0 off and 1 on. Which of the two it ships on is not published: see the correction recorded in the 12-05 entry below | read-from-manual |
 | **Logic Pro** | **Summed.** "When Auto Input Monitoring is off, you hear the track's regions and its input signal during playback." The control gates the input, never the regions | read-from-manual |
 
 **So what this studio does today is not a bug by every reference's standard: it

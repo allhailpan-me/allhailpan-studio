@@ -27,12 +27,26 @@ What the mutations are aimed at, which is three separate things:
   - THE LATCH, added on 12-08 with the fix for the artifact the second audit
     found. The gates travel while the transport is stopped, so the first block
     of playback starts from wherever a stopped transport left them, and the
-    start of playback is not a gain change. If `latch` is not exact, or is
+    start of playback is not a gain change. If `latch` does nothing, or is
     exact at only one end of the travel, the arrangement fades in over five
     milliseconds at the top of every take and a downbeat at sample zero loses
-    its attack. Mutations 32 to 38 are aimed at that, in both halves: the cells
+    its attack. Mutations 31 to 38 are aimed at that, in both halves: the cells
     where the transport edge moves the gate at all, and what the ramp does with
-    such a block.
+    such a block. The indices are zero based, the way the existing reference to
+    mutations 27 to 30 above is and the way the printed report is.
+
+    HOW CLOSE IS NOT ENOUGH IS ITS OWN QUESTION, and the first version of the
+    tests got the answer wrong in the direction that flatters them. A latch
+    landing a thousandth short does NOT leave a fade: one step at 48 kHz is
+    1/240, four times larger, so the first sample clamps to unity, and
+    measured through the real header there are zero samples below unity at
+    44.1, 48, 96 and 192 kHz. What that mutation really breaks is the exact
+    comparison in `gatedGain`'s fast path and in `settled`, which is what lets
+    a block that is not moving be one constant multiply. A fade needs an error
+    of a whole step or more: a latch landing a tenth short gives 22 samples
+    below unity at 44.1 kHz, 23 at 48 and 95 at 192. Both are mutations here,
+    35 and 37, so the file carries the distinction rather than one number that
+    has to stand for both.
   - THE CLOSED FORM. `valueAfter` is read once per sample per clip and has to
     agree with what `next` would have produced, because every other gain in
     this mixer is produced by `next`. An off by one there is a gain half a
@@ -44,8 +58,9 @@ cannot be compiled here, so the engine half of this change is not mutation
 tested: the per block target computation in `AudioEngine::updateClipGateTargets`,
 the per sample multiply in `renderAudioClips`, the ramp advance in
 `advanceClipGates`, and the start of playback edge that latches them. Those are
-covered by the `auditor` agent and by CI, not by this file. CLAUDE.md's standard is that a measured number has to still run and
-has to say what it measured, so the number this file reports is a number about
+covered by the `auditor` agent and by CI, not by this file. CLAUDE.md's
+standard is that a measured number has to still run and has to say what it
+measured, so the number this file reports is a number about
 two headers and not about the feature.
 
 THE FIRST VERSION OF THIS PARAGRAPH NAMED ONE MORE THING, and that is the whole
@@ -438,7 +453,7 @@ MUTATIONS = [
 
     ("GainRamp.h",
      'the latch lands a thousandth short',
-     'the fade is still on the front of the arrangement, only shorter, and no ramp ever reports itself settled again',
+     'no fade at any rate this studio offers, because a thousandth is a quarter of one step: what it costs is the exact comparison in the fast path and in settled, so every open gate pays a per sample read until the next advance',
      LATCH,
      "        void latch (double target) noexcept { value = target * 0.999; }"),
 
@@ -447,6 +462,12 @@ MUTATIONS = [
      'a gate latched shut is latched open instead, so the arrangement plays at full level under the input it was told to make way for',
      LATCH,
      "        void latch (double target) noexcept { value = 1.0; }"),
+
+    ("GainRamp.h",
+     'the latch lands a tenth short',
+     'a whole step and more, so the fade is real: 22 samples below unity at 44.1 kHz, 23 at 48 and 95 at 192, which is the artifact the latch exists to remove in miniature',
+     LATCH,
+     "        void latch (double target) noexcept { value = target * 0.9; }"),
 
     ("GainRamp.h",
      'the open gate fast path is reached from either side',

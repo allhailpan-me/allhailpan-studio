@@ -2004,6 +2004,17 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     // Read before wasRunning is overwritten, and acted on inside the graph
     // lock below rather than here, after updateClipGateTargets: the reason for
     // both is at clipGatesNeedLatch.
+    //
+    // This is the first block after the TRANSPORT starts, which with a count
+    // in is a bar or two before the first block that reads a clip. That is
+    // still the right block to latch in, and the reason is an ordering
+    // elsewhere rather than anything here: startWithCountIn is only reached
+    // from MainComponent::toggleRecord, which calls startAudioRecording
+    // first, so every armed strip is already `recording` for the whole of the
+    // count and the targets this latches do not move between here and the
+    // punch. Said out loud because it is load bearing: a count in offered for
+    // plain playback, or recorders begun after the transport, would want the
+    // latch at the end of the count instead.
     if (isRunning && ! wasRunning)
         clipGatesNeedLatch = true;
 
@@ -3480,10 +3491,28 @@ AudioEngine::MonitorView AudioEngine::monitorViewFor (int i, int numInputChannel
     whose target went to zero while the transport was stopped, which is an
     armed strip with a microphone on it, was still wide open when somebody
     pressed play, so the first five milliseconds of that strip's arrangement
-    were a tick of the previous take, every time. And the mirror case: a gate
-    left closed by a pass, on a strip no longer monitored, faded its
-    arrangement in over five milliseconds at the top of the next playback. An
-    audit found both.
+    were a tick of the previous take. And the mirror case: a gate left closed
+    by a pass, on a strip no longer monitored, faded its arrangement in over
+    five milliseconds at the top of the next playback. An audit found both.
+
+    THAT IS NOT WHAT FIXES EITHER OF THEM NOW, and this comment claimed it did
+    for one more night than it should have. Advancing while stopped only puts
+    a gate where it belongs if the transport sat stopped for long enough, which
+    is a remedy that depends on how long somebody waited before pressing play.
+    The thing that makes the start of playback exact is the latch at
+    clipGatesNeedLatch, and it covers both directions at once by not fading at
+    all. A reader who trusted the paragraph above and took that latch out would
+    put both artifacts straight back.
+
+    So what is left for this to do, outside the `sequencing` test, is smaller
+    than it was and worth stating rather than implying. While the transport
+    rolls it is the whole mechanism: it is what makes a gate travel when
+    somebody punches in, punches out or changes the setting mid take. While the
+    transport is stopped it decides nothing audible, because nothing reads
+    these gates then and the latch overwrites them at the edge. It is kept
+    unconditional so that these ramps are always travelling towards their
+    current target, and nothing reading one has to ask first whether the
+    transport was moving.
 
     Not called at all during a render. The live mixer is paused for the whole
     of one, so moving these would be moving the live session's state from
