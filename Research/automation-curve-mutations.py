@@ -60,9 +60,9 @@ MUTATIONS = [
      "inline constexpr double kMinAutoBendBias = 1.0 / 64.0;"),
 
     ("NaN bend is a hold", "a NaN bend read as full travel rather than as straight",
-     """    if (! std::isfinite (bend))
+     """    if (std::isnan (bend))
         return 0.5;""",
-     """    if (! std::isfinite (bend))
+     """    if (std::isnan (bend))
         return kMinAutoBendBias;"""),
 
     # ---- the segment shape ----
@@ -101,8 +101,8 @@ MUTATIONS = [
      "    const double a = autoBendBias (-bend);"),
 
     # ---- the lookup ----
-    ("no finite guard on the beat", "a NaN beat reaching upper_bound and past the end",
-     """    if (! std::isfinite (beat))
+    ("no guard on the beat at all", "a NaN beat reaching upper_bound and past the end",
+     """    if (std::isnan (beat))
         return points.front().value;
 
 """,
@@ -256,6 +256,18 @@ MUTATIONS = [
         return 0.0;""",
      """    if (! std::isfinite (controlValue))
         return 0.5;"""),
+
+    # ---- the two faults this audit found, as mutations, so they cannot return.
+    # Both are one guard answering two different questions: a NaN, which has no
+    # right answer, and an infinity, which has one that the code already gives
+    # for every finite number approaching it.
+    ("the beat guard back to finiteness", "a beat infinitely late reading the FIRST point",
+     "    if (std::isnan (beat))",
+     "    if (! std::isfinite (beat))"),
+
+    ("the bend guard back to finiteness", "a bend of infinity reading as a straight line",
+     "    if (std::isnan (bend))",
+     "    if (! std::isfinite (bend))"),
 ]
 
 # Mutations that are expected to survive, with the reason. A survivor that is
@@ -271,11 +283,36 @@ EXPECTED_SURVIVORS = {
         "strictly greater than this one, and the beat has already been shown "
         "to be at or after the point before it, so hi->beat > lo->beat always "
         "and the guard is unreachable with the sorted list every caller passes.",
-    "front check loosened":
-        "a genuine no-op. At the first point's own beat the segment "
-        "arithmetic gives t = 0 and autoCurveShape is exact at zero, so the "
-        "short circuit and the computation return the same value.",
+    "open the top end":
+        "a genuine no-op, measured. At a position of exactly one the "
+        "denominator is s * 0 + 1, so the division returns one exactly for 0 "
+        "of 4001 bends sampled across the whole range, and a position past one "
+        "still takes the short circuit. The `>=` is kept because it reads as "
+        "the statement of exactness that it is, not because it does anything.",
+    "front checked first":
+        "a genuine no-op, measured. For any list normalisation produces the "
+        "front beat is at or before the back beat, so the two short circuits "
+        "are disjoint and their order cannot be observed: 0 disagreements over "
+        "1019580 readings of 60000 random sorted curves, sampled at every "
+        "point's own beat, a hair either side of it, every segment midpoint "
+        "and outside both ends. The comment that claimed this order was what "
+        "made a stack of points on one beat read as the last of them has been "
+        "corrected: the `>=` in the back test and upper_bound do that, and "
+        "mutations 15 and 18 hold both of them.",
 }
+
+# An expected survivor that was NOT one. Recorded because the reasoning was
+# wrong in an instructive way and the harness caught it rather than a person.
+#
+#   "front check loosened", beat < front.beat becoming beat <= front.beat.
+#
+# Argued as a no-op on the grounds that at the first point's own beat the
+# segment arithmetic gives t = 0 and the shape function is exact there, so the
+# short circuit and the computation agree. True for a curve whose first beat
+# carries one point, and the test caught it anyway, on random curve 4: where
+# several points share the FIRST beat, the right answer is the last of that
+# stack and the short circuit returns the first of it. A no-op argued from the
+# ordinary case is not a no-op.
 
 
 def run_one(index):
