@@ -157,6 +157,103 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-08: finishing the gate, and what a pull request description is not
+
+**Nothing new was chosen tonight.** The 12-05 work was sitting in pull request
+#106, green on the tests and on all three platforms since 11:10 that morning,
+not a draft, and unmerged. The run that built it was cut off somewhere between
+CI going green and the merge, which is exactly what the "save as you go"
+discipline exists for and is the second time this project has lost a run that
+way.
+
+So tonight was steps 3 to 6 of that change rather than a new one. What makes it
+worth an entry of its own is what reading the tree turned up.
+
+### A pull request description is not a commit
+
+The description of #106 carried a section headed "The second audit pass",
+describing a second hostile review of the fix, its verdict, one new artifact it
+found, the fix for that artifact, and three further corrections. **None of it
+was in any commit.** The last commit on the branch is the first audit's fix. The
+description was updated and the work was never written down anywhere that
+compiles, and because the pull request was already marked ready, nothing about
+its state said so: the draft check the next run makes would have walked straight
+past it.
+
+Three of the four claims were checkable against the tree in a minute, and all
+three were false of it:
+
+- The latch the description says was added does not exist. `grep` for anything
+  latching `clipGateRamps` finds nothing at all.
+- `Research/BACKLOG.md`'s own reference table still said Reaper's option is
+  "switched off **by default**", which the correction note eleven paragraphs
+  further down in the same file already disclaims as unpublished. The note
+  describing the fix was committed; the fix was not.
+- `MonitorRuleTest`'s failure message still said the word "Monitor" is "how the
+  input items open". No item in that menu opens with it: they are "Follow the
+  project rule", "Always monitor this input" and "Never monitor this input". The
+  rule the check enforces is right and the sentence defending it described a
+  string that does not exist.
+
+**This is the fault this file keeps recording, moved one level out.** A comment
+that claims the opposite of what the code does is bad because a reader believes
+the comment; a pull request description that claims the opposite of what the
+branch does is worse, because it is the first thing the next reader reads, it is
+what a reviewer approves, and it is the one artefact in this whole process that
+nothing executes. The 11-27 entry's shape, a sentence reasoning correctly about
+one quantity and concluding about another, needs a sibling: **a conclusion
+recorded in the place a reader trusts most, about work that was never done.**
+
+The practical rule for later nights: when picking up an unfinished change, do
+not trust its own description. Check the claims against the tree first, and
+check a non-draft pull request for them as well as a draft one, because a run
+can be cut off after it has marked the work ready.
+
+### The artifact that was described and not fixed
+
+It is real, and it is the mirror of the one the first audit fixed.
+
+Making the clip gates travel while the transport is stopped removed the tick of
+the previous take at the top of a take. It also meant that under
+`Rule::tapeMachine` an armed, monitored strip hears its input while stopped, so
+its arrangement is gated shut, and the moment somebody presses play the input
+goes away and the arrangement is wanted back. Slewed from silence at
+`GainRamp::levelSeconds` it arrives over **239 samples, which is 4.98 ms at
+48 kHz, and the first 128 samples of it average 0.269, which is 11.4 dB down**.
+A downbeat sitting at sample zero loses its attack, every time the transport
+starts. The old frozen ramp got that cell right by accident.
+
+The start of playback is not a gain change, which is what `latch` is for, and
+`AudioEngine.h`'s own comment on those ramps **already claimed this moment as
+one of its cases** while the code did not do it. So the comment was true of the
+design and false of the tree, which is the ordinary form of the same fault.
+
+Latched after `updateClipGateTargets` rather than at the edge where the edge is
+found, because the answer left standing by a stopped transport is the opposite
+one under exactly that rule. In the device callback rather than in
+`latchGainRamps`, which `renderOffline` also calls and where it would move live
+state from inside an export. And the flag is sticky, so a block the graph lock
+was not available for defers the latch to the first block that really reads the
+clips rather than dropping it.
+
+### What is checked, and what still cannot be
+
+The engine line cannot be tested, and that is now the fourth such decision in
+this corner, all listed in the pull request. What can be tested is the two
+halves either side of it, and both are:
+
+- `MonitorRuleTest` enumerates the whole state space and asserts that **exactly
+  one cell of 324 moves when the transport starts**, names it, and asserts the
+  direction. So a later change that made a second rule read the transport cannot
+  leave that one engine line answering for a case nobody thought about, which is
+  the only way this fix can rot.
+- `GainRampTest` measures the fade the latch removes, so the figures above come
+  from something that still runs, and asserts that a latched gate reads back
+  **exactly** its target over a whole block, at both ends of the travel and over
+  fifty thousand generated values. Exactness is the claim that matters: a latch
+  landing a thousandth short would still put a fade on the front of the
+  arrangement, only a shorter one.
+
 ## 2026-12-05: hearing the old take while you punch in, and the five references that disagree about it
 
 ### What was looked at
@@ -213,7 +310,7 @@ edges.** They disagree about the central question.
 | **Ardour** | **Switched off.** `MonitorState` is one three valued decision over input and disk together, and `disk_reader.cc:330` drives the disk gain to zero unless the `MonitoringDisk` bit is set. Hearing both is a named state, `MonitoringCue == MonitoringInput \| MonitoringDisk` | read-from-source |
 | **Pro Tools** | **Switched off**, in four phases around the punch. Avid: "monitors existing track material up until the punch point", "While punched in, the input signal is monitored", "On punch-out, monitoring switches back to the existing track material" | read-from-manual |
 | **Cubase / Nuendo** | **Summed, stated flatly.** "If you use monitoring via Nuendo, the input signal is mixed with the audio playback." The four Auto Monitoring modes gate the input only; the playback is never gated | read-from-manual |
-| **Reaper** | **Switched off by default, with a per track option to sum**, named "Monitor track media when recording", `I_RECMONITEMS`, 0 off and 1 on | read-from-manual |
+| **Reaper** | **Switched off, with a per track option to sum**, named "Monitor track media when recording", `I_RECMONITEMS`, 0 off and 1 on. Which of the two it ships on is not published: see the note under the open questions below, and the correction recorded on 12-05 | read-from-manual |
 | **Logic Pro** | **Summed.** "When Auto Input Monitoring is off, you hear the track's regions and its input signal during playback." The control gates the input, never the regions | read-from-manual |
 
 **So what this studio does today is not a bug by every reference's standard: it

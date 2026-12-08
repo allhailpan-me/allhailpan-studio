@@ -1569,11 +1569,13 @@ void theMediaNames()
     check (heard != silenced, "the two names must differ");
 
     // The real rule, which the first version of this check did not encode.
-    // What keeps these apart from the three input items in the same menu is
-    // not that they avoid the word "monitor", which both of them use, but that
-    // in both the ARRANGEMENT is the subject and the input is what it happens
+    // What keeps these apart from the override items in the same menu is not
+    // that they avoid the word "monitor", which both of them use, but that in
+    // both the ARRANGEMENT is the subject and the input is what it happens
     // under. So every one of these names must say "arrangement", and none may
-    // open with the word "monitor", which is how the override items open.
+    // open with the word "monitor", because a name that opened with it would
+    // be about monitoring rather than about the arrangement, and it is read
+    // directly beneath two items that are.
     //
     // The first version asserted only that a name saying "monitor" must also
     // say "arrangement", which both strings satisfy and so would a string
@@ -1581,6 +1583,14 @@ void theMediaNames()
     // to the code rather than to the claim, and an audit found it disagreeing
     // with the comment above `mediaName`, which at the time said the word was
     // avoided altogether.
+    //
+    // A second audit found the replacement's own justification wrong, and it
+    // is corrected here rather than quietly dropped. It said the word is "how
+    // the override items open". None of them opens with it: they are "Follow
+    // the project rule", "Always monitor this input" and "Never monitor this
+    // input", and in the two that use the word it is already a modifier of the
+    // input. The rule the check enforces is the right one; the sentence
+    // defending it described a string no item in that menu has.
     for (auto m : allMedia)
     {
         const std::string name = MonitorRule::mediaName (m);
@@ -1590,8 +1600,8 @@ void theMediaNames()
                "arrangement: " + name);
 
         check (name.rfind ("Monitor", 0) != 0,
-               "a media name must not open with Monitor, which is how the "
-               "input items open: " + name);
+               "a media name opening with Monitor is about monitoring rather "
+               "than about the arrangement: " + name);
     }
 
     // Neither may collide with an override's name, which is what somebody
