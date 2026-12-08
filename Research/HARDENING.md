@@ -141,10 +141,90 @@ the opposite of what the code does. A reader who believed the first of them
 would defend the check order and never look at the `>=` that is actually
 holding the line.
 
-### Still to do
+### Two faults, which are the same fault in two functions
 
-Close the seven gaps in the test, correct the three sentences, re-run the
-mutations, run the suite.
+Asking the test for a non-finite beat, which is what gap 14 above needed, found
+something the mutations had not: the guard answers a question nobody asked.
+
+**One guard, two questions.** Both `autoCurveValueAt` and `autoBendBias` tested
+`! std::isfinite` where they meant `std::isnan`. A NaN has no right answer, so
+any defined value will do and the point is only to keep it away from the search.
+An infinity is a different question, and in both cases the answer for it is
+already written down and already given to every finite number approaching it.
+
+| asked for | what every finite value up to 1e300 gives | what infinity gave |
+|---|---|---|
+| a beat past the end of the curve | the last point's value, because a curve holds flat outside its span | **the first point's value** |
+| a bend past full travel | a bias of 1/32, full travel | **a bias of 1/2, a straight line** |
+
+Measured, not argued: the probe that produced that table is in the commit
+message and the walk out towards infinity is in the test now, because the fault
+is a discontinuity rather than a wrong value and asserting at infinity alone
+would not have shown which of the two was wrong.
+
+So a curve had a discontinuity at infinity in the one function whose whole job
+out there is to hold flat, and the bend control reversed direction at one value:
+1e300 was the steepest shape available and infinity was the mildest.
+
+**Neither is reachable from the studio as it stands, and that is said plainly
+rather than left for a reader to assume either way.** The play head advances by
+`currentBpm / 60.0 / sampleRate`, which is non-finite only if a device reports a
+zero sample rate, and `normaliseAutoCurve` drops a non-finite bend before any
+lookup sees it. What is worth having is not the behaviour at infinity: it is
+that these are the two guards standing in front of a dereference of `end()` and
+a division by a degenerate bias, and until tonight nothing held either of them.
+Mutation 14, which removes the beat guard altogether, passed the whole suite
+before this and is caught by address sanitizer now, printing a heap buffer
+overflow.
+
+Both are mutations 46 and 47 in the harness, as the exact code that shipped, so
+neither can come back.
+
+### What the test holds now
+
+- **The bend reaches the curve**, in the drawn direction and by the drawn
+  amount, read through the public lookup rather than through the shape
+  function. The load bearing check is the header's own documented limit: a
+  curve drawn from 0.1 to 0.9 with a full bend is at 0.125 half way along it, a
+  thirty-second of the way. That is a closed form rather than another
+  evaluation of the expression under test, which is the distinction CLAUDE.md
+  draws about the wavetable's additive reference.
+- **Which side of the straight line**, strictly, at 400 positions inside the
+  segment for four bend amounts, on a rise and on a fall, stated as a position
+  so the two directions are one claim rather than two with the inequality
+  flipped. A bend that does nothing sits exactly on the line.
+- **The control has a direction**: turning the bend up holds the curve back
+  further, over nine amounts, which is what tells an ignored bend from an
+  inverted one.
+- **A bend belongs to the segment it leaves.** Three points with a bend on the
+  first only: the second segment has to be straight.
+- **A beat that is not a number**, over four curve shapes including a stacked
+  beat and a curve with no span at all, plus the walk out to both infinities,
+  plus that what comes back is finite by the time it reaches a control.
+- **A NaN bend is a straight line** by value rather than merely finite, and the
+  bias never reverses anywhere over the whole travel and past both ends.
+- **Which four thousand points the cap keeps**: the earliest beats, checked on
+  a reversed list and on an interleaved one, since the list the old check fed
+  it was already in beat order and could not tell the sort order from the cap
+  order.
+- **What `autoControlValue` does with a reading out of range or not a number**:
+  inside the travel, and at the bottom of it rather than the top.
+
+### Verification
+
+- `Research/automation-curve-mutations.py`: **48 mutations, 43 caught by the
+  test, 1 will not compile, 4 survived.** All four survivors are genuine no-ops
+  with the argument for each recorded in the harness, and one of them,
+  `front checked first`, is only a no-op because the comment that claimed
+  otherwise was corrected rather than the code.
+- One expected survivor turned out not to be one, and it is recorded in the
+  harness as a lesson rather than deleted: `front check loosened` was argued to
+  be a no-op because the segment arithmetic gives a position of zero at the
+  first point's own beat and the shape function is exact there. True of a curve
+  whose first beat carries one point. The test caught it on random curve 4,
+  where several points share the first beat and the right answer is the last of
+  that stack. A no-op argued from the ordinary case is not a no-op.
+- `./Tests/run.sh`: all test programs pass.
 
 ---
 
