@@ -24,6 +24,15 @@ What the mutations are aimed at, which is three separate things:
     puts the fallback on the other side, and then a project file with a
     corrupted attribute silences a strip's playback with nothing on screen to
     say why.
+  - THE LATCH, added on 12-08 with the fix for the artifact the second audit
+    found. The gates travel while the transport is stopped, so the first block
+    of playback starts from wherever a stopped transport left them, and the
+    start of playback is not a gain change. If `latch` is not exact, or is
+    exact at only one end of the travel, the arrangement fades in over five
+    milliseconds at the top of every take and a downbeat at sample zero loses
+    its attack. Mutations 32 to 38 are aimed at that, in both halves: the cells
+    where the transport edge moves the gate at all, and what the ramp does with
+    such a block.
   - THE CLOSED FORM. `valueAfter` is read once per sample per clip and has to
     agree with what `next` would have produced, because every other gain in
     this mixer is produced by `next`. An off by one there is a gain half a
@@ -33,9 +42,9 @@ What the mutations are aimed at, which is three separate things:
 WHAT THIS CANNOT REACH, said plainly rather than left to be assumed. JUCE
 cannot be compiled here, so the engine half of this change is not mutation
 tested: the per block target computation in `AudioEngine::updateClipGateTargets`,
-the per sample multiply in `renderAudioClips`, and the ramp advance in
-`advanceClipGates`. Those are covered by the `auditor` agent and by CI, not by
-this file. CLAUDE.md's standard is that a measured number has to still run and
+the per sample multiply in `renderAudioClips`, the ramp advance in
+`advanceClipGates`, and the start of playback edge that latches them. Those are
+covered by the `auditor` agent and by CI, not by this file. CLAUDE.md's standard is that a measured number has to still run and
 has to say what it measured, so the number this file reports is a number about
 two headers and not about the feature.
 
@@ -102,6 +111,12 @@ RENDER_EXEMPTION = """            if (rendering)
 
 OPEN_GATE_FAST_PATH = """            if (value == 1.0 && target == 1.0)
                 return 1.0;"""
+
+LATCH = "        void latch (double target) noexcept { value = target; }"
+
+WHILE_ARMED = "            case Rule::whileArmed:     return true;"
+
+TAPE_MACHINE = "            case Rule::tapeMachine:    return beingRecorded || ! transport.rolling;"
 
 MEDIA_TO_STORED = """        switch (media)
         {
@@ -391,6 +406,54 @@ MUTATIONS = [
      OPEN_GATE_FAST_PATH,
      """            if (value == 1.0 && target == 1.0)
                 return 0.999;"""),
+
+    # ---- the latch, and the cells that make it necessary -----------------
+    # Added 12-08. The first three are aimed at which cells the transport edge
+    # moves the gate in, which is the half of this that decides whether the
+    # engine's one line is in the right place at all. The rest are aimed at
+    # what the ramp does with the block that edge produces.
+    ("MonitorRule.h",
+     'the tape machine stops reading the transport',
+     'the gate no longer moves when the transport starts, so the latch answers for nothing and the rule is whileRecording under another name',
+     TAPE_MACHINE,
+     "            case Rule::tapeMachine:    return beingRecorded;"),
+
+    ("MonitorRule.h",
+     "the tape machine's transport term is inverted",
+     'the gate closes when the transport starts instead of opening, so the arrangement fades out at the top of playback rather than in',
+     TAPE_MACHINE,
+     "            case Rule::tapeMachine:    return beingRecorded || transport.rolling;"),
+
+    ("MonitorRule.h",
+     'a second rule reads the transport',
+     'a cell nobody reasoned about moves when the transport starts, which is the only way the latch can rot',
+     WHILE_ARMED,
+     "            case Rule::whileArmed:     return ! transport.rolling;"),
+
+    ("GainRamp.h",
+     'the latch does nothing',
+     'every discontinuity becomes a fade: the arrangement fades in at the top of every take and a bounce taken after a fader move fades at the front of the file',
+     LATCH,
+     "        void latch (double target) noexcept { }"),
+
+    ("GainRamp.h",
+     'the latch lands a thousandth short',
+     'the fade is still on the front of the arrangement, only shorter, and no ramp ever reports itself settled again',
+     LATCH,
+     "        void latch (double target) noexcept { value = target * 0.999; }"),
+
+    ("GainRamp.h",
+     'the latch is exact at one end of the travel only',
+     'a gate latched shut is latched open instead, so the arrangement plays at full level under the input it was told to make way for',
+     LATCH,
+     "        void latch (double target) noexcept { value = 1.0; }"),
+
+    ("GainRamp.h",
+     'the open gate fast path is reached from either side',
+     'a gate opening is open at once rather than travelling, so the ramp is bypassed on the way up and the fade this latch exists to remove was never there to measure',
+     OPEN_GATE_FAST_PATH,
+     """            if (value == 1.0 || target == 1.0)
+                return 1.0;"""),
 ]
 
 # A mutation that survives has to have a reason written here, and the harness
