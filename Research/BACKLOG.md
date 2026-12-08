@@ -1,5 +1,72 @@
 # Research backlog
 
+## Standing question: answered on 2026-12-08 by cutting v0.12.0, after two deferrals
+
+**v0.12.0 is out**, cut from `05d82d8`. The last tag was **v0.11.0** on
+2026-12-03, and `main` had reached **ten** commits past it over **five days**.
+Two of those are things the owner would notice within a minute of opening the
+studio: the per insert monitor override from `b44438a`, which is how you hear a
+microphone without arming it to record and how you keep a strip out of the room
+altogether, and the per insert arrangement gate from `b9a18f8`, so punching in
+no longer means hearing the previous take and your guitar at once. The rest is
+the hardening lane and two prose corrections.
+
+The 12-02 entry named the two conditions that would make it the night and both
+were met, so this is the deferral the standing question above says should not
+happen a third time. The reason was specific rather than general: two separate
+things a musician touches daily were sitting behind a build, both had been green
+on the merged tree for hours, and nothing in the span was unfinished or red.
+
+**What was checked rather than assumed.** All four CI jobs were green on
+`05d82d8` itself, which is the tree that shipped, before anything was
+dispatched, and all four came green again inside the release run. Nothing was in
+flight and `origin/main` had not moved, which matters because this file twice
+warns that two sessions dispatching over the same span would be worse than
+neither. The Windows configure step printed its proof in the release run rather
+than an earlier one:
+
+```
+-- ASIO support enabled from D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK
+```
+
+All three archives attached, and they were downloaded through the
+`releases/latest` redirect rather than inspected in the API: the redirect moved
+to v0.12.0 for all three, each is a real zip, and the macOS one is a universal
+binary with both architectures in it, which is the claim the workflow makes and
+nothing had been checking. The release body is the notes and not an empty string
+or a commit list. The sanitized suite was also run locally on the shipping tree,
+60 of 60 programs.
+
+**The summary paragraph needed no rewrite this time**, which is the check the
+11-26 entry added after it did. It already leads with both of this release's
+changes before it reaches "Below that, from v0.11.0", so the fault that entry
+found, a summary that failed to mention the thing the release was most about,
+does not recur here.
+
+**Two things worth having in the record.**
+
+The span is ten commits, not the eight it was described as. Counting from the
+tag rather than from what a session remembers merging is the only way to get
+that right, and it does not change the decision.
+
+And `f746f2a` corrected a figure in `RELEASE_NOTES.md` after v0.11.0 was
+published, so v0.11.0's own body still tells the owner the polarity flip
+crosses over in ten milliseconds at every trim setting, which is true only at
+the detent. The whole file is the release body, so v0.12.0 republishes the
+corrected version. A correction to the notes only reaches anybody at the next
+release, which is an argument for releasing sooner rather than a reason to
+hold.
+
+**Not a reason to hold, on the 11-17 entry's own argument:** nine `harden/`
+pull requests are open. They strengthen tests over code already merged, so they
+change what the next release is confident about rather than what this one
+contains.
+
+**Owed rather than forgotten**, and named in the notes instead of left to be
+found: the monitoring control on the toolbar still reads off, armed, on, and
+nothing up there says a strip can override it. That is held by
+`MainComponent.cpp`, which an open pull request owns.
+
 ## Standing question: deferred on 2026-12-02, with the reason, and the span named
 
 **No release cut tonight, and the reason is specific rather than the general
