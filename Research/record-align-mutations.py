@@ -415,7 +415,43 @@ MUTATIONS = [
 # changes no behaviour the header is responsible for. The reason has to say
 # why, and the run fails if one of these starts being caught, because that
 # means the reason has gone stale.
-EXPECTED_SURVIVORS = {}
+EXPECTED_SURVIVORS = {
+    "negative buffer size trusted":
+        "the floor is two times the buffer and the quantity it floors is never "
+        "negative, so a negative floor can never win the max. AudioDefaults::"
+        "roundTripSamples already clamps the buffer at zero on its own fallback "
+        "path, so its answer is zero or the reported total and never below zero",
+
+    "reported output clamped at zero":
+        "the same shape one function along: the one buffer floor it is compared "
+        "against is itself clamped at zero, so a negative reported output can "
+        "never be the larger of the two and its lower bound decides nothing",
+
+    "the record point clamp uses <=":
+        "at equality both branches return the same number. The clamped branch "
+        "returns recordStartBeat and the open one returns corrected, and the "
+        "case that distinguishes them is the case where those are equal",
+
+    "a negative wrap count is not floored":
+        "the count is read by nothing except the loop bound below it, and a "
+        "loop from zero to a negative number runs no iterations either way. "
+        "The nullptr test above it is what makes the list safe, not this",
+
+    "an empty capture is not refused":
+        "a capture of no frames reaches the pass loop and every pass it could "
+        "emit is refused by the audible test, because a pass of zero frames "
+        "cannot have more frames than its pre-roll. The early return is a "
+        "shortcut rather than a guard, and the answer is the same empty vector",
+}
+
+# Each of the five above was proven rather than argued: the original and the
+# mutated header were compiled into one program under two namespaces and swept
+# side by side, over every interesting triple of int figures, every rate and
+# trim in the hostile pool, the whole non-finite beat pool for the record point
+# comparison, and 400000 randomised captures for the pass splitter. Not one
+# differing answer. The sixth candidate, the finite guard in stamp, failed that
+# proof at a start beat of positive infinity, which is why it is a gap above
+# and not an entry here.
 
 
 def run_one(index):

@@ -12,7 +12,12 @@
 // points, and over thousands of generated recordings including the degenerate
 // ones: loops shorter than one buffer, wrap lists that arrive out of order,
 // captures shorter than the offset itself, tempos and beats that are not
-// numbers, and offsets of both signs. The negative sign has a check of its
+// positions, and offsets of both signs. "Not positions" covers more than a
+// NaN on purpose: the floor that pins a bad beat to the start of the
+// arrangement handles a NaN on its own, so a sweep of NaNs says nothing about
+// the guard above it, and a negative tempo passes a finite test. Both are in
+// here because mutation testing found the guards for them standing on
+// nothing. The negative sign has a check of its
 // own rather than sharing the property below, because it is handled
 // differently on purpose: see RecordAlign::passes.
 //
@@ -126,7 +131,16 @@ static void checkPassInvariants (const std::vector<RecordAlign::Pass>& passes,
                label + ": a pass reads outside the capture");
         check (p.preRollFrames >= 0 && p.preRollFrames < p.frames(),
                label + ": a pass's pre-roll is not inside the pass");
-        check (p.startBeat >= 0.0, label + ": a pass was placed before the start of the arrangement");
+        // Finite as well as not negative, and the two are one check because
+        // an infinity passes the second one. RecordAlign::stamp pins a beat
+        // that is not a position to the start of the arrangement with
+        // std::max (0.0, ...), and std::max (0.0, NaN) is 0.0, so a NaN beat
+        // is pinned by the floor whether the finite guard above it is there
+        // or not. Positive infinity is the one value that guard alone
+        // decides, which is why a >= 0 test by itself left it with nothing
+        // holding it.
+        check (std::isfinite (p.startBeat) && p.startBeat >= 0.0,
+               label + ": a pass was placed at a beat that is not a position");
 
         if (i == 0)
         {
@@ -389,6 +403,35 @@ static void offsetIsTheSumOfItsParts()
     checkEqual (RecordAlign::captureOffsetSamples (f), 504,
                 "a trim that is not a number was not treated as no trim");
 
+    // An infinite trim, which is the non-finite value the note above does not
+    // cover and the one that decides the guard on every platform rather than
+    // on none: std::clamp of an infinity is a perfectly good fifty
+    // milliseconds, so without the guard this is a trim and not no trim. The
+    // MIDI offset has had this check since it was written and the audio one
+    // did not, which is the whole of why the guard here had nothing holding
+    // it. Both signs, because the clamp has two ends.
+    f.trimMs = std::numeric_limits<double>::infinity();
+    checkEqual (RecordAlign::captureOffsetSamples (f), 504,
+                "an infinite trim was not treated as no trim");
+
+    f.trimMs = -std::numeric_limits<double>::infinity();
+    checkEqual (RecordAlign::captureOffsetSamples (f), 504,
+                "a trim of minus infinity was not treated as no trim");
+
+    // An absurd sample rate, which is a different fault from a trim out of
+    // range: here the trim is in range and the conversion to samples is what
+    // runs away with it. 768 kHz is the highest rate this studio opens a
+    // device at, and the cap is what stops a bounded number of milliseconds
+    // becoming an unbounded number of samples.
+    f.trimMs     = RecordAlign::maxTrimMs;
+    f.sampleRate = 1.0e12;
+    checkEqual (RecordAlign::captureOffsetSamples (f),
+                504 + (int) std::lround (RecordAlign::maxTrimMs * 768.0),
+                "an absurd sample rate was carried into the conversion");
+
+    f.trimMs     = 0.0;
+    f.sampleRate = 48000.0;
+
     f.trimMs = 10.0;
     f.sampleRate = 0.0;
     checkEqual (RecordAlign::captureOffsetSamples (f), 504,
@@ -414,6 +457,26 @@ static void offsetIsTheSumOfItsParts()
     f.outputLatency = 2000;
     checkEqual (RecordAlign::captureOffsetSamples (f), 4000,
                 "a round trip above the floor was dragged down or up to it");
+
+    // WHERE THAT FLOOR STOPS. It is a floor on the SUM, so it rescues a one
+    // sided report only while the reported total is under two buffers. A
+    // driver reporting a large figure for one direction and a zero for the
+    // other is believed about the zero, and the take lands one buffer late:
+    // 5.3 ms at this buffer size.
+    //
+    // Pinned rather than fixed, and the reasoning is in Research/HARDENING.md
+    // under this date. A floor per direction would close it and would invent
+    // a buffer of latency for a direction whose device does not exist, which
+    // is a real configuration, while every JUCE 9.0.3 backend already
+    // includes a period per direction whenever that direction's device does
+    // exist. So it is a limit of the chosen form rather than a fault, and it
+    // is written down here so that changing the form of the floor has to
+    // come past this line.
+    f.inputLatency  = 5000;
+    f.outputLatency = 0;
+    f.bufferSize    = 256;
+    checkEqual (RecordAlign::captureOffsetSamples (f), 5000,
+                "the floor on the sum changed shape without this check being revisited");
 
     f.inputLatency  = 240;
     f.outputLatency = 264;
@@ -471,6 +534,33 @@ static void offsetIsTheSumOfItsParts()
         check (RecordAlign::captureOffsetSamples (d) >= 0,
                "a driver reporting a negative latency pushed the take later");
     }
+
+    // Everything absurd at once, which is the counterpart of the same check
+    // on the MIDI offset. Each part is bounded on the way in and the sum is
+    // bounded on the way out, so nothing overflows an int and nothing absurd
+    // comes back. The MIDI offset had this and the audio one did not, so the
+    // clamp on the figure that places every audio take had nothing holding
+    // it at all.
+    RecordAlign::Figures wild;
+    wild.sampleRate    = 48000.0;
+    wild.inputLatency  = 2000000000;
+    wild.outputLatency = 2000000000;
+    wild.bufferSize    = 2000000000;
+    wild.engineLatency = 2000000000;
+    wild.trimMs        = 50.0;
+    checkEqual (RecordAlign::captureOffsetSamples (wild), 4194304,
+                "an absurd set of figures was not bounded");
+
+    // And the other direction, which has to stay legal rather than be
+    // clamped away: a trim larger than the whole round trip is the one way a
+    // negative offset happens, and RecordAlign::passes handles it on purpose.
+    wild.inputLatency  = -2000000000;
+    wild.outputLatency = -2000000000;
+    wild.engineLatency = -2000000000;
+    wild.bufferSize    = 256;
+    wild.trimMs        = -50.0;
+    checkEqual (RecordAlign::captureOffsetSamples (wild), 512 - 2400,
+                "an absurd set of negative figures was not bounded");
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +675,48 @@ static void degenerateCaptures()
     checkPassInvariants (before, 256, 0, "beats before the arrangement");
     for (const auto& p : before)
         check (p.startBeat >= 0.0, "a pass was placed before the start of the arrangement");
+
+    // A beat that is an infinity, which a NaN does not stand in for. The
+    // floor in RecordAlign::stamp is std::max (0.0, ...) and std::max of 0.0
+    // and a NaN is 0.0, so the NaN cases above are pinned to the start of the
+    // arrangement by the floor alone and say nothing about the finite guard
+    // over it. Positive infinity is the value that guard decides by itself,
+    // and a take stamped at an infinite beat is one the playlist cannot draw
+    // and nobody can scroll to. Both signs and both ends of the capture,
+    // because stamp is reached from the start beat and from every wrap.
+    const double inf = std::numeric_limits<double>::infinity();
+
+    for (const double beat : { inf, -inf })
+    {
+        std::vector<RecordAlign::Wrap> wild { { 64, beat } };
+
+        checkPassInvariants (RecordAlign::passes (256, 8.0, wild.data(), 1, 32, bps),
+                             256, 32, "wrap beat at an infinity");
+
+        checkPassInvariants (RecordAlign::passes (256, beat, nullptr, 0, 32, bps),
+                             256, 32, "start beat at an infinity");
+
+        // And on a negative offset, where the beat shift is added to it
+        // rather than being zero.
+        checkPassInvariants (RecordAlign::passes (256, beat, nullptr, 0, -32, bps),
+                             256, -32, "start beat at an infinity, moved later");
+    }
+
+    // A tempo that is negative, which is the half of the tempo guard a NaN
+    // does not reach: a NaN fails the finite test and a negative one does
+    // not. It shows only on a negative offset, because the beat shift is the
+    // one quantity the tempo multiplies, and there it is the difference
+    // between moving a take later and moving it earlier, which is the whole
+    // point of that branch.
+    for (const double backwards : { -bps, -1.0e9 })
+    {
+        const auto back = RecordAlign::passes (1000, 4.0, nullptr, 0, -480, backwards);
+        checkPassInvariants (back, 1000, -480, "negative tempo");
+
+        for (const auto& p : back)
+            check (p.startBeat >= 4.0,
+                   "a negative tempo moved a take earlier than it was captured");
+    }
 
     // A negative offset keeps all the audio and moves every stamp later
     // instead, because there is no way to drop frames backwards.
@@ -1584,10 +1716,25 @@ static void hostileFiguresAndPlacements()
         const int midi = RecordAlign::midiCaptureOffsetSamples (f);
         const int out  = RecordAlign::claimedOutputSamples (f);
 
+        // The audio pair, which this sweep did not reach at all while it swept
+        // the MIDI pair twenty thousand times. They are the figures that place
+        // every audio take, so being the half of this that goes untested is
+        // the wrong way round.
+        const int audio = RecordAlign::captureOffsetSamples (f);
+        const int trip  = RecordAlign::claimedRoundTripSamples (f);
+
         check (midi >= -(1 << 22) && midi <= (1 << 22),
                "a MIDI offset escaped the bound that keeps it out of an overflow");
         check (out >= 0 && out <= (1 << 22),
                "an output latency came back negative or unbounded");
+        check (audio >= -(1 << 22) && audio <= (1 << 22),
+               "an audio offset escaped the bound that keeps it out of an overflow");
+
+        // Never negative, whatever a driver claims. A negative round trip
+        // would push takes later for no reason, and it is also what the trim
+        // is measured against in LatencyProbe::trimMsFor.
+        check (trip >= 0 && trip <= 2 * (1 << 22),
+               "a claimed round trip came back negative or unbounded");
 
         if (failures > 0)
             return;

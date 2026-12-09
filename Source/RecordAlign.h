@@ -227,9 +227,23 @@ namespace RecordAlign
     inline int claimedRoundTripSamples (const Figures& f) noexcept
     {
         // Two buffers is the floor, applied here even when the driver did say
-        // something. A driver that answers for one direction and not the other
-        // is a real shape of answer, and it would otherwise be believed to be
-        // instant on the side it went quiet about.
+        // something, so a driver that went quiet is not believed to be
+        // instant. It is a floor on the SUM, and that is worth being exact
+        // about rather than describing it as a floor per direction, which it
+        // is not and which would be a different figure: it catches a driver
+        // that answered for one direction and zeroed the other only while the
+        // reported total is still under two buffers. Above that the zero is
+        // believed and the take lands up to one buffer late.
+        //
+        // Left in this form deliberately. A floor per direction would close
+        // that and would invent a buffer of latency for a direction whose
+        // device does not exist, which is a real configuration and not a
+        // hostile one, while every backend JUCE 9.0.3 ships already includes a
+        // period per direction whenever that direction's device does exist: so
+        // the shape this does not catch is one those backends do not produce,
+        // and ASIO, which can, zeroes both figures together rather than one.
+        // The case is pinned in RecordAlignTest so that changing the form of
+        // the floor has to come past it.
         //
         // The floor is empirical rather than a law of physics: every backend
         // JUCE 9.0.3 ships adds at least one period per direction whenever
