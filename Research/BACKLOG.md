@@ -566,16 +566,26 @@ hardening of the drawn automation curve, which is not user visible. Tonight's
 change is user visible and would be the first thing in a v0.13.0, so the
 question is real rather than skipped.
 
-It is deferred on the standing question's own first condition: a release wants
-all three platforms green on the tree that would ship, and this change had not
-merged when the decision was taken. Cutting a release of a tree that does not
-yet contain the night's work is the one thing worse than deferring again, and
-dispatching a build while a merge is in flight is how the 12-02 entry's four
-queued runs across three branches happened.
+It is deferred on the standing question's own first condition, and the honest
+version of that is narrower than the first draft of this paragraph said. The
+change **did** merge, green on the tests, on Windows and on Linux, as 9dfecfb,
+and the release note went in after it as ae4c2ad. What was not available was
+the thing the release rule actually asks for: all three platforms green on the
+tree that would ship. The merged tree's own build was still running and the
+release note commit's was still queued behind it when this run ended, with
+macOS not yet reporting on either, which is the same place the 12-02 and 12-08
+releases were held.
 
-The next run in this lane should cut v0.13.0 if this has merged green, because
-by then it will be one user visible change sitting unreleased with nothing
-holding it. The note for it is written.
+Dispatching a release build on top of two queued runs is how the 12-02 entry's
+four queued runs across three branches happened, so the queue is a reason in
+itself and not only the unknown macOS result.
+
+**The next run in this lane should cut v0.13.0 before choosing anything new**,
+and should not treat that as optional: by then it will be one user visible
+change sitting unreleased with nothing holding it, the third deferral on
+essentially the same span, and the note is already written and sitting under its
+own heading. The only thing to check first is that all three platforms came
+green on `main` at ae4c2ad or later.
 
 
 ## 2026-12-08: finishing the gate, and what a pull request description is not
