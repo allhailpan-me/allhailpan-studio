@@ -120,7 +120,7 @@ namespace MeterTap
         stripGains        /**< the fader, the pan, the mute and the cut, together */
     };
 
-    static constexpr int numStages = 3;
+    constexpr int numStages = 3;
 
     /** The moments in processInsert at which a reading could be taken, named
         by how many of the strip's stages have been applied by then.
@@ -141,6 +141,20 @@ namespace MeterTap
         afterEffects     = 2,   /**< the pre fader tap, the same instant SendTap takes */
         afterStripGains  = 3    /**< the insert's output, which is what it contributes */
     };
+
+    // A Moment IS the number of stages applied by then, and readAt is one
+    // comparison between that and a stage count, so the two numberings have to
+    // agree or every position reads at the wrong instant. Worth an assert
+    // rather than a comment: a fourth moment inserted in the middle of that
+    // list, a tap between the trim and the slots say, renumbers everything
+    // after it while stagesCarried does not move, and the symptom is every
+    // meter reading one stage early with nothing failing to say so.
+    static_assert ((int) Moment::beforeInputStage == 0
+                     && (int) Moment::afterInputStage == 1
+                     && (int) Moment::afterEffects == 2
+                     && (int) Moment::afterStripGains == numStages,
+                   "a Moment is named by how many of the strip's stages have run by then, "
+                   "which is the only reason readAt can compare one against a stage count");
 
     /** The three positions.
 
@@ -163,8 +177,8 @@ namespace MeterTap
         input         /**< before the trim and the polarity: what gets recorded */
     };
 
-    static constexpr int   numPoints    = 3;
-    static constexpr Point defaultPoint = Point::output;
+    constexpr int   numPoints    = 3;
+    constexpr Point defaultPoint = Point::output;
 
     /** How many of the strip's stages are in this point's reading.
 
@@ -176,6 +190,12 @@ namespace MeterTap
         carries the wrong stages is a number that is present and plausible. */
     inline int stagesCarried (Point point) noexcept
     {
+        // preFader's 2 is a literal where output's is numStages, and the
+        // asymmetry is deliberate rather than an oversight: output means "all
+        // of them" and follows a new stage automatically, while pre fader
+        // means "after the effects" and a stage added anywhere ahead of the
+        // slots has to be counted in here by hand. Whoever adds one: this
+        // number and the Stage list are the two places to change.
         switch (point)
         {
             case Point::input:    return 0;
@@ -251,7 +271,16 @@ namespace MeterTap
         stage, takes no live input and has no trim, and the other two positions
         would be readings of a strip that does not exist there. Ardour reaches
         the same place from the same reasoning, forcing MeterOutput on the
-        master and monitor busses in Route::init (route.cc:166-169). */
+        master and monitor busses in Route::init (route.cc:166-169).
+
+        THE MASTER CLAUSE IS AHEAD OF THE LIVE INPUT ONE ON PURPOSE, which is
+        the only thing the order of these two lines decides. Insert 0 never
+        takes a live input, so the pair should never both be true and the order
+        should never be reached. "Should never" is exactly the kind of claim
+        this project has watched come apart, so the clause that holds whatever
+        happens elsewhere goes first: there is no input stage on the master to
+        read, so the input tap there would be a reading of a strip that does
+        not exist, while the output tap is always a real answer. */
     inline Point resolve (Point chosen, bool isMasterInsert, bool hearingLiveInput) noexcept
     {
         if (isMasterInsert)

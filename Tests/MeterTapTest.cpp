@@ -452,9 +452,11 @@ void testOneMomentPerPositionAndNothingInTheGap()
     // mean anything, and what the strip model below rests on when it applies
     // one stage per moment. Asserted rather than trusted: a fourth tap added
     // in the middle of this list would renumber everything after it, and
-    // stagesCarried would then be pointing every position one moment early
-    // with nothing in the header to notice. There is no static_assert on this
-    // in MeterTap.h.
+    // stagesCarried would then be pointing every position one moment early.
+    // MeterTap.h carries a static_assert on this too, so the header would not
+    // compile; checked here as well because the assert and this check are
+    // about to be the two things a new moment has to get past, and a build
+    // failure says nothing about which positions moved.
     check ((int) (sizeof (allMoments) / sizeof (allMoments[0])) == MeterTap::numStages + 1,
            "a strip of " + std::to_string (MeterTap::numStages) + " stages has "
              + std::to_string (MeterTap::numStages + 1) + " moments a reading could be taken at");
