@@ -876,6 +876,38 @@ void AudioEngine::setInsertTrimDb (int index, double db) noexcept
     controls[(size_t) index].trimDb.store ((float) StripInput::clampTrimDb (db));
 }
 
+void AudioEngine::setInsertMeterPoint (int index, MeterTap::Point point) noexcept
+{
+    // Insert 0 is refused rather than clamped to the default, so that a caller
+    // asking for something the master cannot do is a no-op and not a silent
+    // write of a different value. See the declaration for why the master has
+    // only one position.
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    // No graph lock and no updateLatency on purpose. A meter is an
+    // observation: moving one changes no signal and adds no latency, and the
+    // rule that a tap point must never reach the compensation graph is
+    // SendTap.h's and applies here word for word.
+    controls[(size_t) index].meterPoint.store (point);
+}
+
+MeterTap::Point AudioEngine::getInsertMeterPoint (int index) const noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return MeterTap::defaultPoint;
+
+    return controls[(size_t) index].meterPoint.load();
+}
+
+MeterTap::Point AudioEngine::getInsertMeterPointInUse (int index) const noexcept
+{
+    if (index < 0 || index >= kNumInserts)
+        return MeterTap::defaultPoint;
+
+    return meterPointLive[(size_t) index].load();
+}
+
 double AudioEngine::getInsertTrimDb (int index) const noexcept
 {
     if (index <= 0 || index >= kNumInserts)
@@ -2296,6 +2328,16 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             // player feels.
             mixMonitorInput (inputChannelData, numInputChannels, numSamples);
 
+            // Before the inserts, because each of them obeys the answer rather
+            // than working it out, and here rather than beside
+            // updateClipGateTargets so that it sits next to the loop that
+            // reads it. It takes the device's input data because the input
+            // position is a reading of that and not of any insert's buffer:
+            // by this line mixMonitorInput has already summed the live input
+            // into the strip on top of the arrangement, so a magnitude taken
+            // there would be the take plus whatever else is on the insert.
+            updateMeterPoints (inputChannelData, numInputChannels, numSamples);
+
             // One law for the whole block, read once. Read inside the loop
             // instead and a change arriving mid block would be applied to some
             // inserts and not others, so the mix would be momentarily mixed
@@ -3132,11 +3174,42 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     auto& slot = insertSlots[(size_t) index];
     auto& ctl  = controls[(size_t) index];
 
+    // WHERE THIS STRIP'S METER IS READING, resolved once per block by
+    // updateMeterPoints and obeyed here. This function decides nothing about
+    // it: it asks MeterTap::readAt at each of the two moments it can take a
+    // magnitude at, and the position that reads before this function runs at
+    // all is published by updateMeterPoints itself. See MeterTap.h for the
+    // three positions and the reason this one is a lookup rather than a
+    // decision.
+    //
+    // Nothing is published if no moment matches, which cannot happen while
+    // every position reads at exactly one of them, and both the static_assert
+    // in MeterTap.h and the first check in MeterTapTest are about keeping that
+    // true. If it ever stopped being true the meter would decay to silence,
+    // which is a dead meter rather than a plausible wrong number.
+    const auto meterPoint = meterPointLive[(size_t) index].load();
+
+    bool  metered = false;
+    float meterL = 0.0f, meterR = 0.0f;
+
+    const auto takeReading = [&] (MeterTap::Moment moment)
+    {
+        if (metered || ! MeterTap::readAt (meterPoint, moment))
+            return;
+
+        // One scan per insert per block whatever the position, which is what
+        // the single tap this replaced cost. Three positions measured and two
+        // thrown away would be three times the work for one answer.
+        meterL  = slot.buffer.getMagnitude (0, 0, numSamples);
+        meterR  = slot.buffer.getMagnitude (1, 0, numSamples);
+        metered = true;
+    };
+
     // THE INPUT STAGE, which is the first thing on the strip and so the first
     // thing in this function: ahead of the effect slots below, ahead of the
-    // pre fader tap, ahead of the fader and ahead of the meter, which reads
-    // this same buffer after the slots. StripInput.h has the sources for that
-    // ordering, which every reference read agrees on.
+    // pre fader tap, ahead of the fader and ahead of two of the three places
+    // the meter can read. StripInput.h has the sources for that ordering,
+    // which every reference read agrees on.
     //
     // In here rather than in either loop, so a bounce gets it for the reason
     // CLAUDE.md gives: renderOffline calls this function too, and a stage on
@@ -3194,6 +3267,14 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         slot.buffer.copyFrom (0, 0, view, 0, 0, numSamples);
         slot.buffer.copyFrom (1, 0, view, std::min (1, outs - 1), 0, numSamples);
     }
+
+    // The meter's pre fader position reads here, at the same instant a pre
+    // fader send is taken from, which is the point of putting the two lines
+    // together: one of them is what the player's reverb is being fed and the
+    // other is the number on the strip beside it, and a studio where those
+    // two disagree about where "pre fader" is would be worse than one with
+    // neither.
+    takeReading (MeterTap::Moment::afterEffects);
 
     // THE PRE FADER TAP, which is here and nowhere else because here is the
     // only place it can be: after the effect slots and before the multiply
@@ -3382,8 +3463,17 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         }
     }
 
-    ctl.peakL.store (std::max (slot.buffer.getMagnitude (0, 0, numSamples), ctl.peakL.load() * 0.9f));
-    ctl.peakR.store (std::max (slot.buffer.getMagnitude (1, 0, numSamples), ctl.peakR.load() * 0.9f));
+    // The output position: after the fader, the pan, the mute and the ramps.
+    // This is where the meter has always read and it is still the default, so
+    // a project that says nothing about a metering point reads exactly what it
+    // read before this existed. MeterTap.h has why the position is called
+    // output rather than post fader, which is that this studio's tap is
+    // Ardour's MeterOutput and Cubase's Post-Panner and is not what either
+    // product means by post fader.
+    takeReading (MeterTap::Moment::afterStripGains);
+
+    if (metered)
+        publishMeter (ctl, meterL, meterR);
 }
 
 // ---------------------------------------------------------------------------
@@ -3556,6 +3646,111 @@ void AudioEngine::updateClipGateTargets (int numInputChannels) noexcept
                                             monitorViewFor (i, numInputChannels).state,
                                             insertMonitorMedia[(size_t) i].load())
                   ? 1.0 : 0.0;
+}
+
+void AudioEngine::publishMeter (InsertControls& ctl, float left, float right) noexcept
+{
+    // The fall is unchanged from the single tap this replaced, and it is in
+    // one function rather than at each tap so that three positions cannot end
+    // up with three ballistics. It is a decay per block, which means it falls
+    // faster at a smaller buffer size: that is a property of the meter rather
+    // than of this change, it is left exactly as it was found, and it is
+    // written down in Research/BACKLOG.md as the next thing to look at here.
+    ctl.peakL.store (std::max (left,  ctl.peakL.load() * 0.9f));
+    ctl.peakR.store (std::max (right, ctl.peakR.load() * 0.9f));
+}
+
+void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
+                                     int numInputChannels, int numSamples) noexcept
+{
+    const auto mode = monitorMode.load();
+    const auto rule = monitorRule.load();
+
+    // Latched once before the loop, exactly as mixMonitorInput and
+    // updateClipGateTargets latch it and for the same reason: every insert in
+    // one block has to be decided under one transport state.
+    const MonitorRule::Transport transport { playing.load() };
+
+    // A BOUNCE CARRIES NO MONITORING, which is the same rule as `rendering` in
+    // processInsert and exportingFullyCompensated next door, and it is said in
+    // code here rather than left to follow from renderOffline passing no input
+    // data. The two are not the same claim: no input data means there is
+    // nothing to measure, and this means the input position is not reached in
+    // the first place. Relying on the first to produce the second would be a
+    // behaviour that holds by accident, which is how the faults in this file
+    // usually start.
+    const bool rendering = offlineActive.load();
+
+    // The master, written rather than left to the loop bound below, because
+    // this array is read by index and an entry nothing ever writes is an entry
+    // somebody later assumes is meaningful. The same reason
+    // updateClipGateTargets writes clipGateTarget[0] by hand.
+    meterPointLive[0].store (MeterTap::resolve (MeterTap::defaultPoint, true, false));
+
+    for (int i = 1; i < kNumInserts; ++i)
+    {
+        auto& ctl = controls[(size_t) i];
+
+        const auto view = monitorViewFor (i, numInputChannels);
+
+        // The monitoring decision itself, not the monitor's ramp and not its
+        // target. A tap that moved with the crossfade would flap every time
+        // somebody changed input, because mixMonitorInput fades out, swaps at
+        // silence and fades back in, and for those few milliseconds the ramp
+        // says nothing is being heard while the player is plainly still
+        // monitoring that strip. What the meter follows is what the controls
+        // say, which is this.
+        const bool listening = ! rendering
+                            && MonitorRule::inputAudible (mode, rule, transport, view.state);
+
+        const auto point = MeterTap::resolve (ctl.meterPoint.load(), false, listening);
+
+        meterPointLive[(size_t) i].store (point);
+
+        if (! MeterTap::readAt (point, MeterTap::Moment::beforeInputStage))
+            continue;   // the scan below is paid for only by a strip metering its input
+
+        // What the recorders write, which is the resolved channels rather than
+        // the ones the monitor fade is still reading: a meter should show the
+        // input that has been chosen at once, where the monitor has to get
+        // there through silence to avoid a click.
+        //
+        // An insert whose input does not resolve against the open device has
+        // nothing to read, and reads silence. That is the honest answer and it
+        // is the same one Ardour gives a track with nothing connected, and it
+        // is also what a bounce gets: renderOffline asks this with no input
+        // data at all, so a strip set to the input position reads nothing
+        // through an export, because nothing is coming in during one.
+        float left = 0.0f, right = 0.0f;
+
+        if (inputChannelData != nullptr && view.pick.valid)
+        {
+            const int readLeft  = view.pick.left;
+            const int readRight = view.pick.right;
+
+            if (readLeft >= 0 && readLeft < numInputChannels
+                && readRight >= 0 && readRight < numInputChannels)
+            {
+                const auto* l = inputChannelData[readLeft];
+                const auto* r = inputChannelData[readRight];
+
+                // A mono source resolves both sides to the same channel, so
+                // one null pointer is the device declining to hand over a
+                // channel rather than a mono pick. See InputSource.h.
+                if (l == nullptr) l = r;
+                if (r == nullptr) r = l;
+
+                if (l != nullptr)
+                    for (int n = 0; n < numSamples; ++n)
+                    {
+                        left  = std::max (left,  std::abs (l[n]));
+                        right = std::max (right, std::abs (r[n]));
+                    }
+            }
+        }
+
+        publishMeter (ctl, left, right);
+    }
 }
 
 void AudioEngine::mixMonitorInput (const float* const* inputChannelData,
@@ -4406,6 +4601,20 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
         if (firstBlock)
         {
             latchGainRamps (renderLaw);
+
+            // A bounce carries no monitoring, so no strip's meter follows an
+            // input through one and every one of them reads the position that
+            // was chosen. Asked with no input data and no channels, which is
+            // the truth about a render rather than a special case: there is
+            // nothing coming in, so a strip set to the input position reads
+            // silence through the export.
+            //
+            // Once rather than per block, because nothing it reads can change
+            // during a render, and because leaving the live block's answers
+            // standing would be exactly the stale monitoring state inside an
+            // export that exportingFullyCompensated exists to prevent.
+            updateMeterPoints (nullptr, 0, 0);
+
             firstBlock = false;
         }
 

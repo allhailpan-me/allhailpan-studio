@@ -20,6 +20,7 @@
 #include "SoloGraph.h"
 #include "SendTap.h"
 #include "StripInput.h"
+#include "MeterTap.h"
 #include "MonitorRule.h"
 #include "TransportSilence.h"
 #include "HoldPedal.h"
@@ -285,6 +286,27 @@ public:
         std::atomic<bool>  soloIsolate { false };
 
         std::atomic<float> peakL  { 0.0f }, peakR { 0.0f };
+
+        // WHERE THOSE TWO ARE READ FROM, which used to be one place and could
+        // not be moved. See MeterTap.h for the three positions, what each
+        // reading carries, and why the last one is called output rather than
+        // post fader.
+        //
+        // The fault it fixes is worth keeping next to the field: both
+        // recorders are upstream of the strip, so on an armed, monitored
+        // strip the meter showed the take after a trim, after eight effect
+        // slots, after a fader and after a pan, and the file on disk carried
+        // none of them. A fader at minus ten read minus ten quieter than the
+        // take it was writing.
+        //
+        // Value initialised, which lands on MeterTap::Point{} and therefore
+        // on zero. That has to be the default position and not merely the
+        // first enumerator, because it is also what an .ahp written before
+        // this existed means by saying nothing, what a fresh insert starts at
+        // and what a cleared mixer comes out as, and all three have to be the
+        // tap this studio has always had. The static_assert below is what
+        // keeps those four facts from drifting apart, as SendTap's does.
+        std::atomic<MeterTap::Point> meterPoint {};
         std::array<std::atomic<bool>, kNumFxSlots> bypass {};
 
         // Aux sends. sendTo is the destination insert, or 0 for off (sending
@@ -310,6 +332,11 @@ public:
     static_assert (SendTap::Tap{} == SendTap::defaultTap,
                    "a value initialised sendTap must be the default tap: it is what an "
                    "older project, a fresh insert and a cleared mixer all come out as");
+
+    static_assert (MeterTap::Point{} == MeterTap::defaultPoint,
+                   "a value initialised meterPoint must be the default position: it is what "
+                   "an older project, a fresh insert and a cleared mixer all come out as, and "
+                   "all three have to be the tap the studio has always had");
     InsertControls& insert (int index) noexcept { return controls[(size_t) juce::jlimit (0, kNumInserts - 1, index)]; }
 
     /** How a panner turns a position into two gains.
@@ -353,6 +380,35 @@ public:
 
     void setInsertPolarity (int insert, int channel, bool shouldInvert) noexcept;
     StripInput::Polarity getInsertPolarity (int insert) const noexcept;
+
+    /** Where one strip's meter reads. See MeterTap.h.
+
+        THIS MUST NEVER REACH THE COMPENSATION GRAPH, and it is the same rule
+        SendTap.h states for a send's tap point: a meter is an observation, so
+        moving one changes no signal, adds no latency and can make no bounce
+        differ from what was heard. So this setter does not take the graph lock
+        and does not call updateLatency, unlike every control that moves a
+        signal path. Anything added here that did reach the graph would make a
+        meter a mixing control, which is the one thing it must not be.
+
+        Insert 0 is refused, for the reason resolve gives: the master has no
+        input stage to read and takes no live input, so two of the three
+        positions would be readings of a strip that does not exist there. The
+        refusal is here rather than left to resolve so that the stored value
+        and the live one cannot disagree, which would show as a menu with a
+        tick beside a position the meter is not using. */
+    void setInsertMeterPoint (int insert, MeterTap::Point point) noexcept;
+    MeterTap::Point getInsertMeterPoint (int insert) const noexcept;
+
+    /** The position actually being metered, which is not always the one above:
+        while a strip is hearing its live input the meter follows the input
+        whatever was chosen. See resolve in MeterTap.h for the references.
+
+        Published by the audio thread once per block, so the strip can say
+        which position is live rather than only which was picked. A meter
+        reading somewhere other than where its control says is a meter
+        somebody will stop trusting. */
+    MeterTap::Point getInsertMeterPointInUse (int insert) const noexcept;
 
     /** Both controls of one strip as the audio thread reads them, which is also
         what the save path writes and what the test asks about. */
@@ -1513,6 +1569,37 @@ private:
     void updateClipGateTargets (int numInputChannels) noexcept;
 
     void advanceClipGates (int numSamples) noexcept;
+
+    // ---- where each strip's meter is reading this block ----
+    //
+    // Resolved once per block for every insert, before the inserts are
+    // processed, from the same gatherer monitorViewFor is and by asking
+    // MonitorRule the same question mixMonitorInput asks. That is deliberate
+    // and it is the arrangement updateClipGateTargets already uses: the
+    // gathering is shared so the two cannot drift about which inserts are
+    // hearing an input, while each caller asks the question its own job needs.
+    //
+    // Published as an atomic because the mixer strip reads it too, to show
+    // which position is live when the chosen one is being overridden.
+    std::array<std::atomic<MeterTap::Point>, kNumInserts> meterPointLive {};
+
+    // The input reading is not a tap on an insert's buffer and cannot be.
+    // By the time processInsert runs, mixMonitorInput has already added the
+    // live input into that buffer on top of the channel outputs and whatever
+    // the arrangement is playing, so a magnitude taken there would be the
+    // take plus the old take plus everything else on the strip. What the
+    // recorders write is the device's own channels for this insert, which is
+    // what this reads, before the monitor gain and before the input stage.
+    // That is Ardour's MeterInput in substance as well as in name: it sits
+    // ahead of its disk writer for the same reason.
+    //
+    // So the input position is published from here and the other two from
+    // processInsert, and both go through publishMeter so there is one fall
+    // and one place it is written.
+    void updateMeterPoints (const float* const* inputChannelData,
+                            int numInputChannels, int numSamples) noexcept;
+
+    void publishMeter (InsertControls& ctl, float left, float right) noexcept;
 
 
     // Mix analysis. Measured on the audio thread, read by the interface.
