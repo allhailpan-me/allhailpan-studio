@@ -426,15 +426,157 @@ the header so nobody re-adds the saved copy.
 
 ### What is checked
 
-`Tests/MeterTapTest.cpp`, with the engine line itself the part that cannot be
-compiled here, which is the fifth such decision in this corner and is listed in
-the pull request with the other four.
+`Tests/MeterTapTest.cpp`, thirteen checks, with the engine wiring itself the
+part that cannot be compiled here, which is the fifth such decision in this
+corner and is listed in the pull request beside the six single line mutations of
+that wiring which the whole suite passes.
 
-To be filled in as the test lands.
+The strongest check is the exhaustive sweep over all seventy two states of
+`resolve`, and it is strongest because it writes Ardour's rule out
+independently rather than calling the function under test. That is what caught
+the fault below.
+
+Thirty eight mutations, thirty four caught by the tests, four rejected by the
+compiler, none surviving. Measured by deleting each check and re-running every
+mutation, the checks that own something outright are what is actually metered
+(thirteen), what an `.ahp` stores (six), the menu order and the clamp (three),
+and the names against what they carry (one). The eight placement checks overlap
+deliberately and not one of them is the sole catcher of anything.
+
+### The audit, which found the feature shipped dead
+
+One serious finding, four real ones, three small, and seven categories clean.
+All fixed. The serious one is the night's lesson and it is this file's usual
+shape, one more time.
+
+**The override resolved off `MonitorRule::inputAudible`, which returns false
+unconditionally when the project's monitor choice is `off`, and off is the
+shipped default.** So the override could not fire in the configuration the
+studio ships in. Somebody recording a guitar with the studio's monitoring off,
+which is exactly what anybody listening through their interface's own direct
+monitor does, got the old post fader reading through every take: the number this
+entry opens by calling present, plausible and wrong, left in place by the change
+written to remove it.
+
+The cause was a misreading of the reference the entry above cites. Ardour's
+condition is
+
+```
+meter_input = _record_prepared && ! (rolling && ! recording && auto_input)
+```
+
+The arm is the whole predicate and the clause after it is one exception inside
+it. The first version of `MeterTap.h` made that exception the whole predicate,
+and the paragraph defending it is quoted in the pull request: it said the rule
+is "meter the input when the input is what you are hearing", which reads as the
+same idea and is not. **A sentence that reasoned correctly about what you hear
+and concluded about what you capture.** The 11-27 entry's shape, in the argument
+rather than in the signal, in a file whose own header comment warns about it
+twice.
+
+Worth keeping for the method rather than only the fix: what caught it was
+reading the cited source again rather than reading the code. The code did
+faithfully what the header said, the test asserted what the header said, and
+thirty five mutations agreed with all three. Nothing inside the change could
+have found it, because the fault was in the specification the whole change was
+built from. The only check that sees that class of fault is going back to the
+primary source with the implementation in hand, which is what an auditor who
+has not spent the night convincing itself is for.
+
+The mirror image was in there too and the same fix covers it:
+`Override::always`, which is how somebody checks a microphone on a strip they
+have not armed, was pinning that strip's meter to its input for ever, with the
+menu showing a tick beside a position the meter never read. No reference pins
+the meter on a route nobody has armed.
+
+The other four findings, each a real fault:
+
+- **A strip metering its input had a frozen meter for the whole of an export.**
+  `updateMeterPoints` was called once, in `renderOffline`'s `firstBlock` branch,
+  under a comment arguing that nothing it reads can change during a render. That
+  argument is true of resolving and false of publishing, and the function does
+  both: called once, the strip got one reading of ninety per cent of whatever
+  the live session had last left on it and then held that figure for the length
+  of the bounce, so a strip that was peaking red before the export stayed red
+  throughout it. **Two jobs in one function, and the cadence of the quieter one
+  taken from the louder one.**
+- **Choosing the input position on an instrument strip was two clicks to a dead
+  meter**, sitting at zero while a take was being captured off that strip,
+  because the input position reads a device socket and an instrument strip has
+  none. The position is declined where no input is assigned, and the header now
+  says plainly that the instrument recorder's tap is metered by no position
+  rather than letting the input position claim to show everything recorded.
+- **The fader tooltip was stale in exactly the moments it exists for.** Arming
+  a strip and pressing play moves the live position and nothing on that path
+  refreshes a strip, so the tooltip named the old one. Rebuilt now on the frames
+  the position actually moves.
+- **`isOverridden` and `shortName` were dead in `Source`**, each with a comment
+  describing a caller that was never built: a strip label with three characters
+  in it, and a strip asking a question it has not got the state to ask. Both
+  removed. A comment claiming the opposite of what the tree does, again, and
+  both of them written in the same night as the entry above about exactly that.
+
+### The mutation harness was publishing a figure it had stopped measuring
+
+Found by the same audit and worth its own heading, because it is the 12-08
+entry's lesson with the subject changed.
+
+`Research/meter-tap-mutations.py` was committed reporting thirty five of thirty
+five. The very next commit reworded three declarations in the header, four
+mutations' inner `.replace` stopped matching, and the harness went on scoring
+them: a no-op compiles clean and the test passes, which it printed as
+**SURVIVED**, the strongest possible result. Two more went the same way later
+the same night when `resolve`'s signature changed. Two of the six were the
+mutations backing the entry's central compatibility claim, so the published
+number covered exactly the claim it was cited for and did not test it.
+
+Anchor matching was never enough: a mutation has to be checked for having
+changed the file at all. That check is in the harness now, next to the stale
+anchor check it is the quiet cousin of, and a no-op is reported as a broken
+mutation rather than as an uncaught one. **Nothing in CI runs this file**, so
+nothing else would ever have noticed.
+
+### Three things left alone, with the reason
+
+- **The meter's fall is a decay per block**, `peak * 0.9f`, so it falls faster
+  at a smaller buffer size. That is older than this change, it is left byte for
+  byte as it was found, and it is named here as the next thing to look at in
+  this corner. It belongs to the hardening lane rather than this one: it is a
+  ballistic with no reference behind it, and getting it right means a figure in
+  decibels per second and a sample rate, which is a measurement rather than a
+  feature.
+- **`meterPointLive` is not reset by `ProjectIO::resetEngine`.** It self heals
+  on the next block that takes the graph lock, so the only consequence is that
+  the fader tooltip can name the previous project's live position while the
+  device is idle. Left rather than fixed because the array is audio thread
+  output and not state, and resetting engine output from the loader is the
+  wrong shape; said here so the next reader does not have to work that out.
+- **`monitorViewFor`'s comment still says "one resolve per insert per block"**
+  and there are now three callers. It was already two on `main`, so this change
+  makes an existing stale comment worse rather than introducing one. Not
+  corrected here because the file is shared with the hardening lane's reading
+  of the same function and a one line prose fix in it is not worth a conflict.
 
 ### The release decision
 
-To be answered at the end of the run.
+**No release cut tonight, and the reason is the rule rather than the tree.**
+
+The last tag is v0.12.0, cut on 12-08. `main` is one commit past it, the
+hardening of the drawn automation curve, which is not user visible. Tonight's
+change is user visible and would be the first thing in a v0.13.0, so the
+question is real rather than skipped.
+
+It is deferred on the standing question's own first condition: a release wants
+all three platforms green on the tree that would ship, and this change had not
+merged when the decision was taken. Cutting a release of a tree that does not
+yet contain the night's work is the one thing worse than deferring again, and
+dispatching a build while a merge is in flight is how the 12-02 entry's four
+queued runs across three branches happened.
+
+The next run in this lane should cut v0.13.0 if this has merged green, because
+by then it will be one user visible change sitting unreleased with nothing
+holding it. The note for it is written.
+
 
 ## 2026-12-08: finishing the gate, and what a pull request description is not
 
