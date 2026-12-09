@@ -7,6 +7,46 @@ Newest first.
 
 ---
 
+## 2026-12-09: where a take lands, and the passes a loop recording is cut into
+
+### What is being looked at
+
+`Source/RecordAlign.h` and `Tests/RecordAlignTest.cpp`: the arithmetic that
+decides what musical position a captured performance is written down at, how
+much of the front of a capture belongs before that position, and where a loop
+recording's pass boundaries fall. Live code: `AudioEngine.cpp` latches
+`captureOffsetSamples` once per take in `startAudioRecording` and calls
+`placeMidiEvent` per event in the device callback; `MainComponent.cpp` turns
+the passes into clips in a take folder.
+
+Picked under CLAUDE.md's third heading rather than its first two. The first is
+exhausted: `Fx/Unit.h` is still the only JUCE free header in `Source` with no
+test, still nothing in the tree includes it, and `Fx/Plugin.h` still does not
+exist, which is why five previous nights have passed over it. The newest merged
+work, #109's metering point, was read first and is recorded below as audited
+clean, including the five engine wiring breakages its own pull request names as
+untested.
+
+`RecordAlign.h` was chosen among the unhardened tests for the consequence of
+being wrong. CLAUDE.md records four faults in the code this header replaced,
+all four of which shipped in releases, and says why: the figure lived in the
+window where nothing tested it. One of the four threw away the last
+milliseconds of every loop pass. This is also the corner where being wrong is
+hardest to notice: nothing errors, nothing crackles, no meter moves, and the
+guitar is simply behind the drums.
+
+It has never been audited by anybody who did not write it. It appears in this
+log three times and all three are passing references to other targets.
+
+### What is left to do
+
+- [ ] Mutation testing of `RecordAlign.h` against the existing test
+- [ ] Judgement on each survivor: gap or genuine no-op
+- [ ] Close the gaps, or record them with the reasoning
+- [ ] `./Tests/run.sh` green
+
+---
+
 ## 2026-12-08: the drawn automation curve, which has to agree with the line on the screen
 
 ### What is being looked at
