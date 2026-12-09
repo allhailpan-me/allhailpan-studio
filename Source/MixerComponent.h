@@ -783,6 +783,35 @@ private:
                              "What is already recorded is untouched: this is the mix, not the take.");
         }
 
+        // On the fader, because the meter beside it is ten pixels wide and has
+        // nowhere to put three characters, and because the fader is the thing
+        // the reading may or may not have been through. A meter reading
+        // somewhere other than where its control says is a meter somebody
+        // stops trusting, so the strip says where it reads rather than leaving
+        // it to be worked out.
+        //
+        // Both positions are named when they differ: the one in use and the
+        // one chosen. Saying only the live one would look like the choice had
+        // been forgotten, and saying only the choice is the thing that makes a
+        // meter untrustworthy in the first place.
+        void refreshMeterTooltip()
+        {
+            const auto chosen = owner.engine.getInsertMeterPoint (index);
+            const auto live   = owner.engine.getInsertMeterPointInUse (index);
+
+            shownMeterPoint = live;
+
+            fader.setTooltip (
+                juce::String ("The meter beside this fader reads the ")
+                    + MeterTap::displayName (live)
+                    + (live == chosen
+                           ? juce::String (".")
+                           : ", because this strip is recording or armed to: a meter on a "
+                             "strip being captured shows what is going to the file. Set to "
+                             "the " + juce::String (MeterTap::displayName (chosen)) + ".")
+                    + " Right click the strip to change it.");
+        }
+
         void refresh()
         {
             auto& ctl = owner.engine.insert (index);
@@ -837,18 +866,7 @@ private:
             // choice had been forgotten, and saying only the choice is the
             // thing that makes a meter untrustworthy in the first place.
             if (index > 0)
-            {
-                const auto chosen = owner.engine.getInsertMeterPoint (index);
-                const auto inUse  = owner.engine.getInsertMeterPointInUse (index);
-
-                fader.setTooltip (
-                    juce::String ("The meter reads the ") + MeterTap::displayName (inUse)
-                        + (inUse == chosen
-                               ? juce::String()
-                               : ", while this strip is hearing its input. Set to the "
-                                     + juce::String (MeterTap::displayName (chosen)))
-                        + ". Right click the strip to change it.");
-            }
+                refreshMeterTooltip();
 
             mute.setButtonText (ctl.mute.load() ? "muted" : "on");
             mute.setToggleState (! ctl.mute.load(), juce::dontSendNotification);
@@ -1089,7 +1107,23 @@ private:
             }
         }
 
-        void repaintMeter() { repaint (meterArea.expanded (0, 1)); }
+        void repaintMeter()
+        {
+            // The live metering point moves without anything else on the strip
+            // changing: arming it, pressing record and the transport rolling
+            // all move it, and none of those refreshes a strip. So it is
+            // checked here, on the one path that runs every frame, and the
+            // tooltip is rebuilt only on the frames it has actually moved.
+            //
+            // An audit found the tooltip stale in exactly the moments it
+            // exists for: under Rule::tapeMachine, arming a strip and pressing
+            // play moved the live point and left the tooltip naming the old
+            // one, which is worse than no tooltip at all.
+            if (index > 0 && owner.engine.getInsertMeterPointInUse (index) != shownMeterPoint)
+                refreshMeterTooltip();
+
+            repaint (meterArea.expanded (0, 1));
+        }
 
         void mouseDown (const juce::MouseEvent& e) override
         {
@@ -1433,11 +1467,24 @@ private:
                 juce::PopupMenu metering;
                 const auto chosenPoint = owner.engine.getInsertMeterPoint (index);
 
+                // The input position reads the device channels this strip is
+                // wired to, so on a strip with no input assigned it reads
+                // silence, which is true and is not useful. An audit found the
+                // case that makes it worth refusing rather than explaining: a
+                // strip fed by an instrument has no device input at all, so
+                // choosing it there is two clicks to a meter that sits at zero
+                // for ever while a take is being captured off that strip.
+                // MeterTap.h says why the instrument recorder's own tap is
+                // metered by no position.
+                const bool hasInput = owner.engine.getInsertInput (index).assigned;
+
                 for (int i = 0; i < MeterTap::numPoints; ++i)
                 {
                     const auto p = MeterTap::pointAt (i);
+                    const bool reachable = hasInput || p != MeterTap::Point::input;
+
                     metering.addItem (80 + MeterTap::pointToStored (p),
-                                      MeterTap::displayName (p), true, p == chosenPoint);
+                                      MeterTap::displayName (p), reachable, p == chosenPoint);
                 }
 
                 m.addSubMenu ("The meter on this strip reads", metering);
@@ -1677,6 +1724,12 @@ private:
         // reference that publishes a model does.
         juce::TextButton monitorOverride { "auto" };
         juce::Rectangle<int> meterArea;
+
+        // Which position the fader's tooltip currently names, so that the
+        // frame by frame path can tell whether it has gone stale without
+        // rebuilding the string sixty times a second. Seeded at the default,
+        // which refresh() then overwrites on the first pass.
+        MeterTap::Point shownMeterPoint = MeterTap::defaultPoint;
     };
 
     //==========================================================================

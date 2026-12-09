@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "MonitorRule.h"
+
 /*
     THE METERING POINT: where on a mixer strip the level meter reads.
 
@@ -87,6 +89,29 @@
     There is no custom position. Ardour's is a draggable processor in the
     processor box, limited by its own comment to "after trim to before
     panner/main_outs", and there is no processor box here to drag one in.
+
+    THE INPUT POSITION READS A SOCKET, AND THE INSTRUMENT RECORDER IS NOT
+    METERED BY ANY POSITION. Written down rather than left to be discovered,
+    because the paragraph at the top of this file says the point of this
+    position is to show what is being recorded, and that is true of one of the
+    studio's two recorders and not of the other.
+
+    The input recorders tap the device, so the input position measures exactly
+    the samples they write: Recorder::push copies them with no gain of any
+    kind. The instrument recorder does not tap a socket at all. It taps a
+    channel's own output inside the mixer, which is why RecordAlign gives it no
+    offset: there is no round trip in front of it. Nothing here meters that
+    tap.
+
+    So on a strip fed by an instrument rather than by an input, the input
+    position reads silence, because that strip has no device input to read.
+    That is the truth rather than a fault, and the mixer declines to offer the
+    position on a strip with no input assigned so it cannot be chosen by
+    accident, though a project could still carry the choice from before an
+    input was cleared. A fourth position for the instrument tap is the obvious
+    next thing in this corner and is deliberately not guessed at: it reads a
+    different signal from the other three, ahead of the fold to stereo, and it
+    wants the sources read rather than an afternoon's work.
 
     PER STRIP, AGAINST THE COUNT, WHICH IS WORTH BEING HONEST ABOUT. Global is
     the majority: Cubase, Pro Tools, Logic and Reaper, five to two counting
@@ -221,17 +246,38 @@ namespace MeterTap
         return (int) moment == stagesCarried (point);
     }
 
-    /** The position actually metered, given the chosen one.
+    /** What one strip is doing, as the metering decision needs it.
 
-        WHY THIS RESOLVES RATHER THAN MOVING THE CHOICE, which is the one place
-        the mechanism here deliberately differs from the reference whose
-        behaviour it copies.
+        A struct rather than four arguments, and the reason is this engine's
+        own: monitorViewFor's comment says a ladder was written instead of two
+        flags side by side so that "there are no two same typed values here to
+        exchange", after an audit found the fault by exchanging them. Two of
+        these four are bools and would be exactly that pair, so they are named
+        at the call site instead. */
+    struct StripState
+    {
+        /** Insert 0. See resolve. */
+        bool isMaster = false;
 
-        The behaviour is not in doubt. Three vendors say an armed strip's meter
-        should show the capture rather than the fader, by two different
-        mechanisms. Ardour forces the point to MeterInput while a track is
-        record prepared and restores it afterwards, in
-        Track::update_input_meter (libs/ardour/track.cc:363-413), and it is
+        /** Whether this strip is armed, capturing, or neither. */
+        MonitorRule::Capture capture = MonitorRule::Capture::idle;
+
+        /** Whether the transport is moving. True through a count-in. */
+        MonitorRule::Transport transport {};
+
+        /** Whether this strip's live input is what is being heard on it, which
+            is MonitorRule::inputAudible's answer and not a second reading of
+            the controls. */
+        bool inputAudible = false;
+    };
+
+    /** Whether the meter should follow what is being captured rather than the
+        position that was chosen.
+
+        THE REFERENCES. Three vendors say an armed strip's meter should show
+        the capture rather than the fader. Ardour forces the point to
+        MeterInput while a track is record prepared and restores it afterwards,
+        in Track::update_input_meter (libs/ardour/track.cc:363-413), and it is
         unconditional and not configurable. Harrison document the same in
         words: "When a channel is record-armed, the meter point will
         automatically move to meter the channel's input." Avid say an audio
@@ -241,67 +287,124 @@ namespace MeterTap
         Post-Fader position as the one that lets you "check the level of the
         audio being written to a file on your hard disk".
 
-        Ardour's rule is sharper than "armed", and the sharpening is the useful
-        part: when the transport is rolling and the session is not actually
-        recording and auto input is on, the meter goes back to the normal
-        point, because in that state the track is hearing disk rather than its
-        input. So the rule is "meter the input when the input is what you are
-        hearing", which is a question this studio already answers per insert
-        and per block through MonitorRule.h. That answer is what the engine
-        passes as hearingLiveInput, so this follows the monitoring decision
-        instead of reimplementing it, and the two cannot disagree.
+        WHAT THE TRIGGER IS, which the first version of this got wrong and an
+        audit caught. Ardour's condition is the ARM, and the shape of it is
 
-        The mechanism is where this departs. Ardour's mutates the route's
-        stored point, so it has to remember the old one, so the old one has to
-        be written to the session file (std::optional<MeterPoint>
-        _saved_meter_point in track.h:205, saved at track.cc:211-213 and read
-        back at 289-291). It then needs two exemptions so the restore cannot
-        clobber a deliberate choice: MeterCustom is left alone, and a user who
-        had already chosen MeterInput is left alone. All three of those exist
-        because the mechanism mutates. Here the chosen point is never touched
-        and this is a pure function of it, so there is nothing to save, nothing
-        to restore and nothing to clobber, and the already chose input case is
-        not a special case at all, because resolving input to input is the
-        identity. Do not be tempted back to the stored copy: it is a second
-        place for the truth to live, and the fault it would produce is a meter
-        point that quietly changed and nothing on screen to say why.
+            meter_input = _record_prepared
+                          && ! (rolling && ! recording && auto_input)
+
+        so the arm is the whole predicate and the clause after it is one
+        exception inside it: a track that is armed, rolling, and merely playing
+        back under auto input is hearing disk rather than its input, so the
+        meter goes back to the normal point.
+
+        The first version of this file made that exception the whole predicate.
+        It asked only "is the input what you are hearing", which reads as the
+        same idea and is not: MonitorRule::inputAudible returns false
+        unconditionally when the project's monitor choice is off, and off is
+        this studio's default, so the override could not fire at all in the
+        configuration the studio ships in. Somebody recording a guitar with the
+        studio's monitoring off, which is what anybody listening through their
+        interface's own direct monitor does, got the old post fader reading
+        through every take: the exact number the top of this file calls present,
+        plausible and wrong. A sentence that reasoned correctly about what you
+        hear and concluded about what you capture, which is the shape CLAUDE.md
+        records over and over, this time in the argument rather than the signal.
+
+        So the arm is the trigger here too, and auto_input is replaced by this
+        studio's own answer to the question auto_input asks. Ardour has one
+        session wide flag for "while rolling and not recording, do you hear
+        disk"; this studio answers that per insert and per block, through a
+        project Rule and a per insert Override, and inputAudible is that whole
+        answer in one bool. Using it only inside the exception, where Ardour
+        uses auto_input, is what makes the two the same rule rather than two
+        rules that agree in the common case.
+
+        What that gives, which is worth checking against by hand:
+
+          - armed and the transport stopped: the input, whatever monitoring is
+            doing. This is setting a preamp level, and it is the case the first
+            version could not reach.
+          - actually recording: the input, whatever monitoring is doing and
+            whatever the transport is doing. This is a take, and it is the case
+            the whole feature exists for.
+          - armed, rolling, not recording, and hearing disk: the chosen
+            position, because the input is not what is being heard.
+          - armed, rolling, not recording, and hearing the input anyway, which
+            is Rule::tapeMachine or Override::always: the input.
+          - not armed and not capturing: the chosen position, always. No
+            reference pins the meter on a route nobody has armed, and a strip
+            left on Override::always to check a microphone is exactly such a
+            route. */
+    inline bool metersTheCapture (const StripState& strip) noexcept
+    {
+        if (strip.capture == MonitorRule::Capture::idle)
+            return false;
+
+        // Ardour's one exception, and the only place inputAudible is read.
+        if (strip.transport.rolling
+            && strip.capture != MonitorRule::Capture::recording
+            && ! strip.inputAudible)
+            return false;
+
+        return true;
+    }
+
+    /** The position actually metered, given the chosen one.
+
+        WHY THIS RESOLVES RATHER THAN MOVING THE CHOICE, which is the one place
+        the mechanism here deliberately differs from Ardour.
+
+        Ardour's mutates the route's stored point, so it has to remember the
+        old one, so the old one has to be written to the session file
+        (std::optional<MeterPoint> _saved_meter_point in track.h:205, saved at
+        track.cc:211-213 and read back at 289-291). It then needs two
+        exemptions so the restore cannot clobber a deliberate choice:
+        MeterCustom is left alone, and a user who had already chosen MeterInput
+        is left alone. All three of those exist because the mechanism mutates.
+        Here the chosen point is never touched and this is a pure function of
+        it, so there is nothing to save, nothing to restore and nothing to
+        clobber, and the already chose input case is not a special case at all,
+        because resolving input to input is the identity. Do not be tempted
+        back to the stored copy: it is a second place for the truth to live,
+        and the fault it would produce is a meter point that quietly changed
+        with nothing on screen to say why.
 
         INSERT 0 IS ALWAYS THE OUTPUT TAP. The master is what every other
         insert is summed into after each has been lined up, so it has no input
         stage, takes no live input and has no trim, and the other two positions
         would be readings of a strip that does not exist there. Ardour reaches
-        the same place from the same reasoning, forcing MeterOutput on the
-        master and monitor busses in Route::init (route.cc:166-169).
+        the same place from the same reasoning, forcing MeterOutput on routes
+        its presentation flags call Singleton, which are the master, the
+        monitor and the surround master, in Route::init (route.cc:166-169).
 
-        THE MASTER CLAUSE IS AHEAD OF THE LIVE INPUT ONE ON PURPOSE, which is
-        the only thing the order of these two lines decides. Insert 0 never
-        takes a live input, so the pair should never both be true and the order
-        should never be reached. "Should never" is exactly the kind of claim
-        this project has watched come apart, so the clause that holds whatever
-        happens elsewhere goes first: there is no input stage on the master to
-        read, so the input tap there would be a reading of a strip that does
-        not exist, while the output tap is always a real answer. */
-    inline Point resolve (Point chosen, bool isMasterInsert, bool hearingLiveInput) noexcept
+        THE MASTER CLAUSE IS AHEAD OF THE CAPTURE ONE ON PURPOSE, which is the
+        only thing the order of these two lines decides. Insert 0 never takes
+        an input and is never armed, so the pair should never both be true and
+        the order should never be reached. "Should never" is exactly the kind
+        of claim this project has watched come apart, so the clause that holds
+        whatever happens elsewhere goes first: there is no input stage on the
+        master to read, so the input tap there would be a reading of a strip
+        that does not exist, while the output tap is always a real answer. */
+    inline Point resolve (Point chosen, const StripState& strip) noexcept
     {
-        if (isMasterInsert)
+        if (strip.isMaster)
             return Point::output;
 
-        if (hearingLiveInput)
+        if (metersTheCapture (strip))
             return Point::input;
 
         return chosen;
     }
 
-    /** Whether the chosen point is being overridden right now, which is only
-        ever worth knowing so the strip can say so.
-
-        A meter reading a different place from the one the control says is a
-        meter somebody will mistrust, so the strip shows which position is live
-        rather than only which was picked. */
-    inline bool isOverridden (Point chosen, bool isMasterInsert, bool hearingLiveInput) noexcept
-    {
-        return resolve (chosen, isMasterInsert, hearingLiveInput) != chosen;
-    }
+    // There is no isOverridden here, and that is a decision. The question
+    // "is the chosen position being overridden" is resolve's answer compared
+    // against the choice, and the only caller that wants it is the mixer
+    // strip, which has neither the capture state nor the transport to ask
+    // with: the engine publishes both positions already, so the strip
+    // compares those two. A helper taking a StripState the strip cannot build
+    // would be a function nothing calls with a comment claiming the strip
+    // calls it, which is the fault this project keeps meeting one level out.
 
     // ---- what a project stores ----
     //
@@ -365,19 +468,13 @@ namespace MeterTap
         return "output (after fader, pan and mute)";
     }
 
-    /** For the strip, which has about three characters to say it in. Ardour's
-        own narrow strip labels, from MixerStrip::meter_point_string. */
-    inline const char* shortName (Point point) noexcept
-    {
-        switch (point)
-        {
-            case Point::input:    return "in";
-            case Point::preFader: return "pre";
-            case Point::output:   return "out";
-        }
-
-        return "out";
-    }
+    // There is no short form of these names, and that is a decision rather
+    // than an omission. Ardour has one, MixerStrip::meter_point_string's "In",
+    // "Pre", "Post" and "Out", because it has a button on the strip to print
+    // it in. The meter here is ten pixels wide with no room for three
+    // characters beside it, so the live position is said in words in the
+    // fader's tooltip instead, and a three letter name nothing prints would be
+    // dead code with a comment describing a control that was never built.
 
     /** The positions in the order the signal meets them, for a menu.
 

@@ -33,22 +33,50 @@ and every one of them was an out of bounds read that the sanitized suite catches
 and a plain -O2 build does not. A mutation harness weaker than the real test run
 reports gaps that are not there and hides the ones that are.
 
-WHICH CHECK CAUGHT WHAT, which a score of 35 out of 35 does not say. Every
+WHAT THE FIRST RUN OF THIS HARNESS WAS WORTH, which is worth more as a lesson
+than as a number. It was committed reporting 35 of 35, and the very next commit
+reworded three declarations in the header. Four mutations stopped matching and
+became no-ops, and the harness went on reporting them: a no-op compiles clean
+and the test passes, which it printed as SURVIVED, the strongest possible
+result. An audit caught it. Two more went the same way when resolve's signature
+changed later in the same night.
+
+So anchor matching is not enough and never was: the check that a mutation
+actually changed the file is now in the harness, beside the stale anchor check
+it is the quiet cousin of, and a no-op is reported as a broken mutation rather
+than as an uncaught one. The shape is this project's usual one, one level out
+again: a measurement that stopped measuring and went on publishing a figure.
+Nothing in CI runs this file, so nothing else would have noticed.
+
+WHICH CHECK CAUGHT WHAT, which a clean score does not say. Every
 check in MeterTapTest.cpp was deleted in turn and the whole set re-run, and
 then each was run with every other check deleted, which is the only way to see
 a check that is carrying something alone. What that found, recorded here
 because the next person to read a clean score will want it:
 
-  * The five checks at the end of the file each own their area outright:
-    resolve and isOverridden (9 mutations), what an .ahp stores (3), the menu
-    order and the clamp (3), and the names against what they carry (2) are
-    caught by nothing else at all.
+  * The checks at the end of the file each own their area outright: what is
+    actually metered (resolve and the capture predicate, 13 mutations), what an
+    .ahp stores (6), the menu order and the clamp (3), and the names against
+    what they carry (1) are caught by nothing else at all.
+  * Six of those thirteen are mutations of the capture predicate, including
+    the fault an audit found in the first version of the header: asking whether
+    the input is audible rather than whether the strip is armed, which cannot
+    fire at all while the project's monitor choice is off, and off is the
+    shipped default. That one is the most important mutation in the file and
+    its catcher is the exhaustive sweep over all seventy two states, which
+    writes Ardour's rule out independently rather than calling the function
+    under test.
   * The eight placement checks overlap heavily and not one of them is the sole
     catcher of anything, which is the intended shape: a tap in the wrong place
     is supposed to be visible from several directions. The thinnest cover is
     the pre fader tap moved into the gap between the trim and the slots, which
     three checks see: the moment count, the names against what they carry, and
     the strip model noticing that the tap stopped hearing a plugin.
+  * Four mutations do not compile rather than failing a check: the two stage
+    counts, which the header's own static_assert rejects, and the two that
+    widen a numPoints the test sizes its arrays by. A build failure is a catch
+    and is counted separately rather than folded in, because it says nothing
+    about which check would have seen it.
   * Two checks catch nothing against this set that anything else does not:
     every other placement of the taps, and a polarity invert. Both are kept
     deliberately and neither is a behaviour check. The first is what says the
@@ -84,13 +112,28 @@ STAGES_CARRIED = ('            case Point::input:    return 0;\n'
                   '            case Point::preFader: return 2;   // the input stage and the effects\n'
                   '            case Point::output:   return numStages;')
 
-RESOLVE = ('        if (isMasterInsert)\n'
+RESOLVE = ('        if (strip.isMaster)\n'
            '            return Point::output;\n'
            '\n'
-           '        if (hearingLiveInput)\n'
+           '        if (metersTheCapture (strip))\n'
            '            return Point::input;\n'
            '\n'
            '        return chosen;')
+
+# Ardour's rule, which is the arm with one exception inside it. The first
+# version of the header had the exception as the whole predicate, which an
+# audit caught, so these five mutations are the ones that matter most in this
+# file: four of them are that fault or its mirror.
+CAPTURE = ('        if (strip.capture == MonitorRule::Capture::idle)\n'
+           '            return false;\n'
+           '\n'
+           '        // Ardour\'s one exception, and the only place inputAudible is read.\n'
+           '        if (strip.transport.rolling\n'
+           '            && strip.capture != MonitorRule::Capture::recording\n'
+           '            && ! strip.inputAudible)\n'
+           '            return false;\n'
+           '\n'
+           '        return true;')
 
 TO_STORED = ('            case Point::output:   return 0;\n'
              '            case Point::preFader: return 1;\n'
@@ -103,10 +146,6 @@ FROM_STORED = ('            case 1:  return Point::preFader;\n'
 DISPLAY_NAMES = ('            case Point::input:    return "input (before trim and polarity)";\n'
                  '            case Point::preFader: return "pre fader (after effects)";\n'
                  '            case Point::output:   return "output (after fader, pan and mute)";')
-
-SHORT_NAMES = ('            case Point::input:    return "in";\n'
-               '            case Point::preFader: return "pre";\n'
-               '            case Point::output:   return "out";')
 
 # (short name, what it breaks, text to find, text to put there)
 MUTATIONS = [
@@ -166,13 +205,13 @@ MUTATIONS = [
 
     ('a strip of two stages',
      'the last stage falls off the strip, so the output tap is the pre fader tap',
-     '    static constexpr int numStages = 3;',
-     '    static constexpr int numStages = 2;'),
+     '    constexpr int numStages = 3;',
+     '    constexpr int numStages = 2;'),
 
     ('a mixer of two positions',
      'the third position exists but no menu can reach it',
-     '    static constexpr int   numPoints    = 3;',
-     '    static constexpr int   numPoints    = 2;'),
+     '    constexpr int   numPoints    = 3;',
+     '    constexpr int   numPoints    = 2;'),
 
     # ---- which stages a reading carries ----------------------------------
     ('carries is inclusive',
@@ -246,23 +285,51 @@ MUTATIONS = [
     ('a live input meters the output',
      'the override does nothing at all on the default setting and makes the other two worse',
      RESOLVE,
-     RESOLVE.replace('        if (hearingLiveInput)\n            return Point::input;',
-                     '        if (hearingLiveInput)\n            return Point::output;')),
+     RESOLVE.replace('        if (metersTheCapture (strip))\n            return Point::input;',
+                     '        if (metersTheCapture (strip))\n            return Point::output;')),
 
     ('the master clause tests every other insert',
      'the master is metered where it was chosen and every other insert is pinned to its output',
      RESOLVE,
-     RESOLVE.replace('        if (isMasterInsert)', '        if (! isMasterInsert)')),
+     RESOLVE.replace('        if (strip.isMaster)', '        if (! strip.isMaster)')),
 
-    ('isOverridden inverted',
-     'the strip says the meter has moved exactly when it has not',
-     '        return resolve (chosen, isMasterInsert, hearingLiveInput) != chosen;',
-     '        return resolve (chosen, isMasterInsert, hearingLiveInput) == chosen;'),
+    ('the capture predicate becomes the audibility one',
+     'THE FAULT AN AUDIT FOUND. inputAudible is false whenever the project monitor choice is '
+     'off, which is the shipped default, so the override cannot fire at all in the '
+     'configuration the studio ships in: every take is metered after the fader again',
+     CAPTURE,
+     '        return strip.inputAudible;'),
 
-    ('isOverridden asks about a different state',
-     'the strip shows no override while an armed track is metering its input',
-     '        return resolve (chosen, isMasterInsert, hearingLiveInput) != chosen;',
-     '        return resolve (chosen, isMasterInsert, false) != chosen;'),
+    ('the arm alone, with Ardour\'s exception dropped',
+     'an armed strip rolling back the arrangement meters the input it is not hearing, so the '
+     'meter shows a socket while the player listens to disk',
+     CAPTURE,
+     ('        return strip.capture != MonitorRule::Capture::idle;')),
+
+    ('the exception stops exempting a running take',
+     'the meter leaves the input in the middle of recording, which is the one moment it is '
+     'certainly wanted, whenever the input is not also audible',
+     CAPTURE,
+     CAPTURE.replace('            && strip.capture != MonitorRule::Capture::recording\n', '')),
+
+    ('the exception ignores the transport',
+     'an armed strip with the transport stopped meters the fader again, so a preamp level '
+     'cannot be set by it',
+     CAPTURE,
+     CAPTURE.replace('        if (strip.transport.rolling\n', '        if (true\n')),
+
+    ('the exception reads audibility the wrong way round',
+     'a strip hearing its own input while rolling is metered at the fader and one hearing disk '
+     'is metered at the socket, which is both halves of the fault at once',
+     CAPTURE,
+     CAPTURE.replace('            && ! strip.inputAudible)', '            && strip.inputAudible)')),
+
+    ('an idle strip is overridden too',
+     'a strip nobody armed is pinned to its input for ever, so the menu shows a tick beside a '
+     'position the meter never reads',
+     CAPTURE,
+     CAPTURE.replace('        if (strip.capture == MonitorRule::Capture::idle)\n'
+                     '            return false;\n', '')),
 
     # ---- what a project stores -------------------------------------------
     ('stored numbers 1 and 2 swapped',
@@ -301,13 +368,13 @@ MUTATIONS = [
 
     ('the default moves to the pre fader tap',
      'every project saved before the choice existed changes its reading',
-     '    static constexpr Point defaultPoint = Point::output;',
-     '    static constexpr Point defaultPoint = Point::preFader;'),
+     '    constexpr Point defaultPoint = Point::output;',
+     '    constexpr Point defaultPoint = Point::preFader;'),
 
     ('the default moves to the input tap',
      'a fresh insert, a cleared mixer and a value initialised atomic all meter the capture',
-     '    static constexpr Point defaultPoint = Point::output;',
-     '    static constexpr Point defaultPoint = Point::input;'),
+     '    constexpr Point defaultPoint = Point::output;',
+     '    constexpr Point defaultPoint = Point::input;'),
 
     # ---- the order a menu offers them in ---------------------------------
     ('pointAt without the clamp',
@@ -336,12 +403,6 @@ MUTATIONS = [
       '            case Point::preFader: return "output (after fader, pan and mute)";\n'
       '            case Point::output:   return "pre fader (after effects)";')),
 
-    ('the short names swapped',
-     'the three characters on the mixer row say one tap and the menu says another',
-     SHORT_NAMES,
-     ('            case Point::input:    return "in";\n'
-      '            case Point::preFader: return "out";\n'
-      '            case Point::output:   return "pre";')),
 ]
 
 # A survivor recorded here is a judgement that the mutation changes no property
@@ -372,6 +433,23 @@ def run_one(index):
         if text.count(old) != 1:
             return (index, name, breaks, "ANCHOR",
                     "the text to mutate appears %d times in MeterTap.h" % text.count(old))
+
+        # A MUTATION THAT CHANGES NOTHING MUST NOT BE ABLE TO LOOK LIKE A
+        # SURVIVOR, and this check is here because it did. Several mutations
+        # below are built by calling .replace on a shared anchor, and when the
+        # header's wording moved under them the inner replace stopped matching
+        # while the outer anchor still did. The file was then compiled
+        # unmutated and the test passed, which the harness reported as the
+        # strongest possible result: a mutation nothing catches. Two of them,
+        # on the one function an audit had just found wrong.
+        #
+        # So the anchor matching is not enough on its own. A no-op is a broken
+        # mutation and is reported as one, next to the stale anchors it is the
+        # quiet cousin of.
+        if new == old:
+            return (index, name, breaks, "ANCHOR",
+                    "the mutation is a no-op: its replacement is identical to the text it "
+                    "replaces, so nothing was changed and the pass below means nothing")
 
         open(path, "w").write(text.replace(old, new, 1))
 

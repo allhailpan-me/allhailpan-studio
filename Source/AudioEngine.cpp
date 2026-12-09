@@ -3685,13 +3685,26 @@ void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
     // this array is read by index and an entry nothing ever writes is an entry
     // somebody later assumes is meaningful. The same reason
     // updateClipGateTargets writes clipGateTarget[0] by hand.
-    meterPointLive[0].store (MeterTap::resolve (MeterTap::defaultPoint, true, false));
+    meterPointLive[0].store (MeterTap::resolve (MeterTap::defaultPoint, { .isMaster = true }));
 
     for (int i = 1; i < kNumInserts; ++i)
     {
         auto& ctl = controls[(size_t) i];
 
         const auto view = monitorViewFor (i, numInputChannels);
+
+        // THE ARM IS THE TRIGGER, not what is audible: see metersTheCapture
+        // in MeterTap.h, which has Ardour's rule and the audit finding that
+        // the first version of this had the two the wrong way round.
+        //
+        // A BOUNCE CAPTURES NOTHING, which is why the capture is forced idle
+        // during a render rather than the whole decision being short
+        // circuited. A strip left armed while somebody exports is not
+        // recording anything, and reading its arm here would point its meter
+        // at an input that is not being delivered for the length of the
+        // bounce.
+        const auto capture = rendering ? MonitorRule::Capture::idle
+                                       : view.state.capture;
 
         // The monitoring decision itself, not the monitor's ramp and not its
         // target. A tap that moved with the crossfade would flap every time
@@ -3700,10 +3713,19 @@ void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
         // says nothing is being heard while the player is plainly still
         // monitoring that strip. What the meter follows is what the controls
         // say, which is this.
-        const bool listening = ! rendering
-                            && MonitorRule::inputAudible (mode, rule, transport, view.state);
+        //
+        // Read by metersTheCapture only inside Ardour's one exception, where
+        // Ardour reads its auto input flag. This studio answers that question
+        // per insert and per block instead of session wide, and this is that
+        // whole answer in one bool.
+        const bool audible = ! rendering
+                          && MonitorRule::inputAudible (mode, rule, transport, view.state);
 
-        const auto point = MeterTap::resolve (ctl.meterPoint.load(), false, listening);
+        const auto point = MeterTap::resolve (ctl.meterPoint.load(),
+                                              { .isMaster = false,
+                                                .capture = capture,
+                                                .transport = transport,
+                                                .inputAudible = audible });
 
         meterPointLive[(size_t) i].store (point);
 
@@ -4601,22 +4623,31 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
         if (firstBlock)
         {
             latchGainRamps (renderLaw);
-
-            // A bounce carries no monitoring, so no strip's meter follows an
-            // input through one and every one of them reads the position that
-            // was chosen. Asked with no input data and no channels, which is
-            // the truth about a render rather than a special case: there is
-            // nothing coming in, so a strip set to the input position reads
-            // silence through the export.
-            //
-            // Once rather than per block, because nothing it reads can change
-            // during a render, and because leaving the live block's answers
-            // standing would be exactly the stale monitoring state inside an
-            // export that exportingFullyCompensated exists to prevent.
-            updateMeterPoints (nullptr, 0, 0);
-
             firstBlock = false;
         }
+
+        // A bounce carries no monitoring and captures nothing, so no strip's
+        // meter follows an input through one and every one of them reads the
+        // position that was chosen. Asked with no input data and no channels,
+        // which is the truth about a render rather than a special case: there
+        // is nothing coming in, so a strip set to the input position reads
+        // silence through the export.
+        //
+        // EVERY BLOCK, NOT ONCE, and an audit is the reason. Resolving is what
+        // nothing during a render can change, and the argument for doing it
+        // once was about resolving. This function also PUBLISHES, for the one
+        // position processInsert cannot, and publishing is per block: called
+        // once, a strip metering its input got a single reading of ninety per
+        // cent of whatever the live session had last left on it and then held
+        // that figure for the whole bounce, so a strip that was peaking red
+        // before the export stayed red throughout it. Two different jobs in
+        // one function and the cadence of the quieter one was taken from the
+        // louder one.
+        //
+        // Cheap enough offline to need no second thought: a render is not
+        // realtime, and the alternative is a per block flag threaded through
+        // for no gain.
+        updateMeterPoints (nullptr, 0, 0);
 
         for (int slotIndex = 0; slotIndex < kNumChannels; ++slotIndex)
         {

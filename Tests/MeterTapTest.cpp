@@ -262,6 +262,26 @@ struct Readings
     moment ask every position whether this is its moment, then apply the one
     stage that follows that moment.
 
+    WHAT THIS MODELS AND WHAT IT DOES NOT, which an audit was right to ask for
+    in writing. This is a strip carrying one signal through three stages, and
+    every property below is a property of the table in MeterTap.h read that
+    way: which stages a reading has been through, and therefore how the three
+    readings are ordered.
+
+    The shipped engine's INPUT reading is not on this path. MeterTap.h says why
+    at the input position: by the time processInsert runs, mixMonitorInput has
+    already summed the live input into the insert's buffer on top of the
+    arrangement, so the engine reads the device's own channels instead, through
+    a different function. So the ordering property below, that the three
+    readings grow down the strip under boosts, is true of this model and is
+    NOT true of a monitored strip in the engine, where the input reading is of
+    another signal entirely and the monitor level sits between the two. The
+    property the engine's input reading has is that it equals the samples
+    Recorder::push writes, which is a claim about two JUCE facing functions and
+    cannot be made here. It is in the pull request's list of what no test
+    covers, which is where it belongs rather than being quietly implied by a
+    check that looks like it covers it.
+
     A reading that is never taken is left as a quiet NaN rather than as a
     plausible number, because a position no moment reads is a meter that never
     updates and a zero there would look like a silent strip. The capture count
@@ -1097,88 +1117,162 @@ void testWhatIsActuallyMetered()
 {
     std::printf ("\nThe position actually metered\n");
 
-    int cases = 0;
+    // The whole state space, exhaustively: three choices, master or not, the
+    // three capture states, the transport either way and the input either
+    // audible or not. Seventy two cases, which is small enough to walk and
+    // therefore not worth sampling.
+    const MonitorRule::Capture captures[] = { MonitorRule::Capture::idle,
+                                              MonitorRule::Capture::armed,
+                                              MonitorRule::Capture::recording };
+
+    int cases = 0, meteredTheCapture = 0;
 
     for (auto chosen : allPoints)
-    {
         for (bool master : { false, true })
-        {
-            for (bool live : { false, true })
-            {
-                ++cases;
+            for (auto capture : captures)
+                for (bool rolling : { false, true })
+                    for (bool audible : { false, true })
+                    {
+                        ++cases;
 
-                const auto got = MeterTap::resolve (chosen, master, live);
+                        const MeterTap::StripState strip { .isMaster = master,
+                                                           .capture = capture,
+                                                           .transport = { rolling },
+                                                           .inputAudible = audible };
 
-                const std::string where = std::string ("chosen ") + which (chosen)
-                                            + (master ? ", master" : ", ordinary insert")
-                                            + (live ? ", hearing its input" : ", hearing disk");
+                        const auto got = MeterTap::resolve (chosen, strip);
 
-                if (master)
-                {
-                    // The master has no input stage, takes no live input and
-                    // has no trim, so the other two positions would be
-                    // readings of a strip that is not there. Ardour forces the
-                    // same thing on its master and monitor busses.
-                    check (got == MeterTap::Point::output,
-                           where + " must meter the output and metered " + which (got));
-                }
-                else if (live)
-                {
-                    // Three vendors say an armed, monitored strip's meter
-                    // shows the capture rather than the fader. This follows
-                    // the monitoring decision rather than reimplementing it,
-                    // so the two cannot disagree.
-                    check (got == MeterTap::Point::input,
-                           where + " must meter the input and metered " + which (got));
-                }
-                else
-                {
-                    check (got == chosen,
-                           where + " must meter what was chosen and metered " + which (got));
-                }
+                        const std::string where
+                            = std::string ("chosen ") + which (chosen)
+                                + (master ? ", master" : ", ordinary insert")
+                                + (capture == MonitorRule::Capture::idle ? ", idle"
+                                   : capture == MonitorRule::Capture::armed ? ", armed"
+                                                                            : ", recording")
+                                + (rolling ? ", rolling" : ", stopped")
+                                + (audible ? ", input audible" : ", hearing disk");
 
-                // THE PROPERTY THAT MATTERS MOST, and the one that makes this
-                // a pure function rather than Ardour's saved-meter-point: the
-                // choice is never consumed. Whatever the override did, asking
-                // again with nothing overriding returns exactly what was
-                // picked, so there is nothing to save, nothing to restore and
-                // nothing to clobber.
-                check (MeterTap::resolve (chosen, false, false) == chosen,
-                       where + ": the choice did not survive being overridden");
+                        // ARDOUR'S RULE, WRITTEN OUT INDEPENDENTLY HERE rather
+                        // than by calling metersTheCapture, which is the only
+                        // way this check says anything: the shape is
+                        //     _record_prepared && ! (rolling && ! recording && auto_input)
+                        // with auto_input standing for "while rolling and not
+                        // recording you hear disk", which is this studio's
+                        // input being inaudible.
+                        const bool armed    = capture != MonitorRule::Capture::idle;
+                        const bool trulyRec = capture == MonitorRule::Capture::recording;
+                        const bool wantsInput
+                            = armed && ! (rolling && ! trulyRec && ! audible);
 
-                // Resolving the resolved point is the identity, which is the
-                // same statement made where the engine would make it: the
-                // position being metered is a position this function would
-                // hand back for itself.
-                check (MeterTap::resolve (got, master, live) == got,
-                       where + ": the resolved position does not resolve to itself");
+                        if (master)
+                        {
+                            // The master has no input stage, takes no live
+                            // input and has no trim, so the other two
+                            // positions would be readings of a strip that is
+                            // not there. Ardour forces the same on the routes
+                            // its presentation flags call Singleton.
+                            check (got == MeterTap::Point::output,
+                                   where + " must meter the output and metered " + which (got));
+                        }
+                        else if (wantsInput)
+                        {
+                            ++meteredTheCapture;
 
-                // The strip says which position is live rather than only
-                // which was picked, and the two have to be the same question.
-                check (MeterTap::isOverridden (chosen, master, live) == (got != chosen),
-                       where + ": isOverridden disagrees with resolve");
-            }
-        }
-    }
+                            check (got == MeterTap::Point::input,
+                                   where + " must meter the input and metered " + which (got));
+                        }
+                        else
+                        {
+                            check (got == chosen,
+                                   where + " must meter what was chosen and metered "
+                                     + which (got));
+                        }
 
-    check (cases == MeterTap::numPoints * 4, "the sweep over resolve is not exhaustive");
+                        // THE PROPERTY THAT MATTERS MOST, and the one that
+                        // makes this a pure function rather than Ardour's
+                        // saved-meter-point: the choice is never consumed.
+                        // Whatever the override did, asking again with nothing
+                        // overriding returns exactly what was picked, so there
+                        // is nothing to save, nothing to restore and nothing
+                        // to clobber.
+                        check (MeterTap::resolve (chosen, {}) == chosen,
+                               where + ": the choice did not survive being overridden");
 
-    // Named, because these three are the whole of the behaviour and a count of
-    // twelve agreeing cases would not say which way round they agreed.
-    check (MeterTap::resolve (MeterTap::Point::preFader, true, false) == MeterTap::Point::output,
+                        // Resolving the resolved position is the identity,
+                        // which is the same statement made where the engine
+                        // would make it.
+                        check (MeterTap::resolve (got, strip) == got,
+                               where + ": the resolved position does not resolve to itself");
+                    }
+
+    check (cases == MeterTap::numPoints * 2 * 3 * 2 * 2,
+           "the sweep over resolve is not exhaustive");
+
+    // A count of agreeing cases would not say which way round they agreed, and
+    // one of these is the case the first version of this file could not reach
+    // at all, so each one is named.
+    const MeterTap::StripState master { .isMaster = true };
+
+    check (MeterTap::resolve (MeterTap::Point::preFader, master) == MeterTap::Point::output,
            "the master insert is always metered at its output");
-    check (MeterTap::resolve (MeterTap::Point::output, false, true) == MeterTap::Point::input,
-           "an insert hearing its own input is metered at the input");
-    check (MeterTap::resolve (MeterTap::Point::preFader, true, true) == MeterTap::Point::output,
-           "the master cannot hear a live input, and if it is asked anyway the master clause "
-           "wins: insert 0 has no input stage for the other answer to read");
-    check (! MeterTap::isOverridden (MeterTap::Point::input, false, true),
-           "resolving input to input is the identity and not an override, which is why the "
-           "already chose input case needs no special case here");
-    check (! MeterTap::isOverridden (MeterTap::Point::output, true, false),
-           "the master choosing the output is not being overridden either");
 
-    std::printf ("  all %d combinations, and the choice survives every one of them\n", cases);
+    // THE CASE AN AUDIT FOUND MISSING. Armed, transport stopped, and the
+    // studio's monitoring off, which is its own default and is what anybody
+    // listening through their interface's direct monitor has. This is setting
+    // a preamp level, and the first version of this header metered the output
+    // through all of it because it asked only whether the input was audible.
+    check (MeterTap::resolve (MeterTap::Point::output,
+                              { .capture = MonitorRule::Capture::armed,
+                                .transport = { false },
+                                .inputAudible = false }) == MeterTap::Point::input,
+           "an armed strip with the transport stopped meters its input, whatever monitoring "
+           "is doing: this is how a recording level gets set");
+
+    // And the case the whole feature exists for: a take running, with the
+    // studio's monitoring off.
+    check (MeterTap::resolve (MeterTap::Point::output,
+                              { .capture = MonitorRule::Capture::recording,
+                                .transport = { true },
+                                .inputAudible = false }) == MeterTap::Point::input,
+           "a strip actually recording meters its input, whatever monitoring is doing");
+
+    // Ardour's one exception: armed, rolling, not recording, hearing disk.
+    check (MeterTap::resolve (MeterTap::Point::output,
+                              { .capture = MonitorRule::Capture::armed,
+                                .transport = { true },
+                                .inputAudible = false }) == MeterTap::Point::output,
+           "an armed strip rolling back the arrangement meters the position that was chosen: "
+           "the input is not what is being heard");
+
+    // The same state with the input heard anyway, which is Rule::tapeMachine
+    // or Override::always, goes the other way. The pair is what says the
+    // exception reads inputAudible rather than ignoring it.
+    check (MeterTap::resolve (MeterTap::Point::output,
+                              { .capture = MonitorRule::Capture::armed,
+                                .transport = { true },
+                                .inputAudible = true }) == MeterTap::Point::input,
+           "an armed strip rolling while hearing its own input meters that input");
+
+    // Nothing armed is never overridden, however audible its input is. No
+    // reference pins the meter on a route nobody has armed, and a strip left
+    // on Override::always to check a microphone is exactly such a route.
+    for (bool rolling : { false, true })
+        check (MeterTap::resolve (MeterTap::Point::output,
+                                  { .capture = MonitorRule::Capture::idle,
+                                    .transport = { rolling },
+                                    .inputAudible = true }) == MeterTap::Point::output,
+               "an unarmed strip meters the position that was chosen, even while its input "
+               "is being heard");
+
+    // Resolving input to input is the identity, which is why the "already
+    // chose the input" case Ardour needs an exemption for is not a special
+    // case here at all.
+    check (MeterTap::resolve (MeterTap::Point::input,
+                              { .capture = MonitorRule::Capture::recording })
+             == MeterTap::Point::input,
+           "a strip already set to the input position is left exactly there");
+
+    std::printf ("  all %d combinations, %d of them metering the capture, "
+                 "and the choice survives every one\n", cases, meteredTheCapture);
 }
 
 //==============================================================================
@@ -1382,14 +1476,12 @@ void testTheNamesAndTheBehaviourComeFromOnePlace()
 
     for (auto point : allPoints)
     {
-        const char* full  = MeterTap::displayName (point);
-        const char* brief = MeterTap::shortName (point);
+        const char* full = MeterTap::displayName (point);
 
-        check (full != nullptr && brief != nullptr && std::strlen (full) > 0
-                 && std::strlen (brief) > 0,
-               std::string ("the ") + which (point) + " position needs both names");
+        check (full != nullptr && std::strlen (full) > 0,
+               std::string ("the ") + which (point) + " position needs a name");
 
-        if (full == nullptr || brief == nullptr)
+        if (full == nullptr)
             continue;
 
         for (auto other : allPoints)
@@ -1399,18 +1491,7 @@ void testTheNamesAndTheBehaviourComeFromOnePlace()
 
             check (std::strcmp (full, MeterTap::displayName (other)) != 0,
                    "two positions share a display name");
-            check (std::strcmp (brief, MeterTap::shortName (other)) != 0,
-                   "two positions share a short name");
         }
-
-        // The short form is what a mixer row has space for and is therefore
-        // the string somebody reads while mixing, so it is held to the same
-        // standard as the long one. Required to be the opening of the long
-        // name, which is what stops the pair drifting into describing
-        // different positions, the way SendTap's pair is.
-        check (std::string (full).rfind (brief, 0) == 0,
-               std::string ("the short name \"") + brief + "\" is not the opening of \"" + full
-                 + "\"");
 
         // The long names say what is in the reading rather than only naming
         // the place, because the whole difficulty in this corner is that post
