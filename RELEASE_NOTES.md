@@ -1,5 +1,69 @@
 Every mixer strip can say what it does about monitoring now, on a small button under its arm button: live to hear that input whatever else is set, which is how you listen to a microphone without arming it to record, none to keep a strip out of the room altogether, or auto to follow the project the way every strip always has. Live beats the monitoring control on the toolbar, so use headphones with it. It also fixes the alignment either way round, since a strip you never monitor was being left out of the delay compensation for nothing. And each strip can now say whether its own clips keep playing underneath a monitored input, so punching in on a guitar part no longer means hearing the previous take and your guitar at the same time. Below that, from v0.11.0, every mixer strip has a polarity flip and an input trim, at the top of the strip: the flip is what fixes a mic and a DI, or two mics on one cabinet, cancelling each other into a thin hollow blend that no EQ can rescue, which the mono fold could already tell you about and nothing could fix, and the trim matches two takes in level without touching either fader. Neither touches what you have already recorded, both reach the bounce, and both are saved with the project. And if you measure your interface's round trip and your driver turns out to be honest, the Use this measurement button no longer lights up over a message saying there is nothing to apply. Below that, from v0.10.0, every audio clip in the playlist is read properly, and the old way was quietly taking the top off your takes: trimmed anywhere other than exactly on a sample, which is almost every clip, a take was losing 2 dB at 10 kHz, 5 dB at 15 kHz and 12 dB at 20 kHz, with nothing on screen to tell you. There is nothing to switch on and nothing to set, and the same read goes into every bounce as into playback, so what you export is what you heard. It does cost more processor than the old way, which you will only meet on a very large session at a very small buffer. You can see where your mix sits across the spectrum now too: the Mix report tab draws a bar for every third of an octave from 20 Hz to 20 kHz, which is the check that finds the rumble these speakers cannot play and the resonance this room is flattering. And a 16 bit export can be noise shaped, in Preferences > Export, which is worth about 9 dB less noise you can actually hear on a finished master and a good deal more than that at a higher sample rate, with the filter designed for the rate you are running at rather than borrowed from somewhere else. Below that, from v0.9.0, you can hear the mix in mono now, and find out what it costs you: under the master in the mixer there is a control room panel with mono, dim, a cut per speaker and a polarity flip per speaker, which is the check that finds two mics fighting each other before a phone or a club PA finds it for you. None of it reaches your bounce, your meters or your takes, and none of the buttons is saved, so you never open a session that is quietly folded to mono. If you play with a sustain pedal, the note that used to hang when you switched channels with your foot down is gone, and pressing Stop now releases what the pedal was holding instead of hoping the plugin understands a catch all message. Notes you play in on a keyboard now land where you played them instead of a few milliseconds behind, and a guitar and a keyboard recorded in one pass line up with each other. A send can sit still while you ride the fader: each send has a post or pre button next to its amount, so a reverb you want a fixed amount of stops following the part it is on. You can leave a track armed without hearing yourself over the song: right click a mixer strip, pick Input monitoring, and choose to hear your input only while recording, or the way a tape machine did, which is stopped and recording but not during playback. Moving a fader, a pan knob or a send while something is playing no longer puts a faint crackle on it, and neither does a volume or pan automation curve: the level travels to where you put it now instead of jumping there once a buffer. You can measure what your audio interface really costs you: patch a cable from an output back into an input, press Measure the round trip in Preferences > Audio, and the studio works out the true figure and corrects your recordings by it, instead of taking the driver's word for something plenty of drivers get wrong or will not answer at all. You can lift the feel off a part you played and put it on a part you programmed: play a bar of hats the way it should sit, press Feel from a part in the channel rack, and what you step in from then on sits that way too, with the accents as well if you want them. The studio has a time signature at last: type 3/4 or 6/8 into the Sig field next to the tempo and every bar line, click, snap and readout follows it, without moving a note you have already played. You can punch in now too: loop the line you want to redo, press Punch, and the new performance replaces that line and nothing else, with your original kept underneath to go back to. There is a tuner too, on Ctrl+T, so tuning a guitar no longer means reaching for something that is not this studio. You can pick up more than one note in the piano roll at last: drag a rectangle round a chord or a riff and move, transpose, stretch or duplicate the lot in one gesture, and a group always keeps its shape. You can tidy a part you played in too: there is a Quantise button on the piano roll, with a strength so it does not have to be an all or nothing snap. Your faders have a real scale, with 0 dB three quarters of the way up and silence at the bottom, and every mix you have saved comes back at the level you left it. Exports can be 16 bit now, dithered properly, so a file you send somewhere is not a conversion done in another program. PAN One is a much bigger instrument than it was: two wavetable oscillators, a wavefolder, a low pass gate, four LFOs and a modulation matrix that wires any of it to anything, sixty seven presets, and a Grow button that breeds a new sound out of the one you are playing. The mixer has a solo, and soloing a vocal keeps the reverb it is sending to. Every audio clip has a fade in and a fade out you can drag, and a short fade at every edge so trimming a take does not click. A short sound in the playlist plays once a bar rather than over and over. Below that, from v0.7.1: panning a mono track no longer makes it quieter, takes land where you played them, which they did not quite before, and the app icon is visible again. Below that again, every mixer strip taking its own input and all of them recording at once, a mono input heard in the middle, and ASIO, which is what makes an audio interface playable on Windows at all. Then the instrument as it first shipped, two fixes found by playing v0.3.0, and everything that went into v0.3.0.
 
+## Since v0.12.0
+
+**Your strip meters can show what you are actually recording, and from now on
+they do it by themselves while you are tracking.**
+
+Until now every mixer meter read one place: the very end of the strip, after
+the trim, after the effects, after the fader and after the pan. Nothing could
+move it. That is the right place when you are mixing and the wrong place when
+you are tracking, because what goes to the file is taken before any of it. So
+with a guitar coming in on insert 1 and that strip's fader sitting at minus ten,
+the meter read ten decibels quieter than the take you were recording, with
+nothing on screen to say so. If you set your preamp by that meter you set it by
+a number that was wrong, and the only way to find out was to look at the
+waveform afterwards.
+
+**Arm a strip and its meter now follows the input on its own.** Armed with the
+transport stopped, which is when you set a level, and all the way through a
+take: the meter shows what is being written, not what is leaving the fader.
+Stop recording and it goes back to wherever you had it. This happens whatever
+the studio's monitoring is set to, including off, so it works if you listen
+through your interface's own direct monitor, which is what most people with a
+UMC1820 do.
+
+That is how the other studios do it. Ardour and Mixbus move the meter to the
+input while a track is armed and move it back afterwards, and Pro Tools say an
+audio track's meters show "the signal being recorded or played back from the
+hard drive". One exception, which is Ardour's too: if a strip is armed and you
+are just playing the song back rather than recording, the meter goes back to
+your chosen position, because what you are hearing is the arrangement rather
+than your input.
+
+**And you can set it yourself, per strip.** Right click a strip and go to The
+meter on this strip reads:
+
+- **input**, before the trim and the polarity, which is the take exactly as it
+  goes to disk.
+- **pre fader**, after your effects and before the fader and pan, which is what
+  your plugins are actually putting out and the number to watch when you are
+  worried about hitting something too hard.
+- **output**, after the fader, the pan and the mute, which is where the meter
+  has always read and is still the default.
+
+Every project you have already saved opens reading exactly what it read before,
+and the setting is saved per strip from now on.
+
+A few things worth knowing:
+
+- **The names say what is in the reading rather than just naming a spot**, and
+  that is on purpose. "Post fader" means two different things depending on
+  whose manual you read: in Ardour and Cubase it is before the pan, and the
+  reading this studio has always had is after it. So the position is called
+  output and the menu spells out what it carries, rather than borrowing a word
+  that would have meant the wrong thing to half the people reading it.
+- **The input position reads the socket that strip is wired to**, so it is
+  offered only on a strip that has an input. On a strip fed by PAN One or
+  another plugin there is nothing at the socket to read, and metering a plugin
+  before the strip is a separate job that is not done yet.
+- **It changes nothing you can hear and nothing in a bounce.** A meter is just
+  a reading. Exports are unaffected, no strip's meter follows an input through
+  an export, and moving the setting moves no signal and adds no latency.
+- **Hover the fader** and it tells you which position that meter is reading and
+  which one you picked, which is how you tell that a strip is metering its
+  input because it is armed rather than because you set it that way.
+
 ## Since v0.11.0
 
 **You can stop hearing the old take while you punch in.** Right click a mixer
