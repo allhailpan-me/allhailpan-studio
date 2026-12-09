@@ -7,6 +7,298 @@ Newest first.
 
 ---
 
+## 2026-12-09: where a take lands, and the passes a loop recording is cut into
+
+### What is being looked at
+
+`Source/RecordAlign.h` and `Tests/RecordAlignTest.cpp`: the arithmetic that
+decides what musical position a captured performance is written down at, how
+much of the front of a capture belongs before that position, and where a loop
+recording's pass boundaries fall. Live code: `AudioEngine.cpp` latches
+`captureOffsetSamples` once per take in `startAudioRecording` and calls
+`placeMidiEvent` per event in the device callback; `MainComponent.cpp` turns
+the passes into clips in a take folder.
+
+Picked under CLAUDE.md's third heading rather than its first two. The first is
+exhausted: `Fx/Unit.h` is still the only JUCE free header in `Source` with no
+test, still nothing in the tree includes it, and `Fx/Plugin.h` still does not
+exist, which is why five previous nights have passed over it. The newest merged
+work, #109's metering point, was read first and is recorded below as audited
+clean, including the five engine wiring breakages its own pull request names as
+untested.
+
+`RecordAlign.h` was chosen among the unhardened tests for the consequence of
+being wrong. CLAUDE.md records four faults in the code this header replaced,
+all four of which shipped in releases, and says why: the figure lived in the
+window where nothing tested it. One of the four threw away the last
+milliseconds of every loop pass. This is also the corner where being wrong is
+hardest to notice: nothing errors, nothing crackles, no meter moves, and the
+guitar is simply behind the drums.
+
+It has never been audited by anybody who did not write it. It appears in this
+log three times and all three are passing references to other targets.
+
+### Mutation testing: 62 breakages, 57 caught, 5 proven no-ops
+
+Compiled with the sanitizers, exactly the flags `Tests/run.sh` uses. The
+harness is `Research/record-align-mutations.py` and it refuses a mutation whose
+anchor text no longer appears exactly once, which is the guard #109's harness
+had to learn the hard way.
+
+Three of the sixty-two are not inventions. CLAUDE.md records four faults in the
+code this header replaced, all four of which shipped, and three of them are
+reproducible as one-line edits here: the wrap boundaries left where the
+transport wrapped, which handed the last milliseconds of every pass but the
+final one to the next pass and then skipped them; the head of the capture
+dropped rather than kept as pre-roll, which aligns the take and puts the attack
+beyond recovery; and the engine's own compensation left out of the offset,
+which put every take late again the moment a lookahead plugin was loaded on the
+master. All three are caught, the first two by the one property check and the
+third by its own figure.
+
+**Nothing in the arithmetic was wrong.** Every one of the fifty alignment and
+arithmetic mutations was caught on the first run. The ten survivors of that run
+were all in the hostile input guards, and five of them were real gaps.
+
+### The gap: the audio offset's guards had nothing holding them
+
+`hostileFiguresAndPlacements` sweeps twenty thousand randomised hostile
+`Figures` through `midiCaptureOffsetSamples` and `claimedOutputSamples`. It
+does not call `captureOffsetSamples` or `claimedRoundTripSamples` once, in that
+sweep or anywhere else in the file, and the explicit checks went the same way.
+The MIDI offset had an infinite trim, an absurd set of figures and a bound on
+its result. The audio offset, which is the figure that places every audio take
+and the one `AudioEngine::startAudioRecording` latches once per take, had none
+of the three.
+
+So three guards that are present and correct in the code had no test over them
+at all, and removing each one passed the whole suite:
+
+- `std::min (f.sampleRate, 768000.0)`, the cap that stops a bounded number of
+  milliseconds becoming an unbounded number of samples. Removed, a sample rate
+  of 1e12 with a legal 50 ms trim converts to 5e10 samples, which is not
+  representable as an int, and the offset comes back at its own clamp instead
+  of 38904.
+- `std::isfinite (f.trimMs)`. Removed, an infinite trim is clamped to a
+  perfectly good fifty milliseconds and becomes a real 2400 sample correction
+  where the guard gives none.
+- the final `std::clamp` on the result. Removed, an absurd set of figures sums
+  to 12585312 rather than 4194304.
+
+The infinite trim is worth a paragraph of its own, because the file had already
+been here. There is a note in `offsetIsTheSumOfItsParts` saying that removing
+the `isfinite` guard will not fail the NaN check on glibc, because `lround` of
+a NaN happens to return zero, which is the same answer the guard gives, and
+that the guard stays whatever the mutation score says. That note is correct and
+it stopped one value short: `std::clamp` of an infinity is fifty, so the
+infinite trim decides the guard on every platform rather than on none. The MIDI
+section had that check from the day it was written. The audio section did not.
+
+### The two guards in `passes` that a NaN does not reach
+
+The test's own preamble said it swept "tempos and beats that are not numbers",
+and it does. Both of the remaining gaps are inside that claim and underneath
+it.
+
+`RecordAlign::stamp` pins a beat that is not a position to the start of the
+arrangement with `std::max (0.0, rawBeat + beatShift)`, under a guard that
+returns 0.0 for anything not finite. But `std::max (0.0, NaN)` is 0.0, because
+`0.0 < NaN` is false and the first argument comes back, and `std::max (0.0,
+-inf)` is 0.0 as well. So the floor alone handles a NaN beat and a negative
+infinity, and **positive infinity is the only value that guard decides by
+itself.** The test swept NaNs, which say nothing about it. Removing the guard
+entirely passed.
+
+The second is the tempo. The guard is
+`! std::isfinite (beatsPerSample) || beatsPerSample < 0.0`, and a NaN fails the
+first half while a negative tempo passes it. A negative tempo reaches the
+output through one quantity, `beatShift`, which is zero unless the offset is
+negative, so it shows on exactly one branch: the one where a take is moved
+later as a whole instead of being re-cut. There it is the difference between
+moving a take later and moving it earlier, which is the entire purpose of that
+branch. Removing the sign half of the guard passed.
+
+Also worth recording, because a `>= 0` test on a beat looks complete: an
+infinity passes it. `checkPassInvariants` now requires a pass's beat to be
+finite as well as not negative, which is why feeding an infinite beat fails
+rather than quietly producing a take at an infinite position that the playlist
+cannot draw.
+
+### The five survivors that are genuine no-ops, proven rather than argued
+
+Each was proven by compiling the original and the mutated header into one
+program under two namespaces and sweeping them side by side with the
+sanitizers on, looking for one differing answer. An audit then repeated the
+proof independently. Not one difference in any of them.
+
+- **The lower clamp on the buffer inside the floor.** The floor is two times
+  the buffer and the quantity it floors is never negative, because
+  `AudioDefaults::roundTripSamples` returns either a positive reported total or
+  its own buffer fallback clamped at zero. A negative floor can never win the
+  max.
+- **The lower clamp on the reported output latency** in
+  `claimedOutputSamples`. The same shape one function along: the one buffer
+  floor it is compared against is itself clamped at zero, so a negative
+  reported output is never the larger of the two.
+- **`<` against `<=` at the record point.** At equality both branches return
+  the same number, so the case that distinguishes the two forms is the case
+  where they agree. The audit found 14 of 603375 cases that differ in the sign
+  of a zero, which compares equal and is the same musical instant.
+- **The floor on a negative wrap count.** The count is read by nothing except
+  the loop bound below it, and a loop from zero to a negative number runs no
+  iterations either way. The `nullptr` test above it is what makes the list
+  safe, not this.
+- **The early return on an empty capture.** A capture of no frames reaches the
+  pass loop and every pass it could emit is refused by the audible test,
+  because a pass of zero frames cannot have more frames than its pre-roll. It
+  is a shortcut rather than a guard. Worth checking rather than assuming,
+  because `shiftFrame` would call `std::clamp` with a crossed pair if `from`
+  could exceed `totalFrames`, and `-D_GLIBCXX_ASSERTIONS` would abort on it: at
+  `totalFrames == 0` both bounds are zero and it never fires.
+
+### What the audit found, which is the part worth keeping
+
+An `auditor` that had written none of it was given the diff, because CLAUDE.md
+says the auditor must not be the author. It confirmed that all five new checks
+can fail, that the four hard-coded figures are derivable without running the
+code, and that the five no-ops are no-ops. Then it found three things in the
+prose I had just written, and the first is this file's signature shape one more
+time.
+
+**A number present, plausible and wrong, in the argument rather than in the
+signal.** I wrote that where the floor on the sum stops binding, "the take
+lands up to one buffer late", and put 5.3 ms beside the pinned case. The
+arithmetic: with a reported one-sided total `X`, a true total `X + Y` and an
+applied offset of `max (X, 2b)`, the lateness for `X >= 2b` is exactly `Y`, the
+quiet direction's real latency. That is unknown and has no bound in the buffer
+size at all. One buffer is only what a floor per direction would **recover** of
+it. A device claiming 5000 samples one way and zero the other has something of
+the same order the other way, so the case pinned in the test is a take of the
+order of a hundred milliseconds late, which at 120 bpm is an eighth of a beat.
+Twentyfold out, and it was precisely the figure that made "a limit of the
+chosen form rather than a fault" read as reasonable.
+
+**A universal claim that one platform contradicts.** I wrote that the one-sided
+zero is a shape no JUCE 9.0.3 backend produces. ALSA produces it, and Linux is
+one of the three platforms this studio builds for. Read in a 9.0.3 sparse clone
+rather than taken on trust: `juce_ALSA_linux.cpp` computes each direction's
+latency inside its own `ALSADevice` and reads the two separately (:610 and
+:646), and sets that latency to 0 when `snd_pcm_hw_params_get_period_size` or
+`get_periods` fails (:311-313). It needs no failure at all for a second route,
+since the figure is `frames * (periods - 1)` and a direction running one period
+is zero. ASIO is the other backend that can report a zero and it is the
+harmless one: it zeroes both figures together
+(`juce_ASIO_windows.cpp:1030`), which is exactly what a floor on the sum is
+for. WASAPI, CoreAudio and DirectSound were each read and each includes the
+buffer per direction when that direction's device exists.
+
+**And the pin was not as novel as I said.** Main already refuses a floor per
+direction, at the `lopsided` case in `theTwoOffsetsStayInStep`, which pins
+`in = 4000, out = 10, b = 256` to 4010 where a per-direction floor gives 4256.
+The new case is still worth having, because it claims an exact zero rather than
+ten samples and its message says which property it is about, but it is not the
+only thing in the way and no longer says it is.
+
+### Why the floor is left as it is
+
+Recorded here because the header and the test both point at this paragraph.
+
+A floor per direction would recover one period of a deficit that is unknown,
+and would invent a period of latency for a direction whose device does not
+exist, which is an ordinary configuration rather than a hostile one: every
+backend above returns zero for an absent direction, and `claimedRoundTripSamples`
+is read on the Preferences display path where a playback-only device can be
+open. It would also change what `LatencyProbe::trimMsFor` subtracts, and that
+function exists precisely so that the trim is measured against the same claim
+the compensation adds back, so every trim anybody has already measured would
+quietly start meaning something else.
+
+Nothing any floor can do compensates a figure the driver never gave. The trim
+is the answer to that and the header already argues for it at length. So the
+case is pinned in the test and the limit is written in the header in the terms
+above, with the magnitude stated as what it is.
+
+### Two more mutations, both from the audit, both of which survived main
+
+- **The buffer doubled before it is bounded.** `2 * f.bufferSize` in place of
+  `2 * std::clamp (f.bufferSize, 0, maxLatencySamples)` overflows an int at a
+  hostile buffer size. It survived main's whole test and is caught here, by
+  UBSan rather than by an assertion, and only because the hostile sweep now
+  reaches the audio pair at all. Neither of the two `check` lines added to that
+  sweep is what notices it, which is worth saying plainly: the value of that
+  hunk is the call, not the assertions.
+- **The beat shift's subtraction.** `frameShift - offsetSamples` is undefined
+  at `offsetSamples == INT_MIN`, and it aborts under the suite's own flags. It
+  is unreachable through `Recorder`, which only ever passes
+  `captureOffsetSamples` or zero and both are bounded, but `passes` advertises
+  itself as safe against what a hostile project file can produce and every
+  sweep of it used an offset of a few thousand either way. The subtraction is
+  done in doubles now, which is the same number for every int and defined for
+  one more, and the hostile sweep covers the whole int range.
+
+### Checked and found sound, so nobody spends another night on it
+
+- The one property, that capture frame f ends up at the beat the transport was
+  at when f arrived less the offset, over tens of thousands of generated
+  recordings including out of order wrap lists and loops shorter than a buffer.
+  Fifty mutations aimed at it, fifty caught.
+- The relationship between the two offsets, which the file asserts in its
+  universal form rather than approximately, and which caught the MIDI block,
+  engine and round trip mutations individually.
+- `placeMidiEvent`'s clamp to the record point, including that it holds rather
+  than drops, which is the deliberate departure from Ardour and is the
+  behaviour a pushed downbeat depends on.
+- The pass accessors and `placementOf`, all five mutations caught.
+- The tempo's magnitude is not bounded in `passes`, and is left alone: it
+  arrives as `bpm / 60 / sampleRate` from `AudioEngine`, so its size is bounded
+  by the two real quantities it is built from, and the shapes it can take that
+  matter are the sign, the zero, the NaN and the infinity, all four of which
+  are now swept.
+
+### #109, the metering point, read first and found clean
+
+The newest merged work was read before picking this target, since CLAUDE.md's
+third heading is an audit of what just merged. `Source/MeterTap.h`, the engine
+wiring in `AudioEngine.cpp` and `AudioEngine.h`, and the pull request's own
+claims. It had already had an `auditor` pass that found and fixed eight things,
+including one that would have shipped the feature dead.
+
+What was checked here, by reading rather than by mutation: that `pointAt`
+really does derive the chain order from `stagesCarried` and returns input, pre
+fader, output in that order; that `metersTheCapture` is Ardour's predicate with
+`inputAudible` standing only inside the one exception, which is what the
+audited fault was about; that exactly one `publishMeter` call happens per
+insert per block on both the live and the render path, since `readAt` is an
+equality against a stage count and the `input` position is published from
+`updateMeterPoints` while the other two are published from `processInsert`;
+that `monitorViewFor` allocates nothing and takes no lock, so calling it once
+more per insert per block is safe on the audio thread; that every insert is
+processed every block on both paths, so no meter is left without a fall; and
+that `offlineActive` is set around the whole render loop, so the `rendering`
+short circuit is true for every block of a bounce.
+
+One thing to record for whoever extends it. `processInsert`'s comment says
+nothing is published if no moment matches, "which cannot happen while every
+position reads at exactly one of them". The engine asks `readAt` at three of
+the four `Moment`s, not four: `afterInputStage` is never asked, and the header
+says so itself. So a fourth position carrying exactly one stage, a tap between
+the trim and the slots, would read at no moment the engine asks about and its
+meter would decay to silence. That is the safe direction of failure and the
+comment says as much two lines later, but the sentence is stronger than the
+code, and the header's own invitation to a fourth position is what makes it
+worth writing down.
+
+No mutation testing was done on `MeterTap.h`: its own harness reports 38
+mutations with none surviving, and re-running somebody else's clean sweep is
+worth less than the hour spent on a header nobody has ever tried to break.
+
+### Verification
+
+`./Tests/run.sh` green, 61 test programs. The mutation harness exits zero:
+62 mutations, 57 caught, 5 expected survivors, 0 unexpected, 0 anchors stale.
+
+---
+
 ## 2026-12-08: the drawn automation curve, which has to agree with the line on the screen
 
 ### What is being looked at

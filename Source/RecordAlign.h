@@ -227,9 +227,40 @@ namespace RecordAlign
     inline int claimedRoundTripSamples (const Figures& f) noexcept
     {
         // Two buffers is the floor, applied here even when the driver did say
-        // something. A driver that answers for one direction and not the other
-        // is a real shape of answer, and it would otherwise be believed to be
-        // instant on the side it went quiet about.
+        // something, so a driver that went quiet is not believed to be
+        // instant. It is a floor on the SUM, and the difference from a floor
+        // per direction is worth being exact about, because this catches a
+        // driver that answered for one direction and zeroed the other only
+        // while the reported total is still under two buffers.
+        //
+        // ABOVE THAT THE ZERO IS BELIEVED, and what a take is then late by is
+        // the quiet direction's real latency. That figure is unknown and has
+        // no bound in the buffer size: a device claiming 5000 samples one way
+        // and zero the other has something of the same order the other way,
+        // not one buffer. One buffer is only what a floor per direction would
+        // RECOVER of it, which is the quantity to keep straight here, and it
+        // is why that is not the fix it looks like. Nothing any floor can do
+        // compensates a figure the driver never gave. The trim is the answer
+        // to that, which is what WHY THERE IS A TRIM AS WELL above is for.
+        //
+        // The shape is reachable, and on this studio's own Linux builds. The
+        // ALSA backend computes each direction's latency in its own ALSADevice
+        // and reads the two separately (juce_ALSA_linux.cpp:610 and :646),
+        // and it sets that latency to 0 when the hardware parameter query
+        // fails (:311-313) or whenever the direction runs a single period,
+        // since the figure is frames times periods minus one. ASIO is the
+        // other backend that can report a zero and it is the harmless case:
+        // it zeroes both figures together (juce_ASIO_windows.cpp:1030), which
+        // is what this floor is for.
+        //
+        // Left in this form all the same. A floor per direction would recover
+        // one period of an unknown deficit and would invent a period of
+        // latency for a direction whose device does not exist, which is an
+        // ordinary configuration rather than a hostile one. Changing it would
+        // also change what LatencyProbe::trimMsFor subtracts, so every trim
+        // anybody has already measured would quietly start meaning something
+        // else. Research/HARDENING.md under 2026-12-09 has the argument and
+        // the case is pinned in RecordAlignTest.
         //
         // The floor is empirical rather than a law of physics: every backend
         // JUCE 9.0.3 ships adds at least one period per direction whenever
@@ -565,7 +596,18 @@ namespace RecordAlign
         // other direction moves every beat stamp later instead. Never both at
         // once, and neither of them when the offset is zero.
         const int    frameShift = std::max (0, offsetSamples);
-        const double beatShift  = (double) (frameShift - offsetSamples) * beatsPerSample;
+
+        // Subtracted as doubles rather than as ints. Every int is exact in a
+        // double and so is every difference of two of them, so this is the
+        // same number for every value that can reach here, and it is defined
+        // for one more: frameShift - offsetSamples overflows an int at
+        // INT_MIN, where the int form is undefined behaviour rather than a
+        // wrong answer. Unreachable through Recorder, which only ever passes
+        // captureOffsetSamples or zero and both are bounded, but this function
+        // advertises itself as safe against what a hostile project file can
+        // produce, and the test now sweeps the whole int range to hold it to
+        // that.
+        const double beatShift  = ((double) frameShift - (double) offsetSamples) * beatsPerSample;
 
         auto stamp = [beatShift] (double rawBeat)
         {
