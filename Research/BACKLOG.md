@@ -224,6 +224,360 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-09: where the strip meter taps, which was one place and the wrong one for tracking
+
+### What was looked at
+
+Nine pull requests are open, all of them the hardening lane's, and between them
+they hold `RELEASE_NOTES.md`, `Project.h`, `MainComponent.cpp`,
+`PlaylistComponent.cpp`, `PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`,
+`LoudnessMeter.h`, `TruePeak.h`, `Punch.h`, `NoteSelection.h`,
+`LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`, `Fx/Svf.h` and
+`Fx/BellMatch.h`. `Source/Synth` and `Source/Fx` are built by hand and out of
+bounds whatever the pull requests say.
+
+`Project.h` and `MainComponent.cpp` together rule out every candidate that
+needs saved arrangement state or a transport control, a toolbar item or a
+keyboard shortcut, which is most of the arranging and editing half. What is
+free is the mixer and the engine: `AudioEngine.{h,cpp}`, `MixerComponent.h`,
+`ProjectIO.cpp`, `SendTap.h`, `StripInput.h`, `PanLaw.h`, `SoloGraph.h`,
+`Preferences*.h`. Insert state lives in `AudioEngine::InsertControls` and is
+saved by `ProjectIO` straight off the engine, so a new mixer control needs no
+`Project.h` change at all. That is what decided the lane tonight.
+
+| Candidate | Verdict |
+|---|---|
+| **A metering point per mixer strip** | **Chosen.** The studio has exactly one meter tap and it is the last thing on the strip, so a strip's meter cannot be made to show what is being recorded through it. Six of eight references ship a control for this and three vendors independently say an armed strip's meter should follow the capture. Every file it needs is free. Daily for this owner: it is how a recording level gets set. |
+| Automation recording, with Pro Tools' Touch and Latch modes | **The strongest candidate in the whole project and blocked twice over.** Writing a fader ride needs `AutoLane` in `Project.h` and the commit discipline in `MainComponent::changeListenerCallback`. Both held. Worth naming as the next night the day those two are free, because riding a vocal fader is drawn point by point here and recorded in one pass everywhere else. |
+| Pitch shift on an audio clip | Rubber Band is already fetched and compiled and does pitch scaling natively, so this is cheap to build and expensive to store: the ratio is per clip, which is `Project.h`. Deferred on that file, not on merit. |
+| A peak hold and an overload indicator on the strip meter | Deferred, and deliberately the sibling of tonight rather than part of it. Pro Tools, Cubase and Bitwig all publish one. It is the other half of "set a level safely" and it belongs in the same header, which is the argument for it being the next night in this corner rather than a second feature in this one. |
+| A per send panner | Deferred again, second night. `SendTap.h` names it and the file is free, so nothing holds it. It loses on how often it is reached: a send pan is a mixing refinement and a meter that cannot show an input is in the way of every take. |
+| Mix groups, with Ardour's relative gain linking | Free on files, real on merit, and it loses tonight on specification depth: the gain arithmetic at the clamp is the interesting part and it wants its own night with the sources read. Listed rather than rejected. |
+| Subgroup buses | Needs `LatencyGraph.h`, which #72 holds. A routing change is a compensation change, and contriving a way around that file would be worse than waiting. |
+| Loudness normalisation on export | Deferred, seventh night. `ExportJob` still takes its depth and dither as constructor arguments in `MainComponent.cpp`. |
+| Markers and a tempo map | Still the two largest gaps in the arranging half, still `Project.h`, still bigger than one night. |
+| A compressor | Still the largest missing effect and still out of lane. |
+
+### Why this is worth a night
+
+`AudioEngine::processInsert` ends with two lines that store the buffer's
+magnitude into `ctl.peakL` and `ctl.peakR`, and they sit after the fader, the
+pan, the mute and the whole chord of strip gain ramps. That is the only meter
+tap on a strip and there is no way to move it.
+
+The consequence is the one that matters while tracking: **the strip meter does
+not show what is being recorded.** Both recorders are upstream of the strip,
+the input ones at the device and the instrument one at a channel's own output,
+which `processInsert`'s own comment already says. So on an armed, monitored
+strip the meter reads the take after a trim, after eight effect slots, after a
+fader and after a pan, and the take on disk carries none of them. A fader at
+minus ten reads minus ten quieter than the file. Setting a preamp level by that
+meter is setting it by a number that is present, plausible and wrong, which is
+the shape of fault this file keeps recording.
+
+### The specification, and the finding that changed the design
+
+The `dsp-researcher` agent was given nine questions and told to read Ardour's
+source and the manufacturers' own manuals. The report is summarised here with
+its citations, because three of its findings decided the design and one of them
+reversed the obvious choice.
+
+**Ardour** has five positions, `libs/ardour/ardour/types.h:229-235`:
+`MeterInput`, `MeterPreFader`, `MeterPostFader`, `MeterOutput`, `MeterCustom`.
+Where each taps comes from `Route::setup_invisible_processors`
+(`route.cc:5693-6033`), and the order for an ordinary audio track is
+
+```
+[Input] -> disk writer -> disk reader -> polarity -> trim
+   -> plugins -> [PreFader] -> fader -> [PostFader] -> main outs {mute, panner} -> [Output]
+```
+
+so `MeterInput` is **before** the trim and the polarity and immediately before
+the disk writer, and `MeterPostFader` is **before** the panner and the mute,
+which are inside `Delivery::run`. The default is `MeterPostFader` for every
+ordinary route (`route.cc:129-130`) and `MeterOutput` for the master and
+monitor busses (`route.cc:166-169`). There is no global default: the point is
+per route and saved per route, by name rather than by number
+(`route.cc:2652` writes `meter-point="MeterPostFader"`).
+
+**The finding that reversed the obvious choice.** "Post fader" is not one tap
+point across the references, and this studio's existing tap is not the one that
+word names anywhere:
+
+| Reference | its "post fader" carries the pan? | the mute? |
+|---|---|---|
+| Ardour and Mixbus `Post Fader` | no | no |
+| Ardour and Mixbus `Output` | yes | yes |
+| Cubase `Post-Fader` | no, explicitly | not stated |
+| Cubase `Post-Panner` | yes | not stated |
+| Pro Tools, Logic | not stated | not stated |
+
+This studio's one tap is after the fader, the pan, the mute and the ramps, so
+it is Ardour's `MeterOutput` and Cubase's `Post-Panner`, and it is **not**
+either product's "post fader". Calling the default "post fader" and then
+keeping today's behaviour would have shipped a name that disagrees with both
+references that define it, and resolving the name the other way would have
+moved the reading of every project already mixed the moment a strip is panned
+off centre or muted. So the third position here is called **output**, the
+header says which two conventions that word matches and which one it does not,
+and the default is the output tap, which is what every existing project reads
+today to the sample.
+
+**The strongest consensus in the report, and it is the thing the owner needs.**
+Three vendors, by two different mechanisms, say an armed strip's meter should
+show the capture rather than the fader:
+
+- Ardour forces the point to `MeterInput` while a track is record prepared and
+  restores it afterwards, in `Track::update_input_meter`
+  (`libs/ardour/track.cc:363-413`). It is unconditional and not configurable.
+- Harrison document the same as shipped behaviour: "When a channel is
+  record-armed, the meter point will automatically move to meter the channel's
+  input."
+- Avid: an audio track's meters "indicate the level of the signal being
+  recorded or played back from the hard drive", and on an armed track they show
+  "record or input monitoring levels".
+- Steinberg frame their Post-Fader position as the one that lets you "check the
+  level of the audio being written to a file on your hard disk".
+
+Ardour's rule is sharper than "armed" and the sharpening is the useful part: a
+rolling, non recording, auto input track goes **back** to its normal point,
+because in that state it is hearing disk rather than its input. So the rule is
+"meter the input when the input is what you are hearing", which is a question
+this studio already answers per insert, every block, in `MonitorRule.h`.
+
+**Scope: global is the majority and per strip is what the two deepest
+implementations do.** Global in Cubase ("Global Meter Settings > Meter
+Position", three positions), Pro Tools (Options > Pre-Fader Metering, two),
+Logic (Mix > Pre-Fader Metering, two), Reaper (Preferences > Appearance > Track
+Meters, two) and Harrison's Fender Studio Pro (one global switch). Per strip in
+Ardour and Mixbus, which are also the only two with more than three positions
+and the only two that move the meter on arm. Five to two for global, and per
+strip is taken anyway, for three reasons written down so the departure from the
+count is on the record: every other choice on this strip is already per insert
+(the pan mode, the monitor override, the send tap), the two per strip
+references are the two whose behaviour is being followed, and a global switch
+would want a toolbar control in `MainComponent.cpp`, which is held. The third
+reason is a practical one and is not pretended to be a principle.
+
+**There is no standard for where a meter taps.** IEC 60268-10 and -17 specify
+the instrument, its ballistics, its scale and its accuracy; AES-R7-2018 is
+about peak versus true peak accuracy; BS.1770-4 and EBU Tech 3341 specify a
+measurement. None of them says where in a console the signal is taken from. The
+header says that plainly rather than implying an authority, which is what
+`CLAUDE.md` asks for where a standard does not exist. IEC TR 60268-18 is
+paywalled and the researcher could not open it, so the header claims nothing
+about its contents.
+
+**Terminology.** Ardour's tooltip is "Metering point" (`gain_meter.cc:184`) and
+its manual defines it as "the place in the signal chain where the meter taps
+the signal". Harrison and Steinberg both say "meter position". "Pre-fader
+metering" is Avid's and Apple's name and is the right name only for a two state
+global toggle, so borrowing it for a multi position per strip control would be
+the nearly right thing that misleads. The studio says **metering point**, after
+Ardour, and the file is `MeterTap.h` because `Meter.h` is the time signature.
+
+### What is built, and the one position this engine cannot offer
+
+Three positions rather than Ardour's five, and the two that are missing are
+missing for reasons rather than for effort:
+
+- **input**, before the input stage, so before the trim and the polarity. This
+  is Ardour's `MeterInput` exactly, including its intent: what is upstream of
+  this point is what the recorders write, which `processInsert` already says in
+  its own comment.
+- **pre fader**, after the effect slots and before the strip's gains. This is
+  the point `SendTap::Tap::preFader` already taps, so the meter and a pre fader
+  send read the same buffer at the same moment by construction.
+- **output**, after the fader, the pan, the mute and the ramps. Today's tap,
+  unchanged, and the default.
+
+**No separate post fader position, and this is a fact about this engine rather
+than a shortcut.** The fader, the pan and the cut are not three gains here:
+`GainRamp::Strip` travels all of them together and `processInsert` multiplies
+by one product per sample, which `GainRamp.h` explains is the only arrangement
+that keeps a move off the buffer size. There is no instant in this code where
+the fader has been applied and the pan has not, and manufacturing one to hang a
+meter off would be the per sample restructuring `CLAUDE.md` warns about in the
+one place it is most expensive. Pro Tools, Logic and Reaper ship two positions
+and Cubase three, so three is not a thin set.
+
+**No custom position.** Ardour's is a draggable processor in the processor box,
+whose own comment limits it to "after trim to before panner/main_outs", and
+there is no processor box here to drag it in.
+
+### Why the override resolves rather than moves
+
+Ardour's mechanism changes the route's own meter point when a track is armed,
+which means it has to remember the old one, which means the old one has to be
+saved to the session file: `std::optional<MeterPoint> _saved_meter_point`
+(`track.h:205`), written at `track.cc:211-213` and read back at
+`track.cc:289-291`. It also has to exempt `MeterCustom`, and exempt a user who
+had already chosen `MeterInput`, so that the restore cannot clobber a
+deliberate choice.
+
+All three of those exist because the mechanism mutates the stored choice. Here
+the chosen point is never touched: `MeterTap::resolve` is a pure function of
+the choice, whether the insert is the master, and whether the insert is hearing
+its live input this block, and the engine asks it per block. Nothing to save,
+nothing to restore, nothing to clobber, and the already chose input case is not
+a special case at all because resolving input to input is the identity. The
+behaviour is Ardour's and the mechanism is not, and the reason is written in
+the header so nobody re-adds the saved copy.
+
+### What is checked
+
+`Tests/MeterTapTest.cpp`, thirteen checks, with the engine wiring itself the
+part that cannot be compiled here, which is the fifth such decision in this
+corner and is listed in the pull request beside the six single line mutations of
+that wiring which the whole suite passes.
+
+The strongest check is the exhaustive sweep over all seventy two states of
+`resolve`, and it is strongest because it writes Ardour's rule out
+independently rather than calling the function under test. That is what caught
+the fault below.
+
+Thirty eight mutations, thirty four caught by the tests, four rejected by the
+compiler, none surviving. Measured by deleting each check and re-running every
+mutation, the checks that own something outright are what is actually metered
+(thirteen), what an `.ahp` stores (six), the menu order and the clamp (three),
+and the names against what they carry (one). The eight placement checks overlap
+deliberately and not one of them is the sole catcher of anything.
+
+### The audit, which found the feature shipped dead
+
+One serious finding, four real ones, three small, and seven categories clean.
+All fixed. The serious one is the night's lesson and it is this file's usual
+shape, one more time.
+
+**The override resolved off `MonitorRule::inputAudible`, which returns false
+unconditionally when the project's monitor choice is `off`, and off is the
+shipped default.** So the override could not fire in the configuration the
+studio ships in. Somebody recording a guitar with the studio's monitoring off,
+which is exactly what anybody listening through their interface's own direct
+monitor does, got the old post fader reading through every take: the number this
+entry opens by calling present, plausible and wrong, left in place by the change
+written to remove it.
+
+The cause was a misreading of the reference the entry above cites. Ardour's
+condition is
+
+```
+meter_input = _record_prepared && ! (rolling && ! recording && auto_input)
+```
+
+The arm is the whole predicate and the clause after it is one exception inside
+it. The first version of `MeterTap.h` made that exception the whole predicate,
+and the paragraph defending it is quoted in the pull request: it said the rule
+is "meter the input when the input is what you are hearing", which reads as the
+same idea and is not. **A sentence that reasoned correctly about what you hear
+and concluded about what you capture.** The 11-27 entry's shape, in the argument
+rather than in the signal, in a file whose own header comment warns about it
+twice.
+
+Worth keeping for the method rather than only the fix: what caught it was
+reading the cited source again rather than reading the code. The code did
+faithfully what the header said, the test asserted what the header said, and
+thirty five mutations agreed with all three. Nothing inside the change could
+have found it, because the fault was in the specification the whole change was
+built from. The only check that sees that class of fault is going back to the
+primary source with the implementation in hand, which is what an auditor who
+has not spent the night convincing itself is for.
+
+The mirror image was in there too and the same fix covers it:
+`Override::always`, which is how somebody checks a microphone on a strip they
+have not armed, was pinning that strip's meter to its input for ever, with the
+menu showing a tick beside a position the meter never read. No reference pins
+the meter on a route nobody has armed.
+
+The other four findings, each a real fault:
+
+- **A strip metering its input had a frozen meter for the whole of an export.**
+  `updateMeterPoints` was called once, in `renderOffline`'s `firstBlock` branch,
+  under a comment arguing that nothing it reads can change during a render. That
+  argument is true of resolving and false of publishing, and the function does
+  both: called once, the strip got one reading of ninety per cent of whatever
+  the live session had last left on it and then held that figure for the length
+  of the bounce, so a strip that was peaking red before the export stayed red
+  throughout it. **Two jobs in one function, and the cadence of the quieter one
+  taken from the louder one.**
+- **Choosing the input position on an instrument strip was two clicks to a dead
+  meter**, sitting at zero while a take was being captured off that strip,
+  because the input position reads a device socket and an instrument strip has
+  none. The position is declined where no input is assigned, and the header now
+  says plainly that the instrument recorder's tap is metered by no position
+  rather than letting the input position claim to show everything recorded.
+- **The fader tooltip was stale in exactly the moments it exists for.** Arming
+  a strip and pressing play moves the live position and nothing on that path
+  refreshes a strip, so the tooltip named the old one. Rebuilt now on the frames
+  the position actually moves.
+- **`isOverridden` and `shortName` were dead in `Source`**, each with a comment
+  describing a caller that was never built: a strip label with three characters
+  in it, and a strip asking a question it has not got the state to ask. Both
+  removed. A comment claiming the opposite of what the tree does, again, and
+  both of them written in the same night as the entry above about exactly that.
+
+### The mutation harness was publishing a figure it had stopped measuring
+
+Found by the same audit and worth its own heading, because it is the 12-08
+entry's lesson with the subject changed.
+
+`Research/meter-tap-mutations.py` was committed reporting thirty five of thirty
+five. The very next commit reworded three declarations in the header, four
+mutations' inner `.replace` stopped matching, and the harness went on scoring
+them: a no-op compiles clean and the test passes, which it printed as
+**SURVIVED**, the strongest possible result. Two more went the same way later
+the same night when `resolve`'s signature changed. Two of the six were the
+mutations backing the entry's central compatibility claim, so the published
+number covered exactly the claim it was cited for and did not test it.
+
+Anchor matching was never enough: a mutation has to be checked for having
+changed the file at all. That check is in the harness now, next to the stale
+anchor check it is the quiet cousin of, and a no-op is reported as a broken
+mutation rather than as an uncaught one. **Nothing in CI runs this file**, so
+nothing else would ever have noticed.
+
+### Three things left alone, with the reason
+
+- **The meter's fall is a decay per block**, `peak * 0.9f`, so it falls faster
+  at a smaller buffer size. That is older than this change, it is left byte for
+  byte as it was found, and it is named here as the next thing to look at in
+  this corner. It belongs to the hardening lane rather than this one: it is a
+  ballistic with no reference behind it, and getting it right means a figure in
+  decibels per second and a sample rate, which is a measurement rather than a
+  feature.
+- **`meterPointLive` is not reset by `ProjectIO::resetEngine`.** It self heals
+  on the next block that takes the graph lock, so the only consequence is that
+  the fader tooltip can name the previous project's live position while the
+  device is idle. Left rather than fixed because the array is audio thread
+  output and not state, and resetting engine output from the loader is the
+  wrong shape; said here so the next reader does not have to work that out.
+- **`monitorViewFor`'s comment still says "one resolve per insert per block"**
+  and there are now three callers. It was already two on `main`, so this change
+  makes an existing stale comment worse rather than introducing one. Not
+  corrected here because the file is shared with the hardening lane's reading
+  of the same function and a one line prose fix in it is not worth a conflict.
+
+### The release decision
+
+**No release cut tonight, and the reason is the rule rather than the tree.**
+
+The last tag is v0.12.0, cut on 12-08. `main` is one commit past it, the
+hardening of the drawn automation curve, which is not user visible. Tonight's
+change is user visible and would be the first thing in a v0.13.0, so the
+question is real rather than skipped.
+
+It is deferred on the standing question's own first condition: a release wants
+all three platforms green on the tree that would ship, and this change had not
+merged when the decision was taken. Cutting a release of a tree that does not
+yet contain the night's work is the one thing worse than deferring again, and
+dispatching a build while a merge is in flight is how the 12-02 entry's four
+queued runs across three branches happened.
+
+The next run in this lane should cut v0.13.0 if this has merged green, because
+by then it will be one user visible change sitting unreleased with nothing
+holding it. The note for it is written.
+
+
 ## 2026-12-08: finishing the gate, and what a pull request description is not
 
 **Nothing new was chosen tonight.** The 12-05 work was sitting in pull request

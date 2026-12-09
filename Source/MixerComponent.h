@@ -783,6 +783,35 @@ private:
                              "What is already recorded is untouched: this is the mix, not the take.");
         }
 
+        // On the fader, because the meter beside it is ten pixels wide and has
+        // nowhere to put three characters, and because the fader is the thing
+        // the reading may or may not have been through. A meter reading
+        // somewhere other than where its control says is a meter somebody
+        // stops trusting, so the strip says where it reads rather than leaving
+        // it to be worked out.
+        //
+        // Both positions are named when they differ: the one in use and the
+        // one chosen. Saying only the live one would look like the choice had
+        // been forgotten, and saying only the choice is the thing that makes a
+        // meter untrustworthy in the first place.
+        void refreshMeterTooltip()
+        {
+            const auto chosen = owner.engine.getInsertMeterPoint (index);
+            const auto live   = owner.engine.getInsertMeterPointInUse (index);
+
+            shownMeterPoint = live;
+
+            fader.setTooltip (
+                juce::String ("The meter beside this fader reads the ")
+                    + MeterTap::displayName (live)
+                    + (live == chosen
+                           ? juce::String (".")
+                           : ", because this strip is recording or armed to: a meter on a "
+                             "strip being captured shows what is going to the file. Set to "
+                             "the " + juce::String (MeterTap::displayName (chosen)) + ".")
+                    + " Right click the strip to change it.");
+        }
+
         void refresh()
         {
             auto& ctl = owner.engine.insert (index);
@@ -824,6 +853,20 @@ private:
                                        ? ", law " + juce::String (PanLaw::name (owner.engine.getPanLaw()))
                                        : juce::String())
                                 + ". Right click the strip to change it.");
+
+            // On the fader, because the meter beside it is ten pixels wide and
+            // has nowhere to put three characters, and because the fader is the
+            // thing the reading may or may not have been through. A meter
+            // reading somewhere other than where its control says is a meter
+            // somebody stops trusting, so the strip says where it reads rather
+            // than leaving it to be worked out.
+            //
+            // Both positions are named when they differ: the one in use and
+            // the one chosen. Saying only the live one would look like the
+            // choice had been forgotten, and saying only the choice is the
+            // thing that makes a meter untrustworthy in the first place.
+            if (index > 0)
+                refreshMeterTooltip();
 
             mute.setButtonText (ctl.mute.load() ? "muted" : "on");
             mute.setToggleState (! ctl.mute.load(), juce::dontSendNotification);
@@ -1064,7 +1107,23 @@ private:
             }
         }
 
-        void repaintMeter() { repaint (meterArea.expanded (0, 1)); }
+        void repaintMeter()
+        {
+            // The live metering point moves without anything else on the strip
+            // changing: arming it, pressing record and the transport rolling
+            // all move it, and none of those refreshes a strip. So it is
+            // checked here, on the one path that runs every frame, and the
+            // tooltip is rebuilt only on the frames it has actually moved.
+            //
+            // An audit found the tooltip stale in exactly the moments it
+            // exists for: under Rule::tapeMachine, arming a strip and pressing
+            // play moved the live point and left the tooltip naming the old
+            // one, which is worse than no tooltip at all.
+            if (index > 0 && owner.engine.getInsertMeterPointInUse (index) != shownMeterPoint)
+                refreshMeterTooltip();
+
+            repaint (meterArea.expanded (0, 1));
+        }
 
         void mouseDown (const juce::MouseEvent& e) override
         {
@@ -1388,6 +1447,47 @@ private:
                 }
 
                 m.addSubMenu ("The arrangement on this strip, while monitoring", media);
+
+                // Where this strip's meter reads. Per strip and not per
+                // project, against a count of five references to two: see
+                // MeterTap.h, which carries the count and the three reasons
+                // for departing from it, one of which is that a global switch
+                // would want a toolbar control.
+                //
+                // Offered in chain order rather than in the order the enum
+                // declares them, read off MeterTap::pointAt, which derives it
+                // from where each position taps. A menu that listed them in
+                // the stored order would put the output tap first and read as
+                // an arbitrary list rather than as a walk down the strip.
+                //
+                // Not offered on insert 0, which has no input stage to read
+                // and takes no live input, so two of the three positions would
+                // be readings of a strip that does not exist there. The engine
+                // refuses it too: this is the half that stops it being offered.
+                juce::PopupMenu metering;
+                const auto chosenPoint = owner.engine.getInsertMeterPoint (index);
+
+                // The input position reads the device channels this strip is
+                // wired to, so on a strip with no input assigned it reads
+                // silence, which is true and is not useful. An audit found the
+                // case that makes it worth refusing rather than explaining: a
+                // strip fed by an instrument has no device input at all, so
+                // choosing it there is two clicks to a meter that sits at zero
+                // for ever while a take is being captured off that strip.
+                // MeterTap.h says why the instrument recorder's own tap is
+                // metered by no position.
+                const bool hasInput = owner.engine.getInsertInput (index).assigned;
+
+                for (int i = 0; i < MeterTap::numPoints; ++i)
+                {
+                    const auto p = MeterTap::pointAt (i);
+                    const bool reachable = hasInput || p != MeterTap::Point::input;
+
+                    metering.addItem (80 + MeterTap::pointToStored (p),
+                                      MeterTap::displayName (p), reachable, p == chosenPoint);
+                }
+
+                m.addSubMenu ("The meter on this strip reads", metering);
             }
 
             m.addSubMenu ("Input monitoring, for the whole project", monitoring);
@@ -1482,6 +1582,27 @@ private:
                     safe->owner.edited();
                     return;
                 }
+                else if (result >= 80 && result < 80 + MeterTap::numPoints
+                         && safe->index > 0)
+                {
+                    // The item carries the stored number rather than an offset
+                    // into the chain order, so pointFromStored decodes it: the
+                    // menu is built in one order and the items identify
+                    // themselves in another, and this is the one place the two
+                    // meet. Doing it by subtracting 80 and calling pointAt
+                    // would work only while the two orders happen to agree,
+                    // which they do not.
+                    safe->owner.engine.setInsertMeterPoint (
+                        safe->index, MeterTap::pointFromStored (result - 80));
+
+                    // This strip rather than the whole mixer, like the
+                    // override and the media setting: nothing on any other
+                    // strip draws it. edited() because it is saved in the
+                    // project.
+                    safe->refresh();
+                    safe->owner.edited();
+                    return;
+                }
                 else if (result >= 50 && result < 50 + MonitorRule::numRules)
                 {
                     // The whole mixer is refreshed now, where this used to
@@ -1558,6 +1679,21 @@ private:
                         // it.
                         safe->owner.engine.setInsertMonitorMedia (
                             safe->index, MonitorRule::defaultMedia);
+
+                        // And the metering point, which is the fifth instance
+                        // of the argument above and the weakest of them,
+                        // listed rather than argued for. A strip left metering
+                        // its input shows a reading nobody asked for, and
+                        // unlike the four above it changes no sound at all, so
+                        // it could not be the reason somebody reached for a
+                        // reset. It is here because the general point that
+                        // audit made holds: a strip reset to its defaults and
+                        // left holding one setting nothing else holds is a
+                        // strip that behaves differently with nothing on it to
+                        // say so. Leaving it out to save an argument is how
+                        // the four above came to be missing one at a time.
+                        safe->owner.engine.setInsertMeterPoint (
+                            safe->index, MeterTap::defaultPoint);
                     }
                 }
                 else if (result == 3)
@@ -1588,6 +1724,12 @@ private:
         // reference that publishes a model does.
         juce::TextButton monitorOverride { "auto" };
         juce::Rectangle<int> meterArea;
+
+        // Which position the fader's tooltip currently names, so that the
+        // frame by frame path can tell whether it has gone stale without
+        // rebuilding the string sixty times a second. Seeded at the default,
+        // which refresh() then overwrites on the first pass.
+        MeterTap::Point shownMeterPoint = MeterTap::defaultPoint;
     };
 
     //==========================================================================

@@ -172,7 +172,28 @@ namespace
     // move the compensation graph, because it cannot change whether an input
     // is audible. The loss is a preference rather than a correctness matter,
     // which is why the note is this short.
-    constexpr int formatVersion = 14;
+    //
+    // Version 15 adds each strip's metering point: where on the strip its
+    // meter reads. No attribute is the output position, which is after the
+    // fader, the pan and the mute, and is the only tap any version up to 14
+    // had, so old projects open with their meters reading exactly what they
+    // read before. See MeterTap.h.
+    //
+    // Bumped like the rest, and this is the mildest case of the lot, milder
+    // than 14. An older build drops the attribute and writes the file back
+    // without it, so a strip somebody had set to meter its input meters its
+    // output again. Nothing sounds different, nothing is misaligned and no
+    // signal moves, because a meter is an observation and this setting is the
+    // only one in this list that cannot reach the audio at all. What is lost
+    // is a reading, and the reading it falls back to is the one the studio
+    // always gave.
+    //
+    // Worth saying plainly rather than leaving as the reason the note is
+    // short: the whole point of the feature is that the output reading is the
+    // wrong one to set a recording level by, so an older build does take
+    // something real away. It takes away a better view of the same signal, not
+    // a change to the signal, and that is the distinction this list is for.
+    constexpr int formatVersion = 15;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -520,6 +541,13 @@ void ProjectIO::resetEngine (AudioEngine& engine)
             engine.setInsertArmed (i, false);
             engine.setSolo (i, false);
             engine.setSoloIsolate (i, false);
+
+            // The metering point too. CLAUDE.md names the missing reset as the
+            // one of the four that survives testing and then leaks between
+            // projects, and a strip left metering its input from the last
+            // session is exactly that: the next project's meter on that strip
+            // would read an input nothing in it has.
+            engine.setInsertMeterPoint (i, MeterTap::defaultPoint);
         }
 
         for (int k = 0; k < kNumSends; ++k)
@@ -738,6 +766,19 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
         {
             e->setAttribute ("solo", engine.isSoloed (i));
             e->setAttribute ("soloIsolate", engine.isSoloIsolated (i));
+
+            // Where this strip's meter reads. The chosen position and never
+            // the one in use: while a strip is hearing its live input the
+            // meter follows the input whatever was chosen, and saving that
+            // would mean a project that happened to be saved with a
+            // microphone plugged in reopened with its meters moved. See
+            // MeterTap.h, and resolve in particular, for why the override is
+            // computed per block rather than stored at all.
+            //
+            // Insert 0 has only one position, so its row does not carry the
+            // attribute, the way it carries neither solo instruction.
+            e->setAttribute ("meterPoint",
+                             MeterTap::pointToStored (engine.getInsertMeterPoint (i)));
         }
 
         // Which socket feeds this strip, and whether it records. Saved with
@@ -1213,6 +1254,24 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
             {
                 engine.setSolo (i, e->getBoolAttribute ("solo"));
                 engine.setSoloIsolate (i, e->getBoolAttribute ("soloIsolate"));
+
+                // A project saved before this existed carries no attribute and
+                // comes back on the output position, which is the only tap the
+                // studio has ever had, so its meters read exactly what they
+                // read before. An unreadable number lands there too rather
+                // than on a neighbouring position, which is the rule
+                // MeterTap::pointFromStored states and the reason it states
+                // it: losing a choice is a strip metered where it has always
+                // been metered, and redirecting it is a strip metered
+                // somewhere nobody asked for.
+                //
+                // Through the setter like the rest. It takes no graph lock and
+                // must not, because a meter is an observation, but going
+                // through it is what keeps insert 0 refused in one place.
+                engine.setInsertMeterPoint (
+                    i, MeterTap::pointFromStored (
+                           e->getIntAttribute ("meterPoint",
+                               MeterTap::pointToStored (MeterTap::defaultPoint))));
             }
 
             // Routed through the engine so the delay compensation is
