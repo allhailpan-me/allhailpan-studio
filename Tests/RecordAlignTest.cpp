@@ -12,14 +12,16 @@
 // points, and over thousands of generated recordings including the degenerate
 // ones: loops shorter than one buffer, wrap lists that arrive out of order,
 // captures shorter than the offset itself, tempos and beats that are not
-// positions, and offsets of both signs. "Not positions" covers more than a
-// NaN on purpose: the floor that pins a bad beat to the start of the
-// arrangement handles a NaN on its own, so a sweep of NaNs says nothing about
-// the guard above it, and a negative tempo passes a finite test. Both are in
-// here because mutation testing found the guards for them standing on
-// nothing. The negative sign has a check of its
+// positions, and offsets of both signs. The negative sign has a check of its
 // own rather than sharing the property below, because it is handled
 // differently on purpose: see RecordAlign::passes.
+//
+// "Not positions" covers more than a NaN, on purpose. The floor that pins a
+// bad beat to the start of the arrangement handles a NaN on its own, so a
+// sweep of NaNs says nothing about the finite guard above that floor, and a
+// negative tempo passes a finite test without reaching it either. Both are in
+// here because mutation testing found the guards for them standing on
+// nothing.
 //
 // The property, in one sentence: capture frame f ends up at the beat the
 // transport was at when f arrived, less the offset. Everything else here is a
@@ -37,6 +39,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
 #include <limits>
 #include <random>
 #include <string>
@@ -423,14 +426,15 @@ static void offsetIsTheSumOfItsParts()
     // runs away with it. 768 kHz is the highest rate this studio opens a
     // device at, and the cap is what stops a bounded number of milliseconds
     // becoming an unbounded number of samples.
-    f.trimMs     = RecordAlign::maxTrimMs;
+    // Both figures are literals rather than RecordAlign::maxTrimMs and a
+    // computed cap, for the reason trimSamplesByConvention gives above: an
+    // expectation built out of the same constant the code reads would follow
+    // the bound wherever it moved instead of saying it had moved. The bound
+    // itself is pinned by name in theMidiOffsetIsTheSumOfItsParts.
+    f.trimMs     = 50.0;
     f.sampleRate = 1.0e12;
-    checkEqual (RecordAlign::captureOffsetSamples (f),
-                504 + (int) std::lround (RecordAlign::maxTrimMs * 768.0),
+    checkEqual (RecordAlign::captureOffsetSamples (f), 504 + 38400,
                 "an absurd sample rate was carried into the conversion");
-
-    f.trimMs     = 0.0;
-    f.sampleRate = 48000.0;
 
     f.trimMs = 10.0;
     f.sampleRate = 0.0;
@@ -458,20 +462,34 @@ static void offsetIsTheSumOfItsParts()
     checkEqual (RecordAlign::captureOffsetSamples (f), 4000,
                 "a round trip above the floor was dragged down or up to it");
 
-    // WHERE THAT FLOOR STOPS. It is a floor on the SUM, so it rescues a one
-    // sided report only while the reported total is under two buffers. A
-    // driver reporting a large figure for one direction and a zero for the
-    // other is believed about the zero, and the take lands one buffer late:
-    // 5.3 ms at this buffer size.
+    // WHERE THAT FLOOR STOPS, which is a limit and not a small one. It is a
+    // floor on the SUM, so it rescues a one sided report only while the
+    // reported total is still under two buffers. Above that the zero is
+    // believed, and what the take is then late by is the quiet direction's
+    // real latency, which is unknown and has no bound in the buffer size at
+    // all: a device claiming 5000 samples one way and zero the other almost
+    // certainly has something of the same order the other way, so the figures
+    // below are a take landing of the order of a hundred milliseconds late,
+    // not the 5.3 ms one buffer of this size would be.
     //
-    // Pinned rather than fixed, and the reasoning is in Research/HARDENING.md
-    // under this date. A floor per direction would close it and would invent
-    // a buffer of latency for a direction whose device does not exist, which
-    // is a real configuration, while every JUCE 9.0.3 backend already
-    // includes a period per direction whenever that direction's device does
-    // exist. So it is a limit of the chosen form rather than a fault, and it
-    // is written down here so that changing the form of the floor has to
-    // come past this line.
+    // One buffer is only what a floor per direction would RECOVER of it. That
+    // is the measurement to be careful with here, and it is why a per
+    // direction floor is not the fix it looks like: nothing any floor can do
+    // compensates a figure the driver did not give, and the trim is the
+    // answer to that, as the header says three screens above this.
+    //
+    // So it is pinned and not fixed, and Research/HARDENING.md under this
+    // date has the whole argument, including that this shape is reachable on
+    // Linux: JUCE 9.0.3's ALSA backend computes each direction's latency in
+    // its own ALSADevice and zeroes it when the hardware parameter query
+    // fails, or whenever that direction runs one period.
+    //
+    // Main already refuses a floor per direction, at the lopsided case in
+    // theTwoOffsetsStayInStep, so this is not the only thing in the way of
+    // one. It is here because that case claims an output of ten samples and
+    // this one claims zero, and because the message says which property it is
+    // about.
+    f.sampleRate    = 48000.0;
     f.inputLatency  = 5000;
     f.outputLatency = 0;
     f.bufferSize    = 256;
@@ -1693,6 +1711,48 @@ static void hostileFiguresAndPlacements()
 
     check (kept > 0 && dropped > 0,
            "the hostile sweep did not reach both answers, so it asserted less than it looks");
+
+    // ---- and the offset the splitter is handed ----
+    //
+    // RecordAlign::passes says it is safe against what a hostile project file
+    // can produce, and every other sweep of it uses an offset of a few
+    // thousand either way. The offset is the one argument with a value that is
+    // undefined rather than merely wrong: the beat shift is the difference
+    // between the clamped offset and the offset, which overflowed an int at
+    // INT_MIN until that subtraction was done in doubles. Unreachable through
+    // Recorder, which only passes a bounded figure, so this is the claim being
+    // held to rather than a fault being chased.
+    //
+    // The tempo is swept over what the guard inside sees rather than over
+    // absurd magnitudes: it arrives as bpm over sixty over the sample rate,
+    // so NaN, an infinity, a negative and zero are the shapes it can take,
+    // and its magnitude is bounded by the two real quantities it is built
+    // from.
+    const int offsets[] = { INT_MIN, INT_MIN + 1, -(1 << 22) - 1, -(1 << 22),
+                            -4096, -1, 0, 1, 4096,
+                            (1 << 22), (1 << 22) + 1, INT_MAX - 1, INT_MAX };
+    const double tempos[] = { 0.0, -0.0, 120.0 / 60.0 / 48000.0, -120.0 / 60.0 / 48000.0,
+                              nan, inf, -inf };
+    const double starts[] = { 0.0, 16.0, -16.0, nan, inf, -inf };
+
+    std::vector<RecordAlign::Wrap> wraps { { 64, 8.0 }, { 192, 0.0 }, { 128, inf } };
+
+    for (const int offset : offsets)
+      for (const double tempo : tempos)
+        for (const double start : starts)
+          for (const int total : { 1, 256, 4096 })
+          {
+              const std::string label = "hostile offset " + std::to_string (offset);
+
+              checkPassInvariants (RecordAlign::passes (total, start, nullptr, 0, offset, tempo),
+                                   total, offset, label);
+              checkPassInvariants (RecordAlign::passes (total, start, wraps.data(),
+                                                        (int) wraps.size(), offset, tempo),
+                                   total, offset, label + ", wrapped");
+
+              if (failures > 0)
+                  return;
+          }
 
     // The same for the figures. Nothing here may overflow an int on the way to
     // an answer, and nothing absurd may come back out of one.

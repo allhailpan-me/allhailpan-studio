@@ -52,6 +52,12 @@ FLAGS = [
     "-fno-sanitize-recover=undefined", "-D_GLIBCXX_ASSERTIONS", "-pthread",
 ]
 
+# Pulled out because three mutations share it and it is long. The subtraction
+# is in doubles rather than ints on purpose; see the comment above it in the
+# header.
+NEWLINE = ("        const double beatShift  = ((double) frameShift"
+           " - (double) offsetSamples) * beatsPerSample;")
+
 # (short name, what it breaks, text to find, text to put there)
 MUTATIONS = [
 
@@ -77,6 +83,11 @@ MUTATIONS = [
      "max read as min, so the buffer caps the claim instead of flooring it",
      "        return std::max (AudioDefaults::roundTripSamples (f.inputLatency,",
      "        return std::min (AudioDefaults::roundTripSamples (f.inputLatency,"),
+
+    ("the buffer is not clamped inside the floor",
+     "a hostile buffer size doubled before it is bounded, which overflows an int",
+     "                         2 * std::clamp (f.bufferSize, 0,\n                                         AudioDefaults::maxLatencySamples));",
+     "                         2 * f.bufferSize);"),
 
     ("negative buffer size trusted",
      "a hostile buffer size reaching the floor arithmetic",
@@ -286,13 +297,18 @@ MUTATIONS = [
 
     ("beat shift sign flipped",
      "a negative offset moving the take earlier rather than later",
-     "        const double beatShift  = (double) (frameShift - offsetSamples) * beatsPerSample;",
-     "        const double beatShift  = (double) (offsetSamples - frameShift) * beatsPerSample;"),
+     NEWLINE,
+     "        const double beatShift  = ((double) offsetSamples - (double) frameShift) * beatsPerSample;"),
 
     ("beat shift dropped",
      "a negative offset doing nothing at all",
-     "        const double beatShift  = (double) (frameShift - offsetSamples) * beatsPerSample;",
+     NEWLINE,
      "        const double beatShift  = 0.0 * (double) offsetSamples * beatsPerSample;"),
+
+    ("beat shift subtracted as ints",
+     "the int form of the one subtraction that can see a hostile offset, undefined at INT_MIN",
+     NEWLINE,
+     "        const double beatShift  = (double) (frameShift - offsetSamples) * beatsPerSample;"),
 
     ("pre roll may exceed the capture",
      "a capture shorter than the round trip reporting more pre-roll than it has frames",
