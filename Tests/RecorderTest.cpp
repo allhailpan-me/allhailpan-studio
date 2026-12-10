@@ -1081,6 +1081,139 @@ static void testLifecycle()
     }
 }
 
+/** The pre-roll is the audio in front of the record point, which exists so a
+    trim set wrong is recoverable rather than an attack lost for good. It has
+    to be reported, not just kept: a take whose pre-roll is declared as
+    nothing has its clip start on the first captured frame instead, so the
+    whole performance sits late by the round trip and the only way back is to
+    know the number that is missing.
+
+    The property is tied to the audio rather than to RecordAlign's arithmetic:
+    the frame at the reported pre-roll is the one that was played at the
+    record point, and this capture is stamped so that frame is identifiable. */
+static void testPreRollIsReported()
+{
+    std::printf ("The pre-roll in front of the record point\n");
+
+    const int offset = 500;
+
+    Recorder r;
+    r.prepare (1000.0);
+    r.setCaptureOffset (offset, 0.001);
+    r.begin();
+
+    const int block = 100, blocks = 20;
+    std::vector<float> l ((size_t) block);
+
+    for (int b = 0; b < blocks; ++b)
+    {
+        for (int i = 0; i < block; ++i)
+            l[(size_t) i] = stamp (b * block + i, 0);
+
+        r.push (l.data(), l.data(), block, b == 0 ? 6.0 : 0.0);
+    }
+
+    const auto takes = r.end();
+
+    check (takes.size() == 1, "one take");
+    if (takes.empty()) return;
+
+    const auto& t = takes.front();
+
+    check (t.preRollFrames == offset, "the pre-roll is the offset the take was moved by");
+    check (std::abs (t.startBeat - 6.0) < 1.0e-9, "and the take still starts where it was punched");
+
+    if (t.preRollFrames >= 0 && t.preRollFrames < t.audio.getNumSamples())
+        check (std::abs (t.audio.getSample (0, t.preRollFrames) - stamp (offset, 0)) < 1.0e-7f,
+               "the frame at the pre-roll is the one played at the record point");
+}
+
+/** A second take on the same recorder must carry nothing of the first: not its
+    audio, not its dropped count, not the beat it started on, not how far
+    through the capture it had got, and not its loop joins. The last two are
+    the quiet ones, because a stale frame count puts the next take's joins in
+    the wrong place and a stale wrap cuts it where nothing happened. */
+static void testBeginResetsEverything()
+{
+    std::printf ("A second take carries nothing of the first\n");
+
+    Recorder r;
+    r.prepare (1000.0);
+    r.setCaptureOffset (0, 0.0);
+
+    // A first take that overruns its ring and has a join in it.
+    {
+        r.begin();
+        const int big = 9000;
+        std::vector<float> l ((size_t) big, 0.5f);
+        Recorder::LoopWrap w { 50, 99.0 };
+        r.push (l.data(), l.data(), big, 1.0, &w, 1);
+        const auto first = r.end();
+
+        bool reported = false;
+        for (const auto& t : first)
+            reported = reported || t.droppedFrames > 0;
+
+        check (reported, "the first take overran, which is what the second has to shrug off");
+    }
+
+    // The second: four blocks, one join two hundred frames in.
+    r.begin();
+
+    const int block = 100;
+    std::vector<float> l ((size_t) block, -0.25f);
+
+    r.push (l.data(), l.data(), block, 7.0);
+    r.push (l.data(), l.data(), block, 8.0);
+
+    Recorder::LoopWrap w { 0, 16.0 };
+    r.push (l.data(), l.data(), block, 9.0, &w, 1);
+    r.push (l.data(), l.data(), block, 10.0);
+
+    const auto takes = r.end();
+
+    check (takes.size() == 2, "one join makes two passes, and no stale join makes a third");
+    if (takes.size() != 2) return;
+
+    check (takes[0].audio.getNumSamples() == 200,
+           "the join lands where it fell in this capture, not the last one");
+    check (takes[1].audio.getNumSamples() == 200, "and the rest is the second pass");
+    check (std::abs (takes[0].startBeat - 7.0) < 1.0e-9, "the take starts on its own first beat");
+    check (takes[0].droppedFrames == 0 && takes[1].droppedFrames == 0,
+           "and reports none of the first take's losses");
+}
+
+/** The ring is four seconds of slack, which is what lets the writer thread be
+    a polling one. A capture shorter than that cannot drop a frame however
+    long the thread is away, and that is the only reason there is no real time
+    requirement on it. */
+static void testRingHoldsFourSeconds()
+{
+    std::printf ("Four seconds of slack in the ring\n");
+
+    Recorder r;
+    r.prepare (1000.0);          // so four seconds is four thousand frames
+    r.setCaptureOffset (0, 0.0);
+    r.begin();
+
+    const int block = 100, blocks = 39;     // three thousand nine hundred frames
+    std::vector<float> l ((size_t) block, 0.1f);
+
+    // Deliberately no drains let through at all.
+    for (int b = 0; b < blocks; ++b)
+        r.push (l.data(), l.data(), block, 0.0);
+
+    const auto takes = r.end();
+
+    check (takes.size() == 1, "one take");
+    if (takes.empty()) return;
+
+    check (takes.front().droppedFrames == 0,
+           "just under four seconds survives with the writer thread never run");
+    check (takes.front().audio.getNumSamples() == block * blocks,
+           "and all of it is there");
+}
+
 /** Randomised, because the awkward shapes here are ones nobody would write
     down: a wrap on the first frame, two wraps in one block, an offset larger
     than the capture, a tempo of nothing. The assertion is that no take is
@@ -1500,6 +1633,9 @@ int main()
     testWrapOffsetIsClamped();
     testPassCountFitsATakeFolder();
     testLifecycle();
+    testPreRollIsReported();
+    testBeginResetsEverything();
+    testRingHoldsFourSeconds();
     testRandomisedCaptures();
 
     testWavHeaderIsByteExact();
