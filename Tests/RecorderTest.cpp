@@ -383,8 +383,14 @@ namespace juce
 
         virtual void run() = 0;
 
+        /** The real one takes startStopLock, returns false if the thread is
+            already running, and starts nothing. begin() can be called twice,
+            so that difference is not academic. */
         bool startThread()
         {
+            if (worker.joinable() && ! exitFlag.load())
+                return false;
+
             stopThread (0);
             drainGate().reset();
             drainGate().arm();
@@ -1081,6 +1087,126 @@ static void testLifecycle()
     }
 }
 
+/** A loop join inside a block the ring could not take whole.
+
+    The wrap offsets the audio thread hands over are offsets into the block,
+    and what the recorder does with them is place them against the audio it
+    actually kept. After an overrun those two differ, and the whole point of
+    counting the accepted frames rather than the offered ones is that the join
+    still lands on real audio: a join placed past the end of the capture is
+    clamped to the end of it, which loses the boundary and merges two
+    performances into one pass. */
+static void testJoinAfterAnOverrun()
+{
+    std::printf ("A loop join in a block the ring overran\n");
+
+    for (int wrapFrame : { 0, 4500 })
+    {
+        Recorder r;
+        r.prepare (1000.0);           // a ring of four thousand, holding 3999
+        r.setCaptureOffset (0, 0.0);
+        r.begin();
+
+        // One block the ring cannot take whole. The wrap is either at its
+        // head, which is inside what was accepted, or past what was accepted
+        // but still inside the block, which is what the clamp is for.
+        const int big = 5000;
+        std::vector<float> l ((size_t) big, 0.3f);
+
+        if (wrapFrame == 0)
+        {
+            r.push (l.data(), l.data(), big, 0.0);
+            juce::drainGate().pump();
+
+            const int block = 100;
+            Recorder::LoopWrap w { 0, 32.0 };
+            r.push (l.data(), l.data(), block, 1.0, &w, 1);
+            r.push (l.data(), l.data(), block, 2.0);
+        }
+        else
+        {
+            Recorder::LoopWrap w { wrapFrame, 32.0 };
+            r.push (l.data(), l.data(), big, 0.0, &w, 1);
+            juce::drainGate().pump();
+            r.push (l.data(), l.data(), 200, 1.0);
+        }
+
+        const auto takes = r.end();
+
+        check (takes.size() == 2, "the join survives the overrun as a join");
+
+        if (takes.size() == 2)
+        {
+            check (takes[0].audio.getNumSamples() == 3999,
+                   "and lands at the end of the audio that was kept");
+            check (std::abs (takes[1].startBeat - 32.0) < 1.0e-9,
+                   "with the second pass starting on the beat it wrapped to");
+        }
+
+        if (failures > 0)
+        {
+            std::printf ("  wrap frame %d\n", wrapFrame);
+            return;
+        }
+    }
+}
+
+/** begin called twice without an end between, which is a public entry point
+    and reachable from anything that arms a recorder that is already running.
+    The second take must not open with whatever the first one left in the
+    ring. */
+static void testBeginTwiceWithoutEnding()
+{
+    std::printf ("Beginning again without ending\n");
+
+    // Twice, because the first capture can be waiting in either of two
+    // places and begin() has to deal with both: already drained into memory,
+    // which is what its clear is for, and still sitting in the ring, which is
+    // what its fifo reset is for. Either one alone covers for the other if
+    // only one of the two cases is asked.
+    for (bool drainedFirst : { true, false })
+    {
+        Recorder r;
+        r.prepare (1000.0);
+        r.setCaptureOffset (0, 0.0);
+
+        const int block = 100;
+        std::vector<float> first ((size_t) block, 0.8f), second ((size_t) block, -0.4f);
+
+        r.begin();
+        r.push (first.data(), first.data(), block, 0.0);
+
+        if (drainedFirst)
+            juce::drainGate().pump();
+
+        r.begin();                                       // no end between
+        r.push (second.data(), second.data(), block, 5.0);
+
+        const auto takes = r.end();
+
+        check (takes.size() == 1, "one take");
+        if (takes.empty()) return;
+
+        const auto& t = takes.front();
+
+        check (t.audio.getNumSamples() == block, "only the second capture is in it");
+        check (std::abs (t.startBeat - 5.0) < 1.0e-9, "and it starts where the second one did");
+
+        bool clean = true;
+        for (int i = 0; i < t.audio.getNumSamples() && clean; ++i)
+            clean = t.audio.getSample (0, i) < 0.0f;
+
+        check (clean, "with none of the first capture's audio");
+
+        if (failures > 0)
+        {
+            std::printf ("  the first capture was %s\n",
+                         drainedFirst ? "drained into memory" : "left in the ring");
+            return;
+        }
+    }
+}
+
 /** The pre-roll is the audio in front of the record point, which exists so a
     trim set wrong is recoverable rather than an attack lost for good. It has
     to be reported, not just kept: a take whose pre-roll is declared as
@@ -1633,6 +1759,8 @@ int main()
     testWrapOffsetIsClamped();
     testPassCountFitsATakeFolder();
     testLifecycle();
+    testJoinAfterAnOverrun();
+    testBeginTwiceWithoutEnding();
     testPreRollIsReported();
     testBeginResetsEverything();
     testRingHoldsFourSeconds();
