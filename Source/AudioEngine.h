@@ -447,11 +447,21 @@ public:
         has no room for two gestures, so it has one and it takes everything.
 
         Asynchronous, and the declaration says so because the caller can see
-        it: this sets a flag and the audio thread clears the state between
-        blocks. The interface therefore keeps showing the old reading for up
-        to one buffer, which at any usable buffer size is less than a frame.
-        See InsertControls::meterClearRequested for why it cannot be done the
-        other way round.
+        it: this sets a flag and whichever thread is mixing clears the state
+        between blocks. See InsertControls::meterClearRequested for why it
+        cannot be done the other way round.
+
+        HOW LONG THAT TAKES, stated honestly rather than as one buffer. While
+        audio is flowing it is one block, which at any usable buffer size is
+        less than a frame. It is longer whenever nothing is consuming the flag:
+        the message thread holding the graph lock to load a plugin or recompute
+        the compensation makes the mixer block skip, and a closed audio device
+        means no block runs at all, so a meter clicked after closing the device
+        in Preferences keeps its reading until a device opens again. The clear
+        is never lost, which is the half that matters: a store of true against
+        an exchange of false cannot drop in either interleaving. An earlier
+        version of this paragraph claimed the one buffer bound unconditionally,
+        and an audit found the closed device case behind it.
 
         NOT CALLED BY THE TRANSPORT. Whether a held peak resets when playback
         starts the references disagree about, two of seven doing it, and the
@@ -1678,10 +1688,20 @@ private:
     // Each insert's meter state between blocks: the falling bar, the plateau,
     // the part run of samples over the threshold and the latch.
     //
-    // The audio thread's own, which is why these are plain structs and not
-    // atomics. What the interface reads is published into the atomics in
-    // InsertControls, and the only thing the interface may do to these is ask
-    // for a clear through meterClearRequested.
+    // Written only under the graph lock, by whichever thread is holding it,
+    // which is the same statement updateLatency's own note makes about the
+    // compensation graph and is the honest one here. It is not "the audio
+    // thread's own": renderOffline drives updateMeterPoints, publishMeter and
+    // scanMeterOver from the export thread, and that is safe because it holds
+    // the graph lock for the whole render while the device callback only ever
+    // tries it. An earlier version of this comment named one thread, which an
+    // audit pointed out is the sentence that invites somebody to add a message
+    // thread write here.
+    //
+    // Plain structs and not atomics for that reason. What the interface reads
+    // is published into the atomics in InsertControls, and the only thing the
+    // interface may do to these is ask for a clear through
+    // meterClearRequested.
     std::array<MeterBallistics::State, kNumInserts> meterBallisticsL {};
     std::array<MeterBallistics::State, kNumInserts> meterBallisticsR {};
 
@@ -1748,6 +1768,13 @@ private:
     std::atomic<int>    sigNumerator { 4 }, sigDenominator { 4 };
     std::atomic<double> loopRangeStart { 0.0 }, loopRangeEnd { 0.0 };
     std::atomic<float>  inputLevel { 0.0f };
+
+    // The transport bar's "In" meter falls under the same ballistics as every
+    // strip meter, through the same function rather than a second copy of the
+    // arithmetic. It used to be its own constant factor per block, which is
+    // the fault MeterBallistics.h exists to correct, in the one meter a record
+    // level is actually set by.
+    MeterBallistics::State inputMeterState {};
     std::atomic<bool>   tunerListening { false };
     std::atomic<int>    tunerSource { 0 };     // 0 is "follow the mixer", not "input 1"
     std::atomic<int>    tunerChannel { -1 };   // what the last block resolved to

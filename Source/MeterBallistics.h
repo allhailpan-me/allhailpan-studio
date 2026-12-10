@@ -160,6 +160,21 @@
     the recorded file, since the fader and the pan are in front of it and the
     recorders are behind it. The position that answers for the file is the input
     tap, which is what MeterTap::resolve already selects on an armed strip.
+
+    AND IT ANSWERS FOR ONE OF THE TWO RECORDERS, NOT BOTH, which is the
+    qualification that paragraph needs and did not have until an audit asked.
+    The input recorders tap the device, so the input position measures exactly
+    the samples they write: Recorder::push copies them with no gain of any kind.
+    The instrument recorder does not tap a socket at all. It taps a channel's
+    own output inside the mixer, and MeterTap.h already says that no position
+    meters that tap. So a channel output going over writes a clipped take while
+    the strip reads its output tap with the fader in front of it, and nothing
+    lights. There is no over indication for the instrument recorder, this change
+    did not give it one, and implying otherwise here would be worse than the gap
+    itself: an indicator that is silent about one of the two recorders without
+    saying so is an indicator that cannot be trusted about either. The fourth
+    metering position that MeterTap.h names as the obvious next thing in that
+    corner is what this wants too.
     Ardour resolves the same tension by keeping a second, fixed meter on the
     backend input ports themselves, read straight off the device buffers in
     PortManager::run_input_meters (libs/ardour/port_manager.cc:2016-2027) and
@@ -197,6 +212,26 @@ namespace MeterBallistics
         application. The meter indicator convention is the one this is. */
     constexpr float defaultOverThreshold = 1.0f;
 
+    // WHERE AN EXACT COMPARISON AGAINST FULL SCALE DOES NOT SURVIVE THE
+    // DRIVER, measured by an audit and recorded here rather than worked
+    // around. JUCE scales integer samples to float two different ways. The
+    // ASIO backend divides by the maximum value, so both rails reach 1.0
+    // exactly and this comparison is exact: that is the path an interface's
+    // own driver takes and the one this studio's Windows builds are built for.
+    // The AudioData converters that WASAPI and ALSA use divide by the maximum
+    // plus one, so a positive full scale 24 bit sample arrives as 1 - 2^-23,
+    // which is a millionth of a decibel under the threshold and does not trip,
+    // while the negative rail arrives at exactly -1.0 and does.
+    //
+    // So on Windows Audio or on Linux ALSA with a packed 24 bit device, a
+    // converter clipping only on its positive half, which is what an
+    // asymmetric source such as a pick attack or a plosive does, lights nothing
+    // at the input position. Deliberately not compensated for by lowering the
+    // threshold: that would disagree with Ardour's meter_peak and with RME and
+    // Apogee, all of which key off full scale, and it would trade a missed over
+    // one least significant bit wide for a false one on every path where the
+    // scaling is already exact.
+
     /** One sample. See the header note on why the three consecutive samples
         convention is a converter's rule and not a mixer's. */
     constexpr int defaultOverRunLength = 1;
@@ -230,11 +265,21 @@ namespace MeterBallistics
 
     /** The four figures together, so the test can drive each one.
 
-        A struct rather than four arguments at the call site. Two of these are
-        floating point and would otherwise be an exchangeable pair, which is the
-        fault an audit found in this engine once already: see
-        AudioEngine::monitorViewFor's comment on why a ladder was written
-        instead of two flags side by side. */
+        A struct rather than four arguments at the call site, and worth being
+        exact about what that does and does not buy: this is an aggregate, so it
+        can still be built positionally and the two doubles can still be
+        swapped silently that way. What the struct buys is that nothing has to
+        be built that way, and nothing here is: every construction either
+        default constructs it or names the field it sets, which is the
+        discipline MeterTap::StripState states for its own pair of bools.
+
+        An earlier version of this comment claimed the struct prevented the
+        exchange. An audit showed it compiles clean under -Wall -Wextra and
+        swaps the rate for the hold time without a word, so the claim is gone.
+        The remedy for a pair that genuinely must not be exchangeable is a
+        ladder over an enum, which is what monitorViewFor was fixed with, and
+        that is heavier than this corner needs while every call site names its
+        fields. */
     struct Config
     {
         double fallDbPerSecond = defaultFallDbPerSecond;
@@ -259,13 +304,21 @@ namespace MeterBallistics
         COMPUTED FRESH RATHER THAN CACHED, which is the one place this
         deliberately differs from Ardour. Ardour caches the factor and
         recomputes it when the rate, the block size or the sample rate changes,
-        in a struct that exists only for that. The cost here is one std::pow per
-        insert per block, which at sixteen inserts and a 64 sample buffer is
-        about twelve thousand a second, next to the per sample gain chord
-        processInsert already multiplies through every one of those blocks. What
-        a cache would buy is not worth what it would risk: a cached factor is a
-        second place for the rate, the block size and the sample rate to live,
-        and the fault is a stale coefficient for one block after a device
+        in a struct that exists only for that.
+
+        The cost here is one std::pow per channel per insert per block. At
+        seventeen inserts, two channels and a 64 sample buffer at 48 kHz that is
+        about twenty five thousand a second, which is a little over half a
+        millisecond of the second it is spread across. An earlier version of
+        this paragraph said twelve thousand, having counted one call per insert
+        rather than one per channel and sixteen inserts rather than seventeen,
+        and an audit caught it: the conclusion was right and the number beside
+        it was present, plausible and wrong, in the header whose first page is
+        about exactly that.
+
+        What a cache would buy is not worth what it would risk. A cached factor
+        is a second place for the rate, the block size and the sample rate to
+        live, and its fault is a stale coefficient for one block after a device
         change, which is precisely the shape CLAUDE.md keeps describing. Not
         having the cache means not being able to have that bug.
 
@@ -360,7 +413,24 @@ namespace MeterBallistics
         function of the buffer size either. */
     inline void advance (State& state, float blockPeak, double blockSeconds, const Config& config) noexcept
     {
-        const float peak = sanitised (blockPeak);
+        // FLOORED HERE, ONCE, SO THE BAR AND THE HOLD CANNOT DISAGREE ABOUT
+        // WHAT SILENCE IS. The floor used to be applied to the bar alone,
+        // after the maximum, and an audit found what that costs: a peak below
+        // the floor left the bar at exactly zero and armed a full hold at a
+        // level the bar had already given up on, so the marker was placed
+        // under the bottom of the meter and held there for the whole hold
+        // time. Reachable on the first blocks of any fade in from silence.
+        //
+        // Applied to the input instead, so every later line in this function
+        // sees one answer: below the floor is nothing, and nothing arms
+        // nothing. It also makes the two spellings of the arm equivalent,
+        // `state.hold = peak` and `state.hold = state.level`, which above the
+        // floor they always were by the invariant that the bar never exceeds
+        // the marker.
+        float peak = sanitised (blockPeak);
+
+        if (peak < silenceFloor)
+            peak = 0.0f;
 
         const auto fall = (float) fallPerBlock (config.fallDbPerSecond, blockSeconds);
 

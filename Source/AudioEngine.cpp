@@ -1744,6 +1744,36 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     loudness.prepare (sampleRate);
     corrLR = corrLL = corrRR = 0.0;
 
+    // THE METERS START FROM NOTHING ON A DEVICE OPENING, which the loudness
+    // meter two lines up has always done and which the strip meters now need
+    // for the same reason plus one of their own.
+    //
+    // The ballistics themselves survive a restart correctly, because the fall
+    // and the hold are both counted in seconds: that is the whole point of the
+    // change and it works. What does not survive is the meaning of the
+    // readings. A buffer size changed in Preferences closes and reopens the
+    // device, and without this the first block after it resumes the old bar
+    // and falls from it over up to four and a half seconds, keeps the old
+    // marker, and keeps the old over latched with nothing to say which session
+    // it came from. The latch is the one that matters: it never expires, so
+    // left here it would be permanent.
+    //
+    // Published as well as cleared, so a strip that is not reached by any
+    // position this block does not keep showing the old figure.
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        MeterBallistics::clear (meterBallisticsL[(size_t) i]);
+        MeterBallistics::clear (meterBallisticsR[(size_t) i]);
+
+        auto& ctl = controls[(size_t) i];
+        ctl.peakL.store (0.0f); ctl.peakR.store (0.0f);
+        ctl.holdL.store (0.0f); ctl.holdR.store (0.0f);
+        ctl.overL.store (false); ctl.overR.store (false);
+    }
+
+    MeterBallistics::clear (inputMeterState);
+    inputLevel.store (0.0f);
+
     // Plugins report their latency only once prepared, and the block size just
     // changed, so the delay lines are sized and set here.
     updateLatency();
@@ -1834,7 +1864,28 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                     inPeak = std::max (inPeak, std::abs (in[s]));
     }
 
-    inputLevel.store (std::max (inPeak, inputLevel.load() * 0.85f));
+    // THE SAME BALLISTICS AS A STRIP METER, which this did not have and which
+    // is the whole reason the change that introduced MeterBallistics.h is worth
+    // anything here. This line used to be
+    //
+    //     inputLevel.store (std::max (inPeak, inputLevel.load() * 0.85f));
+    //
+    // a constant factor per block, so -1059 dB/s at a 64 sample buffer and
+    // -66 dB/s at 1024: the identical fault the strip meters had, in the one
+    // meter in the studio that is labelled "In" and the one a record level is
+    // actually set by. An audit found it still here after the strips were
+    // fixed, which would have left the transport bar's two meters visibly
+    // disagreeing, "Out" gliding down over four and a half seconds beside an
+    // "In" that snapped off in tens of milliseconds.
+    //
+    // Through the same function the strips use rather than a second copy of the
+    // arithmetic, so there is one fall rate in the studio and not two.
+    MeterBallistics::advance (inputMeterState, inPeak,
+                              (numSamples > 0 && sampleRate > 0.0)
+                                ? (double) numSamples / sampleRate : 0.0,
+                              MeterBallistics::Config{});
+
+    inputLevel.store (inputMeterState.level);
 
     // ---- the tuner's tap ----
     // Only while the tuner is on screen, and only one channel. The left of the
@@ -3215,10 +3266,21 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         // A second pass over the block rather than one fused with the
         // magnitude above. getMagnitude is JUCE's own loop and the rule is in
         // MeterBallistics.h with no JUCE in it, and keeping them apart is what
-        // lets the rule be tested: the cost is one comparison per sample
-        // beside the per sample gain chord this same function multiplies
-        // through, which is the arithmetic that made the fused version not
-        // worth it.
+        // lets the rule be tested at all.
+        //
+        // What it costs, stated against the branch this function usually
+        // takes rather than the expensive one. An earlier version of this
+        // comment set the scan beside "the per sample gain chord this same
+        // function multiplies through", and an audit pointed out that two
+        // hundred lines below, the settled path says a steady mix is one
+        // constant multiply per channel and that this is "the common case by a
+        // long way". So on almost every block there is no chord to be lost
+        // beside, and the scan is of the same order as the whole gain stage:
+        // an absolute value, a comparison and a branch per sample per channel,
+        // over memory already in cache from the magnitude. That is still
+        // nothing worth fusing two loops for, and it is nothing measured
+        // against the eight effect slots the same block has just been through,
+        // but it is not free and the comment should not have implied it was.
         scanMeterOver (index, ctl,
                        slot.buffer.getReadPointer (0),
                        slot.buffer.getReadPointer (1),
@@ -3909,7 +3971,14 @@ void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
                         right = std::max (right, std::abs (r[n]));
                     }
 
-                    // THE ONE READING THAT ANSWERS FOR THE FILE. An over seen
+                    // THE READING THAT ANSWERS FOR WHAT AN INPUT RECORDER
+                    // WRITES, and for that recorder only: the instrument one
+                    // taps a channel's output inside the mixer and no position
+                    // meters it, so no over indication exists for it. See
+                    // MeterBallistics.h, which carries the whole limit, and
+                    // MeterTap.h, which carries the gap it comes from.
+                    //
+                    // An over seen
                     // at either of the other two positions is an over on the
                     // strip, with the trim, the effects and possibly the fader
                     // in front of it; the recorders are upstream of all of
