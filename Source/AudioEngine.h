@@ -21,6 +21,7 @@
 #include "SendTap.h"
 #include "StripInput.h"
 #include "MeterTap.h"
+#include "MeterBallistics.h"
 #include "MonitorRule.h"
 #include "TransportSilence.h"
 #include "HoldPedal.h"
@@ -287,6 +288,30 @@ public:
 
         std::atomic<float> peakL  { 0.0f }, peakR { 0.0f };
 
+        // The held maximum and the latched over, which are the other two
+        // things a meter has to say. MeterBallistics.h has the whole of what
+        // they mean, where each figure comes from and which of them are
+        // deliberate departures from the references.
+        //
+        // Published separately from the bar rather than derived from it,
+        // because neither can be: a plateau is not a function of the current
+        // reading, and a latch is a statement about a moment that has gone.
+        std::atomic<float> holdL { 0.0f }, holdR { 0.0f };
+        std::atomic<bool>  overL { false }, overR { false };
+
+        // A request from the interface to put all five of those back to
+        // nothing, consumed by the audio thread at the top of the next block.
+        //
+        // A REQUEST AND NOT A WRITE, which is the only way it can be done
+        // safely. The ballistics state these are published from is the audio
+        // thread's own, so the message thread cannot clear it: it would be
+        // writing the hold and the latch while the audio thread was in the
+        // middle of deciding them, and the next block would publish whatever
+        // the half cleared state happened to produce. So the click sets a flag
+        // and the audio thread does the clearing, which is also what makes the
+        // gesture exact: everything goes at one instant, between two blocks.
+        std::atomic<bool> meterClearRequested { false };
+
         // WHERE THOSE TWO ARE READ FROM, which used to be one place and could
         // not be moved. See MeterTap.h for the three positions, what each
         // reading carries, and why the last one is called output rather than
@@ -409,6 +434,36 @@ public:
         reading somewhere other than where its control says is a meter
         somebody will stop trusting. */
     MeterTap::Point getInsertMeterPointInUse (int insert) const noexcept;
+
+    /** Puts one strip's meter back to nothing: the bar, the held peak, the
+        part run of samples over the threshold and the latched over.
+
+        ONE GESTURE CLEARS ALL OF IT, which is a decision and not a
+        simplification. Ardour has two clears and the shorter one is a trap:
+        a left click on its meter calls clear_meters(false), which drops the
+        held peak and leaves the red indicator lit, so the gesture that reads
+        as "clear this meter" does half the job and the other half is a
+        different click somewhere else. The meter here is ten pixels wide and
+        has no room for two gestures, so it has one and it takes everything.
+
+        Asynchronous, and the declaration says so because the caller can see
+        it: this sets a flag and the audio thread clears the state between
+        blocks. The interface therefore keeps showing the old reading for up
+        to one buffer, which at any usable buffer size is less than a frame.
+        See InsertControls::meterClearRequested for why it cannot be done the
+        other way round.
+
+        NOT CALLED BY THE TRANSPORT. Whether a held peak resets when playback
+        starts the references disagree about, two of seven doing it, and the
+        majority is followed. For the over there is no disagreement at all:
+        nothing resets a clip or over indicator on transport, and one that
+        cleared itself when you pressed play could not do its one job, which
+        is to still be lit when you come back to look at it. */
+    void clearInsertMeter (int insert) noexcept;
+
+    /** Every strip's meter at once, which is the modifier click. Pro Tools,
+        Ardour and Reaper all offer the same pair of gestures. */
+    void clearAllInsertMeters() noexcept;
 
     /** Both controls of one strip as the audio thread reads them, which is also
         what the save path writes and what the test asks about. */
@@ -1599,7 +1654,36 @@ private:
     void updateMeterPoints (const float* const* inputChannelData,
                             int numInputChannels, int numSamples) noexcept;
 
-    void publishMeter (InsertControls& ctl, float left, float right) noexcept;
+    // The bar, the hold and the latch for one insert, as MeterBallistics.h
+    // works them out. numSamples is here because the fall is a rate in decibels
+    // per second and this is how it learns the length of the block: it used to
+    // be a constant factor per block, so the fall rate was sixteen times
+    // faster at a 64 sample buffer than at a 1024 sample one. Passing a block
+    // length of zero holds the reading still, which is why renderOffline
+    // passes its real one.
+    void publishMeter (int index, InsertControls& ctl,
+                       float left, float right, int numSamples) noexcept;
+
+    // The over detection, which has to be a separate call from publishMeter
+    // and cannot be folded into it. publishMeter is handed two magnitudes and
+    // runs at the end of the block's work for an insert, while an over is a
+    // statement about individual samples at the instant the meter reads, and
+    // by the end of processInsert the buffer has had the fader and the pan
+    // applied to it. So the scan happens where the reading is taken and the
+    // ballistics afterwards, and the latch they share lives in the state
+    // below rather than in either of them.
+    void scanMeterOver (int index, InsertControls& ctl,
+                        const float* left, const float* right, int numSamples) noexcept;
+
+    // Each insert's meter state between blocks: the falling bar, the plateau,
+    // the part run of samples over the threshold and the latch.
+    //
+    // The audio thread's own, which is why these are plain structs and not
+    // atomics. What the interface reads is published into the atomics in
+    // InsertControls, and the only thing the interface may do to these is ask
+    // for a clear through meterClearRequested.
+    std::array<MeterBallistics::State, kNumInserts> meterBallisticsL {};
+    std::array<MeterBallistics::State, kNumInserts> meterBallisticsR {};
 
 
     // Mix analysis. Measured on the audio thread, read by the interface.

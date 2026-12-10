@@ -431,9 +431,25 @@ namespace MeterBallistics
         if (samples == nullptr || numSamples <= 0)
             return state.over;
 
-        // At least one, so a run length of zero or a negative one cannot make
-        // every sample an over. A configuration that says nothing has to mean
-        // the default rule and not the absence of a rule.
+        // At least one, so a configuration that says nothing means the default
+        // rule rather than the absence of one.
+        //
+        // WHAT THE CLAMP DOES AND DOES NOT PREVENT, because the first version
+        // of this comment claimed more than the line delivers and the mutation
+        // testing caught it saying so. It does NOT stop every sample being an
+        // over: the latch is only ever set inside the branch that a sample at
+        // or above the threshold takes, so a needed of zero latches on the
+        // first such sample and on no other, exactly as a needed of one does.
+        // What the clamp buys is that the part run goes on meaning what its
+        // name says. Unclamped at zero, `runLength < needed` is never true, so
+        // the counter stops advancing and the state then carries a number that
+        // is not counting anything, which is the same argument the arm
+        // condition's `peak > 0.0f` half is made on above.
+        //
+        // Worth leaving in this shape rather than tightening it to a hard
+        // precondition: a run length is a figure a preferences page will one
+        // day hand over, and the rule this studio ships has to be what an
+        // unset or spoiled one falls back to.
         const int needed = std::max (1, config.overRunLength);
 
         for (int i = 0; i < numSamples; ++i)

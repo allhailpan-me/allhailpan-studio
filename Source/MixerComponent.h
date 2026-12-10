@@ -809,7 +809,14 @@ private:
                            : ", because this strip is recording or armed to: a meter on a "
                              "strip being captured shows what is going to the file. Set to "
                              "the " + juce::String (MeterTap::displayName (chosen)) + ".")
-                    + " Right click the strip to change it.");
+                    + " Right click the strip to change it."
+                    + "\n\nThe line across the meter is the loudest level it has reached, "
+                      "held for three seconds. The red mark at the top means the signal went "
+                      "over full scale, and it stays lit until you clear it. Click the meter "
+                      "to clear this strip, alt click to clear every strip."
+                    + "\n\nNothing has clipped when that mark lights: this mixer works in "
+                      "floating point and has the headroom. It means the signal will clip if "
+                      "it reaches your interface or a 16 or 24 bit export at this level.");
         }
 
         void refresh()
@@ -1136,8 +1143,42 @@ private:
                 showMenu();
                 return;
             }
+
+            // THE RENAME KEEPS ITS PRIORITY, which is why this is tested
+            // first: the name row runs the full width of the strip, so its top
+            // right corner is also the top of the meter column, and a double
+            // click there has meant rename since before the meter had a
+            // gesture at all. The clear below still runs on the first click of
+            // that double click, which costs nothing because clearing a meter
+            // is idempotent and changes no project state.
             if (e.eventComponent == this && e.getNumberOfClicks() == 2 && e.y < 22)
+            {
                 rename();
+                return;
+            }
+
+            // A CLICK ON THE METER CLEARS IT, which is the one gesture every
+            // reference agrees on: Pro Tools says "Click anywhere on the
+            // meter", and Ardour, Reaper, Logic and Bitwig all do the same.
+            // Alt for every strip at once, which is Pro Tools' and Ardour's
+            // modifier for it as well.
+            //
+            // It clears the held peak and the over together, because there is
+            // one of them here and not Ardour's two: see
+            // AudioEngine::clearInsertMeter for why its shorter clear is a
+            // trap worth not copying.
+            if (e.eventComponent == this && meterArea.contains (e.getPosition()))
+            {
+                if (e.mods.isAltDown())
+                    owner.engine.clearAllInsertMeters();
+                else
+                    owner.engine.clearInsertMeter (index);
+
+                // Not owner.edited(). Clearing a meter changes no project
+                // state and must not mark the project dirty: a meter is an
+                // observation, which is the same rule MeterTap.h states for
+                // the metering point being saved but never undoable.
+            }
         }
 
         void resized() override
@@ -1256,14 +1297,64 @@ private:
 
             g.setColour (Ahp::black);
             g.fillRect (meterArea);
-            auto bar = [&] (juce::Rectangle<int> m, float level)
+
+            // ONE NORMALISATION FOR THE BAR AND FOR THE HELD PEAK, which is
+            // the only reason this is a lambda of its own. A second copy of
+            // this expression would be a second chance for the marker to sit
+            // somewhere other than where the bar's own top is for that level,
+            // and a marker that disagrees with the thing it marks is worse
+            // than no marker: it would read as the meter being wrong.
+            //
+            // -60 dBFS at the floor and +6 at the top, so 66 dB of scale.
+            const auto norm = [] (float level)
             {
-                const float norm = juce::jlimit (0.0f, 1.0f, (juce::Decibels::gainToDecibels (level, -60.0f) + 60.0f) / 66.0f);
-                g.setColour (level >= 1.0f ? Ahp::rec : Ahp::bone.withAlpha (0.85f));
-                g.fillRect (m.withTop (m.getBottom() - (int) (m.getHeight() * norm)));
+                return juce::jlimit (0.0f, 1.0f,
+                                     (juce::Decibels::gainToDecibels (level, -60.0f) + 60.0f) / 66.0f);
             };
-            bar (meterArea.withWidth (meterArea.getWidth() / 2).reduced (1, 0), ctl.peakL.load());
-            bar (meterArea.withLeft (meterArea.getCentreX()).reduced (1, 0), ctl.peakR.load());
+
+            auto bar = [&] (juce::Rectangle<int> m, float level, float hold, bool over)
+            {
+                g.setColour (level >= 1.0f ? Ahp::rec : Ahp::bone.withAlpha (0.85f));
+                g.fillRect (m.withTop (m.getBottom() - (int) ((float) m.getHeight() * norm (level))));
+
+                // The held peak as a line across the column, which is what
+                // every reference that draws it draws: Cubase's own words are
+                // "static horizontal lines", and Ardour and Pro Tools both
+                // mark the bar rather than printing a number beside it. There
+                // is no room for a number on a meter this wide.
+                //
+                // Not drawn at nothing. After the hold expires the marker sits
+                // on the bar by design, so on a silent strip it would be a
+                // line pinned to the floor marking nothing, which would make
+                // the one case where it means something harder to see.
+                if (hold > 0.0f)
+                {
+                    const int y = m.getBottom() - 1
+                                - (int) ((float) (m.getHeight() - 1) * norm (hold));
+
+                    g.setColour (Ahp::bone);
+                    g.fillRect (m.getX(), y, m.getWidth(), 1);
+                }
+
+                // The over, latched until the meter is clicked, drawn as the
+                // topmost segment of the column because that is where Pro
+                // Tools puts it: "If clipping occurs, the topmost LED will
+                // stay lit."
+                //
+                // Over the bar and the marker rather than under them, so it
+                // cannot be hidden by a signal that is still loud: the whole
+                // point of a latch is that it is visible after the fact.
+                if (over)
+                {
+                    g.setColour (Ahp::rec);
+                    g.fillRect (m.withHeight (2));
+                }
+            };
+
+            bar (meterArea.withWidth (meterArea.getWidth() / 2).reduced (1, 0),
+                 ctl.peakL.load(), ctl.holdL.load(), ctl.overL.load());
+            bar (meterArea.withLeft (meterArea.getCentreX()).reduced (1, 0),
+                 ctl.peakR.load(), ctl.holdR.load(), ctl.overR.load());
         }
 
     private:
