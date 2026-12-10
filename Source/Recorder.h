@@ -1,4 +1,5 @@
 #pragma once
+#include "CompModel.h"
 #include "RecordAlign.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_core/juce_core.h>
@@ -15,8 +16,16 @@
 // arrives later than it was played, by both converters and by whatever the
 // mixer is holding back, and putting that back is arithmetic that fails
 // silently, so it lives in RecordAlign.h with no JUCE around it and a test
-// over thousands of generated recordings. What is left here is the buffer
-// copying, which fails loudly.
+// over thousands of generated recordings.
+//
+// What is left here is the buffer copying and the file, and both of those
+// fail quietly rather than loudly, which is the opposite of what this comment
+// said for a long time. A capture that is a block short sits early against
+// the arrangement with nothing to say so, and a take whose file was only half
+// written is a performance that is still in memory, so the session sounds
+// perfect and the loss appears the next time the project is opened. So every
+// route that can shorten a capture is counted in `dropped`, and every write
+// to the file is checked. Tests/RecorderTest.cpp holds both halves to that.
 //
 // Recording round a loop produces several takes rather than one. Rather than
 // starting and stopping a recording at every wrap, which would mean a gap at
@@ -49,9 +58,15 @@ public:
         handed to the alignment without being copied into a second shape. */
     using LoopWrap = RecordAlign::Wrap;
 
-    // Far more passes than anyone comps from, and fixed so that the audio
-    // thread never allocates to record one.
-    static constexpr int maxPasses = 512;
+    // Wraps, and so one fewer than the passes they produce: a capture with
+    // n wrap points in it is cut into n + 1 passes. A take folder holds
+    // kMaxCompTakes of them and ProjectIO stops loading there, so a folder
+    // built with one more take loses that take the next time the project is
+    // opened, and the comp span that pointed at it then resolves to a
+    // different performance. The comp is the performance, so that is a worse
+    // outcome than refusing the pass, and this cap is what makes it
+    // unreachable. Fixed, so the audio thread never allocates to record one.
+    static constexpr int maxPasses = (int) kMaxCompTakes - 1;
 
     Recorder() : juce::Thread ("ALLHAILPAN recorder") {}
     ~Recorder() override { stopThread (2000); }
@@ -60,6 +75,21 @@ public:
     void prepare (double newSampleRate)
     {
         const juce::ScopedLock sl (dataLock);
+
+        // Whatever the writer thread has not taken yet, taken now, because
+        // the resize below throws it away: setTotalSize resets the fifo's
+        // positions. A device restart part way through a take is two clicks,
+        // a buffer size change in Preferences, so this is reachable, and
+        // without this the discarded frames go uncounted. That is the fault
+        // CLAUDE.md names twice over: the take comes out short with nothing
+        // to say so, and worse, `framesPushed` then runs permanently ahead of
+        // what arrived, so every loop join recorded afterwards is placed late
+        // by the discarded amount and cuts into the next performance.
+        //
+        // Safe to do here: JUCE stops the device callback around a restart,
+        // so nothing is pushing while this runs.
+        drain();
+
         sampleRate = newSampleRate;
         const int capacity = (int) (newSampleRate * 4.0);   // four seconds of slack
         fifo.setTotalSize (capacity);
@@ -109,8 +139,12 @@ public:
         startThread();
     }
 
-    /** How many times round the loop the capture has been so far, which is
-        one less than the number of takes it will produce. */
+    /** How many times round the loop the capture has been so far.
+
+        An upper bound on the takes it will produce rather than a count of
+        them: a pass with nothing audible in it is dropped when the capture is
+        split, and this stops at `maxPasses` however many times the transport
+        actually wrapped. */
     int passCount() const noexcept { return wrapCount.load(); }
 
     /** Every pass, in the order they were played. One take for a recording
@@ -133,11 +167,12 @@ public:
 
         const juce::ScopedLock sl (dataLock);
 
-        // The two channels are appended together and are always the same
-        // length, but the shorter of them is what the slicing below is
-        // allowed to read: one of these is indexed with a number the audio
-        // thread supplied, and a take with one channel truncated is a
-        // disappointment where reading past the end of a buffer is a crash.
+        // The two channels are appended together under the same lock and are
+        // always the same length, so the shorter of them is a belt and
+        // braces bound rather than a load bearing one. Kept because both are
+        // then indexed with numbers derived from what the audio thread
+        // supplied, and a take with one channel truncated is a disappointment
+        // where reading past the end of a buffer is a crash.
         const int total = (int) std::min (takeL.size(), takeR.size());
         if (total == 0)
             return takes;
@@ -184,8 +219,23 @@ public:
     void push (const float* left, const float* right, int numFrames, double beatAtBlockStart,
                const LoopWrap* wraps = nullptr, int numWraps = 0) noexcept
     {
-        if (! active.load() || left == nullptr)
+        if (! active.load())
             return;
+
+        // A block with nothing to read is still a block of the performance.
+        // The engine pads with silence where it can, and this is the case it
+        // cannot: it checks its input indices against the device's channel
+        // count rather than the pointer, and the guard in front of its
+        // padding gives up on a block larger than its silence buffer. Either
+        // way the take is short, so it is counted rather than skipped in
+        // silence, because the dropped count is the only report there is.
+        if (left == nullptr)
+        {
+            if (numFrames > 0)
+                dropped.fetch_add (numFrames);
+
+            return;
+        }
 
         if (startBeat.load() < 0.0)
             startBeat.store (beatAtBlockStart);
@@ -275,44 +325,161 @@ private:
 };
 
 // Writes a 24-bit WAV file. Kept self-contained on purpose.
+//
+// The layout is the one in the Microsoft/IBM Multimedia Programming Interface
+// and Data Specifications 1.0, chapters 2 and 3: little endian throughout, a
+// sixteen byte fmt chunk for WAVE_FORMAT_PCM, nBlockAlign of the channel
+// count times three, nAvgBytesPerSec of the rate times that, and a pad byte
+// after a data chunk of odd length, which the data size does not count and
+// the RIFF size does. Plain 24 bit PCM rather than the extensible form is
+// what Broadcast Wave and ITU-R BS.2088 require and what every reader takes.
+//
+// Three things in here are refusals rather than arithmetic, and each one is
+// otherwise a file that looks finished and is not:
+//
+//  - Every write is checked. JUCE's FileOutputStream returns false for a
+//    SHORT write and leaves the stream's own status ok, so asking the status
+//    alone reports a saved take on a disk that filled up half way through
+//    writing it. The take is still in memory, so nothing sounds wrong until
+//    the project is reopened.
+//  - A take longer than the format can hold is refused before anything is
+//    written. The data chunk size and the RIFF size are both 32 bit, so past
+//    4 GB, which is four hours and about eight minutes of 48 kHz stereo,
+//    there is no size that can be written down. The arithmetic that works
+//    that out used to overflow a signed int on the way to finding out, which
+//    is undefined behaviour and left a negative size in the header.
+//  - A file already at that path which could not be removed is refused,
+//    because JUCE opens an existing file and seeks to its end, so the take
+//    would be appended to whatever was there, under a header describing a
+//    fraction of the result.
+//
+// The samples go out a few thousand frames at a time rather than being built
+// into one block first, so a long take needs no second copy of itself in
+// memory while it is written, and a failed allocation cannot throw past a
+// function whose caller is reading a bool.
+//
+// No standard defines the scale from a float sample to an integer one, so the
+// choice is stated rather than implied: full scale maps to 8388607, a
+// millionth of a decibel below the top code and inaudible. What matters is
+// the clamp rather than the constant. A sample above full scale with nothing
+// holding it would wrap to full scale negative, which is a hard
+// discontinuity on exactly the material where it happens, a master that
+// touches the top.
+/** The three sizes a WAV header states, and whether they can be stated at
+    all.
+
+    One function and one multiplication, because the sizes are wanted twice:
+    once to decide whether the file is possible and once to write it down.
+    Two expressions that have to agree is one of them being wrong later, and
+    the second one here would be wrong in a way nothing could see, because the
+    lengths where they diverge are lengths no test reaches by writing a file.
+
+    That is also why the decision is out here rather than inside the writer.
+    The boundary is 4 GB of samples, so the only way to ask where it falls is
+    to ask it directly, and the two ways of getting it wrong need telling
+    apart: too low refuses a rehearsal capture the format holds perfectly
+    well, and too high is a negative size in a file that looks finished.
+*/
+struct WavSizes
+{
+    long long data = 0;    /**< the data chunk, which the pad byte is not part of */
+    long long pad  = 0;    /**< one byte where RIFF needs the chunk word aligned */
+    long long riff = 0;    /**< everything in the file after the RIFF size field */
+};
+
+inline bool wavSizes (int frames, int channels, WavSizes& sizes) noexcept
+{
+    // 1024 is not a format limit. It is the shape of buffer that cannot
+    // exist, bounding the multiply below so that it cannot overflow its own
+    // 64 bits before the comparison happens.
+    if (frames < 0 || channels <= 0 || channels > 1024)
+        return false;
+
+    const long long data = (long long) frames * channels * 3;
+
+    sizes.data = data;
+    sizes.pad  = data & 1;
+    sizes.riff = 36 + data + sizes.pad;    // 36 is the chunk ahead of the samples
+
+    // Both sizes a WAV carries are unsigned 32 bit, so past 4 GB there is no
+    // size to write down at all. That is four hours and about eight minutes
+    // of 48 kHz 24 bit stereo.
+    return sizes.riff <= 4294967295LL;
+}
+
 inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>& audio, double sampleRate)
 {
+    const int channels = audio.getNumChannels();
+    const int frames   = audio.getNumSamples();
+    const int bytes    = 3;
+
+    WavSizes sizes;
+
+    if (! wavSizes (frames, channels, sizes))
+        return false;
+
     file.getParentDirectory().createDirectory();
-    file.deleteFile();
+
+    if (! file.deleteFile() && file.existsAsFile())
+        return false;
 
     juce::FileOutputStream out (file);
     if (out.failedToOpen())
         return false;
 
-    const int channels = audio.getNumChannels();
-    const int frames   = audio.getNumSamples();
-    const int bytes    = 3;
-    const int dataSize = frames * channels * bytes;
-    const int rate     = (int) sampleRate;
+    const long long rate     = (long long) sampleRate;
+    const long long byteRate = rate * channels * bytes;
 
-    out.write ("RIFF", 4);  out.writeInt (36 + dataSize);
-    out.write ("WAVE", 4);
-    out.write ("fmt ", 4);  out.writeInt (16);
-    out.writeShort (1);                                  // PCM
-    out.writeShort ((short) channels);
-    out.writeInt (rate);
-    out.writeInt (rate * channels * bytes);
-    out.writeShort ((short) (channels * bytes));
-    out.writeShort (24);
-    out.write ("data", 4);  out.writeInt (dataSize);
+    bool ok = true;
+    auto put = [&ok] (bool result) { ok = ok && result; };
 
-    juce::MemoryBlock block ((size_t) dataSize);
-    auto* p = static_cast<juce::uint8*> (block.getData());
-    for (int i = 0; i < frames; ++i)
-        for (int c = 0; c < channels; ++c)
-        {
-            const int v = juce::roundToInt (juce::jlimit (-1.0f, 1.0f, audio.getSample (c, i)) * 8388607.0f);
-            *p++ = (juce::uint8) (v & 0xff);
-            *p++ = (juce::uint8) ((v >> 8) & 0xff);
-            *p++ = (juce::uint8) ((v >> 16) & 0xff);
-        }
+    // The two sizes go into unsigned 32 bit fields, so a size above INT_MAX
+    // has to be written as the same bits in a signed int. C++20 makes that
+    // narrowing modular rather than implementation defined, so the cast is
+    // the conversion the field wants rather than a hope.
+    put (out.write ("RIFF", 4));  put (out.writeInt ((int) (unsigned int) sizes.riff));
+    put (out.write ("WAVE", 4));
+    put (out.write ("fmt ", 4));  put (out.writeInt (16));
+    put (out.writeShort (1));                                  // PCM
+    put (out.writeShort ((short) channels));
+    put (out.writeInt ((int) rate));
+    put (out.writeInt ((int) byteRate));
+    put (out.writeShort ((short) (channels * bytes)));
+    put (out.writeShort (24));
+    put (out.write ("data", 4));  put (out.writeInt ((int) (unsigned int) sizes.data));
 
-    out.write (block.getData(), block.getSize());
+    const int chunkFrames = 4096;
+    std::vector<juce::uint8> block ((size_t) chunkFrames * (size_t) channels * (size_t) bytes);
+
+    for (int first = 0; first < frames && ok; first += chunkFrames)
+    {
+        const int count = std::min (chunkFrames, frames - first);
+        auto* p = block.data();
+
+        for (int i = 0; i < count; ++i)
+            for (int c = 0; c < channels; ++c)
+            {
+                const int v = juce::roundToInt (juce::jlimit (-1.0f, 1.0f, audio.getSample (c, first + i)) * 8388607.0f);
+                *p++ = (juce::uint8) (v & 0xff);
+                *p++ = (juce::uint8) ((v >> 8) & 0xff);
+                *p++ = (juce::uint8) ((v >> 16) & 0xff);
+            }
+
+        put (out.write (block.data(), (size_t) count * (size_t) channels * (size_t) bytes));
+    }
+
+    // Unreachable from a take, which always has two channels and so an even
+    // data chunk. Here because this function takes any buffer, and a mono one
+    // of odd length would otherwise write a chunk that is not word aligned.
+    if (sizes.pad != 0)
+    {
+        const juce::uint8 zero = 0;
+        put (out.write (&zero, 1));
+    }
+
     out.flush();
-    return out.getStatus().wasOk();
+
+    // Both halves. The writes report a short file and the status reports a
+    // failed one, and neither of them sees the other's.
+    return ok && out.getStatus().wasOk();
 }
