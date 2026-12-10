@@ -7,6 +7,51 @@ Newest first.
 
 ---
 
+## 2026-12-10: the copying between the audio thread and the take file
+
+### What is being looked at
+
+`Source/Recorder.h`: the ring buffer the device callback writes a capture into,
+the background thread that moves it into memory, the split of one continuous
+capture into loop passes, and `writeWavFile`, which is the only thing that
+turns a finished take into bytes on disk. `MainComponent.cpp` line 1065 calls
+it for every pass of every audio recording this studio makes.
+
+It has no test of any kind and does not appear anywhere in this log. Last
+night hardened `RecordAlign.h`, which is the arithmetic that decides where a
+take belongs; this is the copying either side of that decision, and the
+header's own comment claims the division between them: "What is left here is
+the buffer copying, which fails loudly." That claim is the thing to doubt.
+
+Picked under CLAUDE.md's first heading, with the standing exception recorded
+by five previous nights: `Fx/Unit.h` is the only JUCE free header in `Source`
+with no test, and nothing in the tree includes it. `Source/Recorder.h` is the
+next best target and nothing has looked at it.
+
+### What is being audited for
+
+- Does what the audio thread pushed come back out of `end()`, in order, with
+  nothing lost or duplicated at the seam where the ring wraps.
+- CLAUDE.md: a mono source is centred rather than pinned to one speaker. A
+  null right channel is how `push` is told a take is one instrument.
+- CLAUDE.md: a recorder that cannot read its input for a block is padded with
+  silence, not skipped. Where that padding is decided, and whether the guard
+  in front of it can drop a block instead.
+- The dropped count when the ring overruns, which is the only report the
+  producer gets that the take is short.
+- `maxPasses`, the fixed array the audio thread writes wrap points into, and
+  what happens at and past its end.
+- The slicing in `end()`, which indexes a buffer with numbers the audio
+  thread supplied.
+- The bytes of the WAV: the header fields, the 24 bit packing, and the
+  clipping.
+
+### Status
+
+In progress. Nothing concluded yet.
+
+---
+
 ## 2026-12-09: where a take lands, and the passes a loop recording is cut into
 
 ### What is being looked at
