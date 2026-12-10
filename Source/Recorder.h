@@ -365,21 +365,29 @@ private:
 // holding it would wrap to full scale negative, which is a hard
 // discontinuity on exactly the material where it happens, a master that
 // touches the top.
-/** Whether a capture of this shape is one a WAV can describe at all.
+/** The three sizes a WAV header states, and whether they can be stated at
+    all.
 
-    Both sizes a WAV carries, the data chunk's and the RIFF chunk's, are
-    unsigned 32 bit, so there is a length past which there is no size to write
-    down. That length is 4 GB, which is four hours and about eight minutes of
-    48 kHz 24 bit stereo.
+    One function and one multiplication, because the sizes are wanted twice:
+    once to decide whether the file is possible and once to write it down.
+    Two expressions that have to agree is one of them being wrong later, and
+    the second one here would be wrong in a way nothing could see, because the
+    lengths where they diverge are lengths no test reaches by writing a file.
 
-    Separated from the writing because it is the one decision in here that no
-    test is ever going to reach by writing a file: four hours of stereo is
-    4 GB of samples. Apart like this, the boundary itself can be asked where
-    it is, which is how the two ways of getting it wrong are told apart. Too
-    low refuses a rehearsal capture that is perfectly describable, and too
-    high is a negative size in the header of a file that looks finished.
+    That is also why the decision is out here rather than inside the writer.
+    The boundary is 4 GB of samples, so the only way to ask where it falls is
+    to ask it directly, and the two ways of getting it wrong need telling
+    apart: too low refuses a rehearsal capture the format holds perfectly
+    well, and too high is a negative size in a file that looks finished.
 */
-inline bool wavCanDescribe (int frames, int channels) noexcept
+struct WavSizes
+{
+    long long data = 0;    /**< the data chunk, which the pad byte is not part of */
+    long long pad  = 0;    /**< one byte where RIFF needs the chunk word aligned */
+    long long riff = 0;    /**< everything in the file after the RIFF size field */
+};
+
+inline bool wavSizes (int frames, int channels, WavSizes& sizes) noexcept
 {
     // 1024 is not a format limit. It is the shape of buffer that cannot
     // exist, bounding the multiply below so that it cannot overflow its own
@@ -387,9 +395,16 @@ inline bool wavCanDescribe (int frames, int channels) noexcept
     if (frames < 0 || channels <= 0 || channels > 1024)
         return false;
 
-    const long long dataSize = (long long) frames * channels * 3;
+    const long long data = (long long) frames * channels * 3;
 
-    return 36 + dataSize + (dataSize & 1) <= 4294967295LL;
+    sizes.data = data;
+    sizes.pad  = data & 1;
+    sizes.riff = 36 + data + sizes.pad;    // 36 is the chunk ahead of the samples
+
+    // Both sizes a WAV carries are unsigned 32 bit, so past 4 GB there is no
+    // size to write down at all. That is four hours and about eight minutes
+    // of 48 kHz 24 bit stereo.
+    return sizes.riff <= 4294967295LL;
 }
 
 inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>& audio, double sampleRate)
@@ -398,13 +413,10 @@ inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>
     const int frames   = audio.getNumSamples();
     const int bytes    = 3;
 
-    if (! wavCanDescribe (frames, channels))
-        return false;
+    WavSizes sizes;
 
-    // In 64 bits, for the same reason the check above is.
-    const long long dataSize = (long long) frames * channels * bytes;
-    const long long pad      = dataSize & 1;          // RIFF words its chunks
-    const long long riffSize = 36 + dataSize + pad;   // 36 is the chunk ahead of the samples
+    if (! wavSizes (frames, channels, sizes))
+        return false;
 
     file.getParentDirectory().createDirectory();
 
@@ -425,7 +437,7 @@ inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>
     // has to be written as the same bits in a signed int. C++20 makes that
     // narrowing modular rather than implementation defined, so the cast is
     // the conversion the field wants rather than a hope.
-    put (out.write ("RIFF", 4));  put (out.writeInt ((int) (unsigned int) riffSize));
+    put (out.write ("RIFF", 4));  put (out.writeInt ((int) (unsigned int) sizes.riff));
     put (out.write ("WAVE", 4));
     put (out.write ("fmt ", 4));  put (out.writeInt (16));
     put (out.writeShort (1));                                  // PCM
@@ -434,7 +446,7 @@ inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>
     put (out.writeInt ((int) byteRate));
     put (out.writeShort ((short) (channels * bytes)));
     put (out.writeShort (24));
-    put (out.write ("data", 4));  put (out.writeInt ((int) (unsigned int) dataSize));
+    put (out.write ("data", 4));  put (out.writeInt ((int) (unsigned int) sizes.data));
 
     const int chunkFrames = 4096;
     std::vector<juce::uint8> block ((size_t) chunkFrames * (size_t) channels * (size_t) bytes);
@@ -459,7 +471,7 @@ inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>
     // Unreachable from a take, which always has two channels and so an even
     // data chunk. Here because this function takes any buffer, and a mono one
     // of odd length would otherwise write a chunk that is not word aligned.
-    if (pad != 0)
+    if (sizes.pad != 0)
     {
         const juce::uint8 zero = 0;
         put (out.write (&zero, 1));

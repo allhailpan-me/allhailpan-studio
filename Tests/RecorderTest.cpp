@@ -1779,6 +1779,12 @@ static void testLengthLimitFallsWhereTheFormatDoes()
 
     const long long fieldMax = 4294967295LL;      // an unsigned 32 bit size
 
+    auto describable = [] (long long frames, int channels)
+    {
+        WavSizes sizes;
+        return wavSizes ((int) frames, channels, sizes);
+    };
+
     for (int channels : { 1, 2 })
     {
         // The largest frame count that is accepted, found by asking rather
@@ -1787,7 +1793,7 @@ static void testLengthLimitFallsWhereTheFormatDoes()
         // taken in int would overflow before the search even started.
         long long low = 0, high = 2147483647;
 
-        if (! wavCanDescribe ((int) low, channels))
+        if (! describable (low, channels))
         {
             check (false, "an empty take is describable");
             return;
@@ -1797,7 +1803,7 @@ static void testLengthLimitFallsWhereTheFormatDoes()
         {
             const long long mid = low + (high - low + 1) / 2;
 
-            if (wavCanDescribe ((int) mid, channels))
+            if (describable (mid, channels))
                 low = mid;
             else
                 high = mid - 1;
