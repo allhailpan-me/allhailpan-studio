@@ -45,6 +45,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -60,8 +61,26 @@ static void check (bool ok, const char* what)
     if (! ok)
     {
         std::printf ("  FAIL: %s\n", what);
-        ++failures;
+
+        // A cap, because a broken guard can turn a check inside a loop into
+        // millions of identical lines, and a mutation harness waiting on that
+        // looks exactly like one that found nothing.
+        if (++failures > 100)
+        {
+            std::printf ("\nToo many failures to be worth listing.\n");
+            std::exit (1);
+        }
     }
+}
+
+/** Reading the samples of a buffer that only claims a size is a mistake in
+    the test rather than a wrong answer from the code, so it stops here rather
+    than being counted: the buffer exists to ask whether the writer refuses a
+    length before it touches anything. */
+[[noreturn]] static void reportedSizeTouched (const char* what)
+{
+    std::printf ("  FAIL: %s on a buffer that only reports a size\n", what);
+    std::exit (1);
 }
 
 //=============================================================================
@@ -127,7 +146,7 @@ namespace juce
 
         void copyFrom (int destChannel, int destStart, const Sample* source, int num)
         {
-            if (reportedOnly) { std::printf ("  FAIL: copyFrom on a reported size buffer\n"); ++failures; return; }
+            if (reportedOnly) reportedSizeTouched ("copyFrom");
             if (destChannel < 0 || destChannel >= (int) channels.size()
                 || destStart < 0 || num < 0 || destStart + num > numSamples)
             {
@@ -143,7 +162,7 @@ namespace juce
 
         const Sample* getReadPointer (int channel, int start = 0) const
         {
-            if (reportedOnly) { std::printf ("  FAIL: getReadPointer on a reported size buffer\n"); ++failures; return nullptr; }
+            if (reportedOnly) reportedSizeTouched ("getReadPointer");
             if (channel < 0 || channel >= (int) channels.size() || start < 0 || start > numSamples)
             {
                 std::printf ("  FAIL: getReadPointer out of range (ch %d, start %d of %d)\n",
@@ -157,7 +176,7 @@ namespace juce
 
         Sample getSample (int channel, int index) const
         {
-            if (reportedOnly) { std::printf ("  FAIL: getSample on a reported size buffer\n"); ++failures; return Sample (0); }
+            if (reportedOnly) reportedSizeTouched ("getSample");
             if (channel < 0 || channel >= (int) channels.size() || index < 0 || index >= numSamples)
             {
                 std::printf ("  FAIL: getSample out of range (ch %d, index %d of %d)\n",
@@ -450,6 +469,7 @@ namespace juce
         std::map<std::string, std::vector<uint8>> files;
         bool deleteShouldFail = false;
         bool openShouldFail   = false;
+        bool flushShouldFail  = false;
         long long writeLimit  = -1;    // total bytes accepted per stream, -1 for no limit
 
         void reset()
@@ -457,6 +477,7 @@ namespace juce
             files.clear();
             deleteShouldFail = false;
             openShouldFail   = false;
+            flushShouldFail  = false;
             writeLimit       = -1;
         }
     };
@@ -558,7 +579,24 @@ namespace juce
             return write (out, 2);
         }
 
-        void flush() { if (open) disk().files[file.path] = bytes; }
+        /** The real stream buffers small writes and pushes them out here, and
+            a native write that fails at that point sets the status and
+            reports nothing to anybody: flush returns void. So this is the one
+            failure the per write checks cannot see, and the only thing that
+            can notice it is the status. */
+        void flush()
+        {
+            if (! open)
+                return;
+
+            if (disk().flushShouldFail)
+            {
+                status = Result::fail();
+                return;
+            }
+
+            disk().files[file.path] = bytes;
+        }
 
     private:
         File file;
@@ -1490,6 +1528,7 @@ static void testWavHeaderIsSelfConsistent()
                 const uint32_t dataSize   = u32At (b, 40);
                 const uint32_t pad        = dataSize & 1u;
 
+                check (u16At (b, 22) == (uint16_t) channels, "the header says how many channels there are");
                 check (blockAlign == (uint32_t) (channels * 3), "block align is channels times three");
                 check (u32At (b, 28) == (uint32_t) rate * blockAlign, "byte rate is rate times block align");
                 check (dataSize % blockAlign == 0, "the data holds whole frames");
@@ -1727,6 +1766,85 @@ static void testExistingFileThatCannotBeRemoved()
     juce::disk().reset();
 }
 
+/** Where the length limit actually falls. Asked of the boundary rather than
+    of a file, because a file at the boundary is 4 GB of samples.
+
+    The two assertions are the two ways to get it wrong. Nothing describable
+    may be refused, and nothing undescribable may be accepted, and both are
+    checked against what the format can hold rather than against the
+    expression that decides it. */
+static void testLengthLimitFallsWhereTheFormatDoes()
+{
+    std::printf ("Where the length limit falls\n");
+
+    const long long fieldMax = 4294967295LL;      // an unsigned 32 bit size
+
+    for (int channels : { 1, 2 })
+    {
+        // The largest frame count that is accepted, found by asking rather
+        // than by recomputing the arithmetic that decides it.
+        // In 64 bits, because the top of the range is INT_MAX and a midpoint
+        // taken in int would overflow before the search even started.
+        long long low = 0, high = 2147483647;
+
+        if (! wavCanDescribe ((int) low, channels))
+        {
+            check (false, "an empty take is describable");
+            return;
+        }
+
+        while (low < high)
+        {
+            const long long mid = low + (high - low + 1) / 2;
+
+            if (wavCanDescribe ((int) mid, channels))
+                low = mid;
+            else
+                high = mid - 1;
+        }
+
+        const long long accepted = low * channels * 3;
+        const long long oneMore  = (low + 1) * channels * 3;
+
+        check (36 + accepted + (accepted & 1) <= fieldMax,
+               "the longest take accepted is one a WAV can state the size of");
+        check (36 + oneMore + (oneMore & 1) > fieldMax,
+               "and one frame more genuinely cannot be stated, so nothing describable is refused");
+
+        if (channels == 2)
+        {
+            // The figure the header's comment quotes, so that the claim is
+            // reproducible rather than remembered.
+            const double hours = (double) low / 48000.0 / 3600.0;
+            std::printf ("  %lld frames of stereo, which is %.4f hours at 48 kHz\n", low, hours);
+            check (hours > 4.0 && hours < 4.2, "four hours and about eight minutes of 48 kHz stereo");
+        }
+    }
+}
+
+/** A stream that failed on its own terms rather than on a write's.
+
+    The small writes of the header sit in the stream's buffer and go out when
+    it is flushed, and flush reports nothing: a failure there sets the
+    stream's status and is invisible to every write that returned true. So the
+    status has to be asked as well, which is the half of the verdict that the
+    per write checks cannot cover. */
+static void testFailureAtFlushIsReported()
+{
+    std::printf ("A stream that failed when it was flushed\n");
+
+    juce::disk().reset();
+    juce::disk().flushShouldFail = true;
+
+    juce::AudioBuffer<float> audio;
+    audio.setSize (2, 64);
+
+    check (! writeWavFile (takeFile(), audio, 48000.0),
+           "a stream that failed on flush is not reported as a written file");
+
+    juce::disk().reset();
+}
+
 static void testOpenFailureIsReported()
 {
     std::printf ("A file that will not open\n");
@@ -1774,6 +1892,8 @@ int main()
     testShortWriteIsReported();
     testOverlongTakeIsRefused();
     testExistingFileThatCannotBeRemoved();
+    testLengthLimitFallsWhereTheFormatDoes();
+    testFailureAtFlushIsReported();
     testOpenFailureIsReported();
 
     if (failures > 0)

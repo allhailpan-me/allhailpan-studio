@@ -301,15 +301,28 @@ MUTATIONS = [
 
     ("no limit on the length",
      "SHIPPED: a negative size written into the header of a take too long to describe",
-     """    if (riffSize > 4294967295LL)
-        return false;""",
-     """    if (riffSize > 4294967295LL * 4)
-        return false;"""),
+     "    return 36 + dataSize + (dataSize & 1) <= 4294967295LL;",
+     "    return true;"),
 
     ("the limit is the signed one",
-     "half the takes the format can hold refused",
-     "    if (riffSize > 4294967295LL)",
-     "    if (riffSize > 2147483647LL)"),
+     "every take between two and four hours refused, though the format holds them",
+     "    return 36 + dataSize + (dataSize & 1) <= 4294967295LL;",
+     "    return 36 + dataSize + (dataSize & 1) <= 2147483647LL;"),
+
+    ("the limit forgets the header ahead of the samples",
+     "a take 36 bytes too long for its own RIFF size accepted",
+     "    return 36 + dataSize + (dataSize & 1) <= 4294967295LL;",
+     "    return dataSize <= 4294967295LL;"),
+
+    ("the limit is tested in 32 bits",
+     "the length check overflowing before it can refuse anything",
+     "    const long long dataSize = (long long) frames * channels * 3;",
+     "    const long long dataSize = (long long) (frames * channels * 3);"),
+
+    ("the limit ignores the channel count",
+     "a stereo take twice as long as the format can hold accepted",
+     "    const long long dataSize = (long long) frames * channels * 3;",
+     "    const long long dataSize = (long long) frames * 3;"),
 
     ("no pad byte after an odd chunk",
      "a data chunk that is not word aligned, which RIFF requires of every chunk",
@@ -460,6 +473,15 @@ EXPECTED_SURVIVORS = {
         "                         two vectors, so without it an hour long take sits in the recorder\n"
         "                         until the next one begins, which is a megabyte a second of nothing.\n"
         "                         Kept for that, and the redundancy is proven rather than argued",
+
+    "a file that will not open is not noticed":
+        "redundant since the writes started being checked, and only since then:\n"
+        "                         JUCE's write returns false without even trying when the stream is\n"
+        "                         not open, so every one of the writes below fails and the verdict is\n"
+        "                         false either way. Kept because refusing where the reason is known\n"
+        "                         is worth more than discovering it forty four writes later, and\n"
+        "                         because it is the only one of these three refusals that was load\n"
+        "                         bearing before tonight",
 }
 
 

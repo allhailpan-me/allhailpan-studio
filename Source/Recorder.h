@@ -365,23 +365,46 @@ private:
 // holding it would wrap to full scale negative, which is a hard
 // discontinuity on exactly the material where it happens, a master that
 // touches the top.
+/** Whether a capture of this shape is one a WAV can describe at all.
+
+    Both sizes a WAV carries, the data chunk's and the RIFF chunk's, are
+    unsigned 32 bit, so there is a length past which there is no size to write
+    down. That length is 4 GB, which is four hours and about eight minutes of
+    48 kHz 24 bit stereo.
+
+    Separated from the writing because it is the one decision in here that no
+    test is ever going to reach by writing a file: four hours of stereo is
+    4 GB of samples. Apart like this, the boundary itself can be asked where
+    it is, which is how the two ways of getting it wrong are told apart. Too
+    low refuses a rehearsal capture that is perfectly describable, and too
+    high is a negative size in the header of a file that looks finished.
+*/
+inline bool wavCanDescribe (int frames, int channels) noexcept
+{
+    // 1024 is not a format limit. It is the shape of buffer that cannot
+    // exist, bounding the multiply below so that it cannot overflow its own
+    // 64 bits before the comparison happens.
+    if (frames < 0 || channels <= 0 || channels > 1024)
+        return false;
+
+    const long long dataSize = (long long) frames * channels * 3;
+
+    return 36 + dataSize + (dataSize & 1) <= 4294967295LL;
+}
+
 inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>& audio, double sampleRate)
 {
     const int channels = audio.getNumChannels();
     const int frames   = audio.getNumSamples();
     const int bytes    = 3;
 
-    if (channels <= 0 || frames < 0)
+    if (! wavCanDescribe (frames, channels))
         return false;
 
-    // In 64 bits, because the whole point of the limit below is the length at
-    // which these stop fitting in 32.
+    // In 64 bits, for the same reason the check above is.
     const long long dataSize = (long long) frames * channels * bytes;
     const long long pad      = dataSize & 1;          // RIFF words its chunks
     const long long riffSize = 36 + dataSize + pad;   // 36 is the chunk ahead of the samples
-
-    if (riffSize > 4294967295LL)
-        return false;
 
     file.getParentDirectory().createDirectory();
 
