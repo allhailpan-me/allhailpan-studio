@@ -224,6 +224,216 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-10: the meter's fall rate, which was a constant per block, plus the hold and the over it never had
+
+### What was looked at
+
+Nine pull requests are open, all of them the hardening lane's, and between them
+they hold `RELEASE_NOTES.md`, `Project.h`, `MainComponent.cpp`,
+`PlaylistComponent.cpp`, `PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`,
+`LoudnessMeter.h`, `TruePeak.h`, `Punch.h`, `NoteSelection.h`,
+`LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`, `Fx/Svf.h` and
+`Fx/BellMatch.h`. `Source/Synth` and `Source/Fx` are built by hand and out of
+bounds whatever the pull requests say.
+
+`Meter.h` being held does not hold this corner, which is worth writing down
+because the name suggests otherwise: `Meter.h` is the time signature, and the
+level meter is `MeterTap.h`, `AudioEngine::publishMeter` and the bar
+`MixerComponent` draws. All three are free.
+
+| Candidate | Verdict |
+|---|---|
+| **The meter's ballistics, its peak hold and an over indicator** | **Chosen.** Last night's entry named this corner as the next one and named the fall rate as the next thing to look at in it. The fall is a constant per block, so the meter is a different instrument at every buffer size, and there is no hold and no over indicator at all. Every file it needs is free. Daily for this owner twice over: it is how a record level gets set and how a ruined take gets noticed. |
+| Automation recording, with Pro Tools' Touch and Latch modes | **Still the strongest candidate in the project and still blocked twice over.** `AutoLane` is in `Project.h` and the commit discipline is in `MainComponent::changeListenerCallback`. Both held, a third night running. |
+| A per send panner | Deferred, third night. `SendTap.h` is free and nothing holds it. It loses again on how often it is reached. |
+| Mix groups, with Ardour's relative gain linking | Free on files, real on merit, and it wants its own night with the sources read. Listed rather than rejected, same as last night. |
+| Pitch shift on an audio clip | The ratio is per clip, which is `Project.h`. Deferred on that file, not on merit. |
+| Subgroup buses | Needs `LatencyGraph.h`, which #72 holds. |
+| Loudness normalisation on export | Deferred, eighth night. `ExportJob` still takes its depth and dither as constructor arguments in `MainComponent.cpp`. |
+| Markers and a tempo map | Still `Project.h`, still bigger than one night. |
+| A compressor | Still the largest missing effect and still out of lane. |
+
+### Why this is worth a night
+
+`AudioEngine::publishMeter` is two lines:
+
+```
+ctl.peakL.store (std::max (left,  ctl.peakL.load() * 0.9f));
+ctl.peakR.store (std::max (right, ctl.peakR.load() * 0.9f));
+```
+
+A factor of 0.9 **per block**, which means the fall rate is a function of the
+buffer size. At 64 samples and 48 kHz a block is 1.33 ms, so 0.9 per block is
+-686 dB/s; at 1024 samples it is -43 dB/s. Sixteen times the rate for the same
+instrument, decided by a control in the audio preferences that has nothing to
+do with metering. This owner tracks at a small buffer and mixes at a large one,
+so he gets both, and the one he gets while setting a level is the one that
+falls too fast to read.
+
+There is also no peak hold, so the maximum of a take has to be caught by eye as
+it goes past, and no over indicator, so a transient that went over full scale
+leaves nothing behind to say that it did. Those are the two things that answer
+"was that take clean", and the studio currently answers neither.
+
+### The specification, and the four findings that changed the design
+
+The `dsp-researcher` agent was given six questions and told to read Ardour's
+source and the manufacturers' own manuals. It read Ardour at commit `e280ac1`,
+the free ITU and EBU primaries, and Avid's, Apple's, Steinberg's, Image-Line's,
+Bitwig's and Harrison's own documentation. Four of its findings decided the
+design and two of them reversed what was about to be built.
+
+**There is no standard for any of this, and the Ardour manual says so in as
+many words**: "There are conventions for fall-off-time and peak-hold, but no
+exact specifications." The standards that do specify a return time, IEC
+60268-10's Types I, IIa and IIb and EBU Tech 3205, specify it for a quasi peak
+programme meter, which is a different instrument from a dBFS sample peak
+meter. So the header says plainly that the numbers are borrowed from peak
+programme meter practice rather than mandated by anything, which is what
+CLAUDE.md asks for where a standard genuinely does not exist.
+
+IEC 60268-10 and IEC TR 60268-18 are both paywalled and were not read, which
+leaves the existing note in `MeterTap.h` standing. The citable primaries for
+the ballistics are free ones: **ITU-R BS.645-2 Annex 2 Table 1**, which
+tabulates each national instrument with its IEC type and its fall back, and
+**EBU Tech 3205-E clause 3.10**, which states the EBU instrument's return time
+directly. DIN 45406 was not obtained either, so the DIN ballistic is cited
+through IEC Type I via the ITU table and not from DIN.
+
+| Instrument | IEC type | Published fall back | dB/s | Source |
+|---|---|---|---|---|
+| German and OIRT maximum amplitude indicator | Type I | 20 dB in 1.7 s | 11.765 | ITU-R BS.645-2 Annex 2 Table 1 item 3 |
+| BBC peak programme meter | Type IIa | 26 dB in 3 s | 8.667 | ITU-R BS.645-2 Annex 2 Table 1 item 2 |
+| EBU peak programme meter, normal | Type IIb | 24 dB in 2.8 s | 8.571 | EBU Tech 3205-E clause 3.10 |
+| EBU peak programme meter, slow | Type IIb | 24 dB in 3.8 s | 6.316 | EBU Tech 3205-E clause 3.10 |
+
+**The unit is dB per second everywhere, and nobody makes it a function of the
+buffer size.** Two references publish the unit outright: Reaper's user guide
+says its meter decay is "measured in dB/sec", and Ardour's constants carry the
+comment "These rates are db/sec". Ardour then multiplies by
+`nframes / sample_rate` to get a per block amount, in both of its two
+implementations, `meter.cc:111` in the dB domain and `port_manager.cc:64-99` in
+the linear one. That is exactly the arithmetic missing here, and it is the
+whole of the fix.
+
+**The default is 13.3 dB/s and it is attributed as Ardour's, not as a
+standard.** It is `meter_falloff` in `rc_configuration_vars.inc.h:195` and the
+only published default of any reference the agent could find. Two cautions came
+back with it and both are in the header: the label Ardour prints beside it
+credits an "EBU Digi PPM, IRT Digi PPM" figure of 20 dB in 1.5 s whose document
+could not be found, so the number is attributed to Ardour and not to the EBU;
+and Ardour's 6.6 dB/s is labelled "BBC standard" while no published BBC figure
+gives 6.6, so that one is not copied at all.
+
+**THE FINDING THAT REVERSED THE OVER RULE.** The design was going to be the
+three consecutive samples rule, which is real, published and the wrong
+instrument. It comes from converter manufacturers: RME's M-32 AD manual says
+"Clipping is detected when three consecutive samples reach digital full scale
+(0 dBFS)" and Apogee's Symphony I/O documentation says its Over indicator
+"lights when three or more consecutive full scale samples have occurred".
+Audacity's clipping analyser defaults to three as well. But **it is not in
+AES17**, whose body is paywalled and was not read, and whose preview shows no
+over indicator at all; and the AES paper that discusses the practice, Nielsen
+and Lund's "0dBFS+ Levels in Digital Mastering", gives no number, attributes it
+to nobody, and then demolishes it: "Rules based only on the number of
+consecutive samples clipped are useless if we want to prevent 0dBFS+ levels
+from occurring", because "it is easy to subtract a few LSBs from the signal
+every time full scale is hit".
+
+And **not one studio uses it**. Ardour has no consecutive sample rule anywhere:
+the agent grepped `clip_level`, `consecutive`, `n_clips` and `clip_count`
+across `libs/ardour` and `gtk2_ardour` and the strip's indication is one
+comparison, `level_meter.cc:145-148`, against a latching maximum, with the
+threshold `meter_peak` defaulting to exactly 0.0 dBFS
+(`ui_config_vars.inc.h:107`). Pro Tools, Logic, FL Studio and Reaper all
+describe a single sample over the threshold.
+
+The two are asking different questions. A converter asks "did my output stage
+actually clip", and three samples is a reasonable floor for that. A strip meter
+on a 32 bit float bus asks "is this signal too hot to send anywhere", and on
+that question one sample is a real answer and three is a converter's criterion
+applied to a bus with no converter on it. So the rule is **one sample at or
+above the threshold**, with six references behind it, and the three sample
+convention is written into the header with its sources and its criticism so
+nobody reinstates it thinking it was overlooked. The run length is still
+carried across block boundaries, because the count is a setting away and a run
+split across a block edge is the fault that would ship silently.
+
+**THE SECOND REVERSAL: it is an over, not a clip.** Three references document
+the distinction and one encodes it in its interface. Avid: "Because Pro Tools
+uses 64-bit floating point calculations for the mixer there will never be any
+internal clipping in the mixer", and their indicator is two colours, red when
+"clipping at the audio interface input or output converters" and yellow when
+"the audio signal exceeds 0 dBFS in the internal mixer". Image-Line say the
+same of their insert meters and add "However, not all signals over 0 dB are
+bad." Ardour calls its setting a "Peak indicator threshold" and never says
+clipping on a strip. This engine mixes in 32 bit float, so nothing has clipped
+when the indicator lights: what it means is that the signal will clip if it
+reaches a converter or a fixed point export at this level. The header says that
+in those words and points at `TruePeak.h` and `Dither.h` for the two places it
+becomes a fault.
+
+**The peak hold, and the Ardour quirk deliberately not reproduced.** The hold
+time is 3.0 s, following the only published default from a full studio: Avid
+state "Pro Tools meters provide a 3 second Peak Hold indicator". A new maximum
+rearms the whole hold, which is Ardour's `fastmeter.cc:712-714` and is not
+the same as holding for three seconds from the first peak. What happens when
+the hold expires **no reference documents at all**, so the only authority is
+implementation, and Ardour's does two things: it snaps the marker to the
+current level, and then, because its counter has reached zero, it freezes the
+marker there until the level rises above it again. The snap is kept and the
+freeze is not, because a frozen marker is a number that is present, plausible
+and wrong, which is this file's recurring subject. The held value is also not
+made to fall at the meter's rate: nothing does that, and a marker that falls is
+indistinguishable from the bar it sits on.
+
+Two more figures taken from Ardour's implementation rather than from any
+manual, both of which exist to stop a float bus pinning the meter.
+`meter.cc:153` clamps the incoming peak at linear 100, which is +40 dBFS, with
+the comment "cut off at +40dBFS for falloff": unclamped, a plugin handing over
++200 dB leaves the meter at the top for half a minute. And
+`port_manager.cc:121-125` floors the level to exact zero below 1e-10 rather
+than letting it crawl through denormals forever.
+
+**Where the references disagree, recorded rather than resolved silently.** The
+clip threshold is exactly 0 dBFS on Ardour's meter indicators and about -0.1
+dBFS on its own waveform colouring, in the same application. Whether the
+indicator times out: Pro Tools defaults to infinite, Ardour has no timeout at
+all, Logic latches, while Apogee offers 2 s, Pro Tools 3 s and RME 5 s as
+options. Whether a held peak resets when the transport starts: Bitwig always
+does, Reaper offers it, and Ardour, Pro Tools, Logic and Cubase do not, which
+is two of seven. What clears it by hand is unanimous, a click on the meter.
+
+### What is being built
+
+A JUCE free `Source/MeterBallistics.h` with the whole decision in it: the fall
+as a multiplier derived from a rate in dB per second and the block's length in
+seconds, the hold as a plateau with its rearm and its snap, and the over as
+a run of samples at or above a threshold carried across blocks. `publishMeter`
+becomes a call into it, `InsertControls` gains a held peak and a latched over
+per channel, and the mixer strip draws the hold as a line and the over as a
+latched top segment, with a click to clear one strip and a modifier click to
+clear every strip.
+
+Deliberately **not** in tonight's scope, and listed so it is a decision rather
+than an omission: none of the four figures is a preference. The fall rate, the
+hold time, the threshold and the consecutive sample count are constants in the
+header with their sources beside them. Ardour and Reaper expose all four and
+Pro Tools and Logic expose none of them, so shipping researched defaults is the
+majority behaviour as well as the finishable one, and a preferences page for
+them is the named next thing in this corner.
+
+### What the test asserts
+
+The agent's report ends with twenty three properties and the test is built from
+them. The two that matter most are the two that are the bug: that the reading
+after a given number of seconds is the same at every buffer size from 16 to
+4096 and every sample rate from 44.1 to 192 kHz, to within one block's decay,
+which is what a per block constant cannot satisfy; and that an over trips for
+every placement of a run against every block boundary, including re blocking
+the same signal into blocks of 1 and 7 samples, which is what a run length held
+in a local cannot satisfy.
+
 ## 2026-12-09: where the strip meter taps, which was one place and the wrong one for tracking
 
 ### What was looked at
