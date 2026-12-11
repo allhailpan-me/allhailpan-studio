@@ -837,11 +837,44 @@ namespace NoiseShape
             being a square wave at the rail. An audit built
             the rejected design both ways and measured it, and that does not
             happen: the loop is self limiting, because as the correction grows
-            the clipped error grows the other way, and the clamp below holds it
-            under 16.4 steps in any case. What the alternative really does is
-            saturate the history against that clamp and stop it moving, which
-            measures as the spread of the correction falling from 2.23 to 0.08
-            while codes are pinned.
+            the clipped error grows the other way, and the clamp below bounds
+            the correction whatever a caller does. What the alternative really
+            does is saturate the history against that clamp and stop it moving,
+            which measures as the spread of the correction falling from 2.23 to
+            0.08 while codes are pinned.
+
+            **That bound is a different number at every rate, and an earlier
+            draft of this paragraph gave one figure for all six.** It said the
+            clamp holds the correction under 16.4 steps in any case. 16.4 is
+            the 44.1 kHz figure. The bound is the sum of the coefficient
+            magnitudes times `largestError`, and those sums run from 5.16 to
+            16.34 across the shipped table, so the correction runs to 24.51
+            steps at 88.2 kHz: half again as much as the number that was
+            written down as universal.
+
+            It survived because of where it was measured rather than because
+            nobody checked. `DitherTest` forms exactly this product and drives
+            the real loop against it, at 44.1 kHz, which is the one rate of the
+            six where the claim is true. That is the same fault CLAUDE.md
+            records against the spectrum analyser, whose published figures were
+            all measured in the single configuration where every band resolves
+            and written down as general properties. This file had already met
+            it twice in its own comments, at `unweightedPenaltyDb` and at
+            `peakExcursionSteps`, and both say in as many words that there is
+            no single figure. This is the third.
+
+            The per rate bounds, which `NoiseShapeTest` now sweeps rather than
+            this comment merely asserting them:
+
+            @code
+            rate      sum |c|   correction, steps
+            44100    10.9190              16.3785
+            48000    13.3520              20.0280
+            88200    16.3422              24.5133
+            96000    12.5971              18.8957
+            176400    5.7134               8.5701
+            192000    5.1567               7.7351
+            @endcode
 
             So the grounds are these. The error fed back here is bounded by a
             property of the structure rather than by a constant anybody chose.

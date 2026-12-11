@@ -57,9 +57,11 @@
 
 #include "NoiseShape.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -761,6 +763,190 @@ int main()
         checkClose ((double) none.getOrder(), 0.0, 0.0, "a default shaper is inert");
         none.accept (1.0);
         checkClose (none.correction(), 0.0, 0.0, "and stays inert after being fed something");
+    }
+
+    // -----------------------------------------------------------------------
+    // The correction's bound, at every rate rather than at the one rate where
+    // the figure that was written down happens to be true.
+    // -----------------------------------------------------------------------
+    //
+    // The clamp on the fed back error bounds the correction at the sum of the
+    // coefficient magnitudes times `largestError`. `DitherTest` forms exactly
+    // that product and drives the real loop against it, and does it at 44.1
+    // kHz, where it comes to 16.38 steps. The comment in NoiseShape.h said the
+    // clamp holds the correction "under 16.4 steps in any case", which is that
+    // figure generalised to all six rates, and it is wrong at five of them: at
+    // 88.2 kHz the bound is 24.51 steps.
+    //
+    // So the numbers are sat here per rate, measured rather than asserted in
+    // prose, which is the only thing that would have caught it. The same shape
+    // as the spectrum analyser's published figures, which CLAUDE.md records as
+    // having been measured in the single configuration where they held.
+    {
+        struct Expected { double rate, sumOfMagnitudes, correction; };
+
+        // Measured over the shipped table. Tight to four decimals, because
+        // these come from the tabulated coefficients rather than from a
+        // redesign, so no platform's pow or cos is in the way.
+        static const Expected expected[] =
+        {
+            {  44100.0, 10.9190, 16.3785 },
+            {  48000.0, 13.3520, 20.0280 },
+            {  88200.0, 16.3422, 24.5133 },
+            {  96000.0, 12.5971, 18.8957 },
+            { 176400.0,  5.7134,  8.5701 },
+            { 192000.0,  5.1567,  7.7351 },
+        };
+
+        check ((int) (sizeof (expected) / sizeof (expected[0])) == numEntries,
+               "every shipped rate should have a correction bound here");
+
+        double worstOverTable = 0.0;
+
+        for (const auto& e : expected)
+        {
+            const std::string at = " at " + std::to_string ((int) e.rate) + " Hz";
+            const auto f = shippedFor (e.rate);
+
+            double sum = 0.0;
+
+            for (int j = 0; j < f.order; ++j)
+                sum += std::abs (f.c[j]);
+
+            const double bound = sum * Shaper::largestError;
+
+            checkClose (sum, e.sumOfMagnitudes, 5.0e-4,
+                        "the coefficient magnitudes should sum to the measured figure" + at);
+            checkClose (bound, e.correction, 5.0e-4,
+                        "the correction bound should be the measured figure" + at);
+
+            worstOverTable = std::max (worstOverTable, bound);
+
+            // **The bound is attained, not merely respected**, which is what
+            // makes it the right number to quote. The correction is minus the
+            // weighted sum of the history, so the pattern that maximises it
+            // puts every entry at the limit with the sign opposite its own
+            // coefficient. Fed in descending order so that the oldest error
+            // ends up furthest back.
+            Shaper worst (f);
+
+            for (int j = f.order - 1; j >= 0; --j)
+                worst.accept (f.c[j] > 0.0 ? -Shaper::largestError : Shaper::largestError);
+
+            checkClose (worst.correction(), bound, 1.0e-12,
+                        "and should be reachable rather than an over estimate" + at);
+
+            // And nothing a caller can feed it goes past the bound, including
+            // errors far outside the legitimate range, which the clamp is the
+            // only thing standing between the loop and.
+            Shaper driven (f);
+            std::uint64_t state = 0x5eed'1234'abcdull + (std::uint64_t) e.rate;
+
+            for (int n = 0; n < 4000; ++n)
+            {
+                check (std::abs (driven.correction()) <= bound + 1.0e-9,
+                       "the loop should stay inside its own bound" + at);
+
+                state = state * 6364136223846793005ull + 1442695040888963407ull;
+
+                const double u = (double) (state >> 11) * 0x1.0p-53 - 0.5;
+
+                // Legitimate errors most of the time, absurd ones sometimes,
+                // so the clamp is in the path rather than beside it.
+                driven.accept ((n % 7 == 0) ? u * 1.0e7 : u * 3.0);
+            }
+        }
+
+        // The one figure that is true of the whole table, stated as such so
+        // that nobody has to pick a rate to quote.
+        checkClose (worstOverTable, 24.5133, 5.0e-4,
+                    "the worst correction over the shipped table is 88.2 kHz's");
+        check (worstOverTable > 16.4,
+               "and it is not the 44.1 kHz figure, which is what the comment claimed");
+    }
+
+    // -----------------------------------------------------------------------
+    // Three places the first mutation pass could not see, because every
+    // current caller happens to compensate for them.
+    // -----------------------------------------------------------------------
+
+    // **`autocorrelation` fills its output rather than adding to it.** Every
+    // caller in the tree hands it a freshly zero initialised array, `design`
+    // included, so deleting the loop that clears `r` changes nothing anywhere
+    // and the whole designer still produces the shipped table bit for bit. The
+    // contract is that the array is filled, so it is checked against a dirty
+    // one.
+    {
+        double clean[maxOrder + 1] = {};
+        autocorrelation (44100.0, order, clean);
+
+        double dirty[maxOrder + 1];
+
+        for (int k = 0; k <= maxOrder; ++k)
+            dirty[k] = 1234.5 - 7.0 * (double) k;
+
+        autocorrelation (44100.0, order, dirty);
+
+        for (int k = 0; k <= order; ++k)
+            checkClose (dirty[k], clean[k], 0.0,
+                        "autocorrelation should fill its output, not accumulate into it, at lag "
+                            + std::to_string (k));
+    }
+
+    // **The order is clamped to what the arrays hold.** `design` sizes `r`,
+    // `a`, `next` and `Filter::c` from `maxOrder`, so a larger order asked for
+    // would write past the end of all four. Nothing designs above nine and the
+    // sweep above stops at `maxOrder`, so the clamp had no check on it at all:
+    // removing it is invisible until somebody raises the order, and then it is
+    // a stack overflow rather than a wrong number.
+    for (int wanted : { maxOrder + 1, maxOrder + 7, 1000, 1 << 20 })
+    {
+        const auto f = design (44100.0, wanted);
+
+        checkClose ((double) f.order, (double) maxOrder, 0.0,
+                    "an order above the maximum should clamp, asked "
+                        + std::to_string (wanted));
+
+        // And the filter it gives back is still a filter, rather than the
+        // clamp merely stopping the write.
+        checkClose (logIntegralDb (f, 44100.0), 0.0, 1.0e-6,
+                    "and should still be monic and minimum phase, asked "
+                        + std::to_string (wanted));
+    }
+
+    for (int wanted : { 0, -1, -1000 })
+        checkClose ((double) design (44100.0, wanted).order, 0.0, 0.0,
+                    "an order below nothing should clamp to nothing, asked "
+                        + std::to_string (wanted));
+
+    // **An infinity is taken as nothing, like a NaN, and not as the limit.**
+    // `accept` guards on `isfinite` rather than on `isnan`, so both get zero.
+    // Relaxing it to `isnan` lets an infinity through to the clamp, which
+    // turns it into a full scale error instead: still bounded, so every bound
+    // above still holds, and nothing was looking at which of the two it was.
+    // Zero is the answer the header argues for, on the grounds that an error
+    // the quantiser cannot produce says nothing about the signal.
+    {
+        const auto f = shippedFor (44100.0);
+        const double inf = std::numeric_limits<double>::infinity();
+
+        for (double bad : { inf, -inf, std::nan ("") })
+        {
+            Shaper t (f);
+            t.accept (bad);
+
+            checkClose (t.correction(), 0.0, 0.0,
+                        "an error that is not finite should be taken as nothing");
+
+            // And it leaves nothing behind: the next legitimate error behaves
+            // exactly as it would on a fresh loop.
+            Shaper fresh (f);
+            t.accept (0.5);
+            fresh.accept (0.5);
+
+            checkClose (t.correction(), fresh.correction(), 0.0,
+                        "and should leave the history clean for the next sample");
+        }
     }
 
     if (failures == 0)

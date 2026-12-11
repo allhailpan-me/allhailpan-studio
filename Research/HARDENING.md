@@ -7,6 +7,203 @@ Newest first.
 
 ---
 
+## 2026-12-11: the noise shaping on the 16 bit export, which no night has read
+
+### What is being looked at
+
+`Source/NoiseShape.h`: the ITU-R BS.468-4 weighting table and its
+interpolation, the autocorrelation of that weighting over the band, the
+Levinson-Durbin recursion that designs the shaping filter from it, the
+theoretical bound the design is judged against, and the weighted gain the
+result is reported as.
+
+It arrived with the feature that added it, #100, together with its own test,
+its own probe and its own mutation script, and it has never been read by
+anybody who did not write it. It does not appear anywhere in this log. At 667
+lines of code against 347 lines of test it is the widest gap between a header
+and its test in the project.
+
+The subject matter is this project's recurring fault in its purest form. A
+noise shaper with a dropped term, a sign the wrong way round or an off by one
+in the recursion still designs a filter, still runs, and still exports a file.
+What changes is a number nobody can hear directly: where the noise sits in the
+band. A shaper that is quietly worse than no shaping at all would look exactly
+like one that works.
+
+### Nothing in the arithmetic is wrong
+
+Read against the sources rather than against itself, and the file holds up.
+
+The BS.468-4 table is right, value for value, all 21 points. The interpolation
+search, its two flat guards and the power versus amplitude conversion are all
+correct. The Levinson-Durbin recursion is the textbook one: the reflection
+coefficient, the reflected update, the new tap and the residual update are each
+as published, and the sign is flipped once at the end into `c` exactly as the
+comment says. The resulting `NTF` is the prediction error filter, so monic and
+minimum phase by the standard guarantee on a positive definite Toeplitz system,
+which is what the theorem's equality case needs. The bound is the arithmetic
+mean of `W^2` over its geometric mean. The autocorrelation integrates over DC
+to Nyquist on midpoints with the right normalisation. The feedback loop matches
+the equations in the header, and `correction` is minus the weighted sum of the
+history with the history's newest entry at index zero.
+
+**Every documented figure in the file reproduces.** The six by five table of
+gain, bound, penalty, DC and Nyquist was recomputed and agrees to every digit
+printed. So do the peak excursions and their dBFS equivalents, the 0.340 dB
+worst margin at order nine, the order 32 improvements, the DC lift at orders 9,
+12, 16 and 32, the 12.9 kHz and 20 kHz unity crossings, the 14.7 dB deepest cut
+at 7.0 kHz, the fractions of band above 20 kHz, and both wrong rate designs
+coming out negative. That is a better record than most nights find.
+
+### One claim was wrong, and it is the third time this file has made it
+
+The comment on `Shaper::largestError`, arguing why the quantiser's own error is
+fed back rather than the clipped code's, ended:
+
+> the clamp below holds it under 16.4 steps in any case.
+
+The correction is bounded by the sum of the coefficient magnitudes times
+`largestError`. Those sums run from 5.16 to 16.34 over the shipped table, so
+the bound runs from 7.74 steps to **24.51 steps at 88.2 kHz**. 16.4 is the
+44.1 kHz figure, and "in any case" is false at five of the six rates, by half
+again as much at the worst of them.
+
+Measured, and the bound is attained rather than merely respected: driving the
+history to the sign pattern opposite each coefficient reaches it exactly.
+
+    rate      sum |c|   correction, steps
+    44100    10.9190              16.3785
+    48000    13.3520              20.0280
+    88200    16.3422              24.5133
+    96000    12.5971              18.8957
+    176400    5.7134               8.5701
+    192000    5.1567               7.7351
+
+**It survived because of where it was measured, not because nobody checked.**
+`DitherTest` forms exactly this product and drives the real loop against it. It
+does it at 44.1 kHz, which is the one rate of the six where the claim is true.
+That is the same fault CLAUDE.md records against the spectrum analyser, whose
+published figures were measured in the single configuration where every band
+resolved and written down as general properties, and three of them were wrong.
+
+What makes it worth more than its size is that this file had already met the
+same mistake twice in its own comments and confessed to both.
+`unweightedPenaltyDb` says "**It is a different number at every rate and there
+is no single figure for it**, which is worth saying because the first version
+of this comment gave one". `peakExcursionSteps` says "**Per rate, not one
+figure**". This was the third, two paragraphs below the second.
+
+Nothing audible follows from it. It is a documentation fault in a headroom
+figure, and somebody sizing headroom for an 88.2 kHz export from it would have
+been given a number 50 per cent too small. The comment now carries the per rate
+table, and `NoiseShapeTest` sweeps all six so the figures are produced rather
+than asserted.
+
+### Mutation testing: 28 breakages, 22 caught
+
+A second script, `Research/noise-shape-audit-mutations.py`, written without
+reference to the first beyond reading what it already covered. Compiled with
+address and undefined behaviour sanitizers exactly as `Tests/run.sh` has them,
+and run against both `NoiseShapeTest` and `DitherTest`.
+
+**Why a second script rather than more entries in the first.** The feature's
+own pass tried 39 breakages and caught 38. That is a real result and it also
+has a blind spot: `NoiseShapeTest` pins the shipped coefficient table against
+the designer's output to 1e-9, so any mutation that moves a designed
+coefficient is caught by construction. It says nothing about the parts of the
+file that do not feed the table. So this pass aimed at the reported quantities,
+the interpolation search rather than the table, the rate selection, the
+feedback loop and the array bounds.
+
+22 of 28 caught on the first run. Of the six survivors, three were genuine
+no-ops and three were real gaps.
+
+### Three survivors that are real gaps, now closed
+
+**`autocorrelation` accumulates rather than fills.** Deleting the loop that
+clears `r` changes nothing anywhere in the tree, because every caller hands it
+a freshly zero initialised array, `design` included. The whole designer still
+produced the shipped table bit for bit. The function's contract is that it
+fills its output, and the first caller to reuse a buffer would have got
+silently doubled correlations and a filter designed against them. Closed by
+calling it into a deliberately dirtied array and comparing against a clean one
+at exact equality.
+
+**The order is not clamped by anything a test can see.** `design` sizes `r`,
+`a`, `next` and `Filter::c` from `maxOrder`, and replacing
+`std::clamp (wanted, 0, maxOrder)` with `std::max (wanted, 0)` survived the
+whole sanitized suite. The reason is that nothing asks for more: the studio
+designs at nine and the sweep stops at `maxOrder` exactly. Removing the clamp
+is invisible until somebody raises the order and then it is four stack
+overflows rather than a wrong number. Closed by asking for `maxOrder + 1`,
+`maxOrder + 7`, 1000 and a million, which aborts under the sanitizers with the
+clamp gone, and by checking the clamped filter is still monic and minimum phase
+rather than the clamp merely having stopped the write. The negative direction
+is checked too.
+
+**An infinity was indistinguishable from the limit.** `accept` guards on
+`isfinite`, so a NaN and an infinity are both taken as nothing. Relaxed to
+`isnan`, an infinity passes through to the clamp and becomes a full scale error
+instead. Every bound in both test files still held, because a clamped infinity
+is still bounded, and nothing was looking at which of the two answers it gave.
+Zero is what the header argues for, on the grounds that an error the quantiser
+cannot produce says nothing about the signal. Closed by asserting that neither
+infinity nor a NaN moves the correction, and that neither leaves anything in
+the history for the next sample.
+
+### Three survivors that are genuine no-ops, each measured rather than reasoned
+
+**Bracketing the interpolation on the strict side.** `hz <= weighting[i].hz`
+to `hz <`. A piecewise linear interpolation is continuous, so which side of a
+knot owns it cannot matter: moved to the segment above, the fraction comes out
+at exactly zero and the same value is returned. Every tabulated point either
+hits one of the two flat guards or lands at a fraction of zero in the next
+segment. Worst difference over all 21 knots and a 0 to 200 kHz sweep at half
+hertz steps: 4.4e-16 dB, one unit in the last place of a double.
+
+**The bound on the band edges rather than the midpoints.** This is the
+quadrature rule, not the point count. It moves the bound by between 8.8e-5 and
+1.7e-3 dB, while order nine sits 0.21 to 0.34 dB below the bound, so the design
+never gets within three orders of magnitude of the difference. The header's
+warning is about the bound and the design using different grid **sizes**, which
+is a real hazard and a different mutation; the rule itself is not observable
+and a check on it would be a check on the grid rather than on the filter. Left
+alone deliberately.
+
+**The recursion accumulating one term too many.** `for (i = 1; i < m)` to
+`i <= m`, which adds `a[m] * r[0]`. At the start of iteration `m` the recursion
+has only ever written `a[1]` through `a[m-1]`, so `a[m]` is still the zero it
+was initialised to and the term is exactly zero every time, deterministically
+rather than merely to within rounding. Confirmed by building both recursions
+and comparing coefficients with `memcmp` at all six rates and orders 1, 2, 3,
+5, 9, 16 and 32: bit for bit identical throughout. It reads outside the logical
+range and inside the array, so there is nothing for a sanitizer to see either.
+All three are recorded in the script's `EXPECTED_SURVIVORS` with these reasons,
+and the script reports if one of them ever stops being a no-op.
+
+### What is now proven that was not
+
+- The correction's bound at every shipped rate, as a measured figure, and that
+  it is attained rather than an over estimate. Previously one rate.
+- That no sequence a caller can feed the loop, legitimate errors and absurd
+  ones mixed, passes that bound at any rate.
+- That `autocorrelation` fills its output rather than adding to it.
+- That `design` clamps the order it is asked for, in both directions, and that
+  what comes back at the clamp is still a usable filter.
+- That an error which is not finite, infinity or NaN, is taken as nothing and
+  leaves the history clean.
+
+### Left alone deliberately
+
+`Fx/Unit.h` was the night's first candidate and was set aside: nothing in the
+tree includes it, and the `Fx/Plugin.h` wrapper its own comment describes does
+not exist yet, so it is scaffolding a feature session is mid way through. Worth
+a night once something uses it. Its `Table::group` counts are hand written and
+nothing checks that they cover the specs, which is this project's recurring
+fault in a new place and the thing to look at first.
+
+---
+
 ## 2026-12-10: the copying between the audio thread and the take file
 
 ### What is being looked at
