@@ -434,6 +434,80 @@ every placement of a run against every block boundary, including re blocking
 the same signal into blocks of 1 and 7 samples, which is what a run length held
 in a local cannot satisfy.
 
+### Finished on 2026-12-11, and what two audits found
+
+The night of the 10th was cut off partway through, with the branch pushed and
+the draft open, which is the arrangement working as intended: nothing was lost
+and the description said what was left.
+
+**The first audit found three faults and corrected seven claims.** The over
+latch was not reset on project load, so an over from a closed project would
+have sat red on that strip for the whole of the next session; the held peak
+marker was guarded against exactly zero while the bar is only forced to zero at
+-200 dBFS and the scale ends at -60, drawing 10.5 seconds of dashes along the
+floor of every meter after every sound; and the transport bar's "In" meter was
+still falling by a constant factor per block, one function above the fix, in the
+one meter a record level is actually set by.
+
+**One fault found before the second audit**: the `ProjectIO` reset block sat
+inside the per insert loop, running seventeen times with the inner loop's
+counter shadowing the outer one. Idempotent, so never a wrong answer, which is
+why it would have stayed.
+
+**The second audit's first finding is about the test rather than the code, and
+it is the one worth keeping.** The first audit's own fix added a floor on the
+incoming peak, with fourteen lines of header comment explaining why the bar and
+the marker have to agree about what silence is, and did not add a mutation for
+it. So `meter-ballistics-mutations.py` went on reporting 58 caught out of 58
+while the test could not see that line reverted at all. The audit proved it
+rather than inferring it: reverted exactly those two lines, compiled with
+`run.sh`'s flags verbatim, clean exit.
+
+That is the failure this harness's own docstring describes happening to
+`meter-tap-mutations.py`, one level out. **A mutation harness measures the test
+against the mutations in it, and a fix that arrives without one makes the score
+go up by being unasked.** The sweep already generated the input, shape 3
+straddles the floor, and the only invariant that could have seen it passed
+because a sub floor denormal is comfortably above zero. Five anchors were also
+stale after the clamp renamed what the countdown reads, which is the whole
+reason the harness checks its anchors and exits non-zero on one. Sixty two
+mutations now, sixty two caught.
+
+The other five: the marker was **still** drawn one pixel outside the meter in a
+band just above the scale floor, because the first fix guarded on the decibels
+and the truncation to whole rows happens after that, so a level just above -60
+dBFS normalised to something positive that truncated to zero rows and put the
+marker at `getBottom()`, one past the column; the tooltip claimed a rolling
+three second maximum the code does not implement, over-reading by 47 dB three
+seconds after a transient; a bounce wrote the over latch, which never expires,
+so an export could leave a strip red over a signal nobody heard, since a render
+is fully compensated and unmonitored on purpose and can go over where playback
+never did; `inputMeterState` had no ownership note beside a member a reader
+would assume is symmetric with the per insert array; and `scanMeterOver`'s
+publish of the latch is dead at both call sites, with a comment claiming an
+ordering nothing depends on.
+
+**The fix for the bounce is the one that needed the audit's other finding to get
+right.** The obvious move is to save and restore every piece of meter state
+around the render. That would have been wrong for the transport bar's "In"
+meter, which the device callback advances outside the graph lock, ahead of both
+the try-lock and the `offlineActive` return: a render never writes it, so
+restoring it from the render thread would have added a race that does not exist
+and clobbered a live input reading with one from before the bounce. The per
+insert ballistics are saved and restored; that one is deliberately left alone,
+with the reason written where somebody would otherwise add it.
+
+### Still not done here, and still a decision
+
+None of the four figures is a preference. A preferences page for the fall rate,
+the hold time, the threshold and the consecutive sample count remains the named
+next thing in this corner, and the test is built so that it cannot see a default
+change: the over rule could become the three consecutive samples convention the
+header rejects with six references and the file would pass unchanged. That is a
+property of checks that take their expectation from the configuration they are
+handed, which is what makes them checks on behaviour, and it is the reason the
+six figures have a pinning check of their own against the sources.
+
 ## 2026-12-09: where the strip meter taps, which was one place and the wrong one for tracking
 
 ### What was looked at
