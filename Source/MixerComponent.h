@@ -817,10 +817,22 @@ private:
                                  : juce::String (" The master has only this position: it is what"
                                                  " every strip is summed into, so there is no"
                                                  " input on it to read."))
-                    + "\n\nThe line across the meter is the loudest level of the last three "
-                      "seconds. The red mark at the top means the signal went over full scale, "
-                      "and it stays lit until you clear it. Click the meter to clear this "
-                      "strip, alt click to clear every strip."
+                    // "Held for three seconds", and not "the loudest level of
+                    // the last three seconds", which is what this said until a
+                    // second audit read it against the code. The marker holds
+                    // for three seconds FROM THE LAST NEW MAXIMUM and then
+                    // snaps to the bar and tracks it down: it is not a rolling
+                    // window. The two part company the moment the hold expires.
+                    // After a single transient at -6 dBFS the rolling reading
+                    // would be silence by 3.1 seconds while the marker reads
+                    // about -47, so the wording over-read by 47 dB about the
+                    // one thing it names. User facing text that says more than
+                    // the code is the same fault as a comment that does, and
+                    // worse, because the user cannot read the code to check it.
+                    + "\n\nThe line across the meter is the loudest level the signal reached, "
+                      "held for three seconds. The red mark at the top means the signal went "
+                      "over full scale, and it stays lit until you clear it. Click the meter "
+                      "to clear this strip, alt click to clear every strip."
                     + "\n\nNothing has clipped when that mark lights: this mixer works in "
                       "floating point and has the headroom. It means the signal will clip if "
                       "it reaches your interface or a 16 or 24 bit export at this level.");
@@ -1332,10 +1344,20 @@ private:
                                      (juce::Decibels::gainToDecibels (level, -60.0f) + 60.0f) / 66.0f);
             };
 
+            // HOW MANY ROWS OF THE COLUMN A LEVEL FILLS, which is the question
+            // both the bar and the marker have to ask, and asking it in one
+            // place is what finally makes them agree. norm alone was not
+            // enough: it is the same decibels for both, and the truncation to
+            // whole rows afterwards was still written twice.
+            const auto rows = [&] (juce::Rectangle<int> m, float level)
+            {
+                return (int) ((float) m.getHeight() * norm (level));
+            };
+
             auto bar = [&] (juce::Rectangle<int> m, float level, float hold, bool over)
             {
                 g.setColour (level >= 1.0f ? Ahp::rec : Ahp::bone.withAlpha (0.85f));
-                g.fillRect (m.withTop (m.getBottom() - (int) ((float) m.getHeight() * norm (level))));
+                g.fillRect (m.withTop (m.getBottom() - rows (m, level)));
 
                 // The held peak as a line across the column, which is what
                 // every reference that draws it draws: Cubase's own words are
@@ -1354,21 +1376,39 @@ private:
                 // meters after every single sound, which is the one thing that
                 // would have made the whole feature look broken.
                 //
-                // Asking norm is what makes the guard the same question the
-                // bar is drawn by, so the line can only exist where the bar
-                // could have height.
+                // GUARDED BY THE ROWS THE BAR WOULD FILL, NOT BY THE DECIBELS,
+                // and the difference is one pixel that a second audit had to
+                // find after the first audit fixed the obvious half.
                 //
-                // AND ON THE BAR'S OWN TOP ROW. The marker used to be placed
-                // by its own pixel map, one pixel shorter than the bar's, so
-                // for some levels it landed a row clear of the bar it was
-                // supposed to be sitting on. Same expression as the bar's top
-                // edge now, so the expiry case really is invisible rather than
-                // nearly invisible, and the lambda's claim to be one
-                // normalisation is true of the pixels as well as the decibels.
-                if (norm (hold) > 0.0f)
+                // Guarding on `norm (hold) > 0.0f` asks whether the level is
+                // above the bottom of the scale, which is the right question
+                // in decibels and the wrong one in pixels. A level just above
+                // -60 dBFS normalises to something positive that still
+                // truncates to zero whole rows, and the marker was then drawn
+                // at `m.getBottom()`, which is one past the last row of the
+                // column: a bone coloured dash immediately BELOW the black
+                // meter, outside the rectangle the meter owns.
+                //
+                // The band runs from just above -60.0000 dBFS up to -59.1316
+                // on a channel strip's 76 pixel column, and up to -59.6354 on
+                // the master's 181, and the bar crosses it coming down from
+                // every sound, so every decay painted a dash under each of the
+                // 34 columns for about 65 ms. A block landing in the band, room
+                // noise on a live mic or a reverb tail, armed a full three
+                // second hold there and parked the dash outside the meter for
+                // the whole plateau. On a mixer window short enough to leave
+                // the master 16 pixels of column the band is 4.1 dB wide.
+                //
+                // Asking for the rows closes it from both ends: the marker can
+                // only exist where the bar has at least one row to sit on, and
+                // it is placed by the same expression the bar's top edge is,
+                // so the expiry case really is invisible rather than nearly
+                // invisible. The bar needed no such guard because a height of
+                // zero draws an empty rectangle, which is why this was the
+                // half that survived.
+                if (const int filled = rows (m, hold); filled > 0)
                 {
-                    const int y = std::max (m.getY(),
-                                            m.getBottom() - (int) ((float) m.getHeight() * norm (hold)));
+                    const int y = std::max (m.getY(), m.getBottom() - filled);
 
                     g.setColour (Ahp::bone);
                     g.fillRect (m.getX(), y, m.getWidth(), 1);

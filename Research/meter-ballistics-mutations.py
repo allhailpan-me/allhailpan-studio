@@ -82,13 +82,25 @@ FALL_APPLIED = '        state.level = std::max (peak, state.level * fall);'
 FLOOR = ('        if (state.level < silenceFloor)\n'
          '            state.level = 0.0f;')
 
+# The same floor applied to the peak on the way in, which is the other half of
+# it: the bar and the marker have to agree about what silence is. f4dc137 added
+# this line and did not add a mutation for it, so the harness went on reporting
+# a clean score while the test could not see it reverted at all. That is the
+# failure this file's own docstring describes happening to
+# meter-tap-mutations.py, one level out: a harness is only as honest as the
+# anchors in it.
+PEAK_FLOOR = ('        if (peak < silenceFloor)\n'
+              '            peak = 0.0f;')
+
+ELAPSED = '        const double elapsed = blockSeconds > 0.0 ? blockSeconds : 0.0;'
+
 ARM = ('        if (peak > 0.0f && peak >= state.hold)\n'
        '        {\n'
        '            state.hold          = peak;\n'
        '            state.holdRemaining = std::max (0.0, config.holdSeconds);\n'
        '        }')
 
-COUNTDOWN = '            state.holdRemaining -= blockSeconds;'
+COUNTDOWN = '            state.holdRemaining -= elapsed;'
 
 SNAP = ('            if (state.holdRemaining <= 0.0)\n'
         '            {\n'
@@ -142,13 +154,13 @@ MUTATIONS = [
     ('the block length is a hard coded sample period',
      'the fall is right at 48 kHz and a quarter of the rate at 192, with nothing on screen '
      'to say the sample rate is in it',
-     '        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, blockSeconds);',
+     '        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, elapsed);',
      '        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, 1.0 / 48000.0);'),
 
     ('the configured rate is ignored for the default',
      'the rate control does nothing, which is invisible until somebody changes it',
-     '        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, blockSeconds);',
-     '        const auto fall = (float) fallPerBlock (defaultFallDbPerSecond, blockSeconds);'),
+     '        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, elapsed);',
+     '        const auto fall = (float) fallPerBlock (defaultFallDbPerSecond, elapsed);'),
 
     ('the sign of the exponent is flipped',
      'the bar rises on silence instead of falling, so a transient grows after it has gone',
@@ -255,7 +267,7 @@ MUTATIONS = [
      'the held peak is a second decaying bar rather than a marker, which is '
      'indistinguishable from the bar it sits on and is what nothing in any reference does',
      COUNTDOWN,
-     '            state.holdRemaining -= blockSeconds;\n'
+     '            state.holdRemaining -= elapsed;\n'
      '            state.hold = state.hold * fall;'),
 
     ('the hold counts down in blocks',
@@ -268,7 +280,7 @@ MUTATIONS = [
      'the hold time becomes a sample count, so it is a hundred and forty four thousand '
      'seconds at 48 kHz and the marker never expires',
      COUNTDOWN,
-     '            state.holdRemaining -= blockSeconds * 48000.0;'),
+     '            state.holdRemaining -= elapsed * 48000.0;'),
 
     ('the configured hold is ignored for the default',
      'the hold time control does nothing',
@@ -519,6 +531,34 @@ MUTATIONS = [
      CLEAR,
      '        state.runLength     = 0;\n'
      '        state.over          = false;'),
+
+    # ---- the floor the bar and the marker have to share ------------------
+    ('the floor is not applied to the incoming peak',
+     'the marker arms at a level the bar has already called silence, so a fade in from '
+     'silence leaves a marker under the bottom of the meter with no bar under it: this is '
+     'exactly the line f4dc137 added as a fix and then shipped with no mutation behind it',
+     PEAK_FLOOR,
+     ''),
+
+    ('the floor on the incoming peak is a thousand times lower than the bar\'s',
+     'the two floors disagree, so markers arm in the decade between them and the bar and '
+     'the marker no longer mean the same thing by silence',
+     PEAK_FLOOR,
+     '        if (peak < silenceFloor * 1.0e-3f)\n'
+     '            peak = 0.0f;'),
+
+    # ---- the length of time the block represents -------------------------
+    ('the block length is not clamped at zero',
+     'a negative length is subtracted from the countdown raw, so a block of negative time '
+     'lengthens the hold without bound while the bar it marks stands still',
+     ELAPSED,
+     '        const double elapsed = blockSeconds;'),
+
+    ('the countdown reads the unclamped length',
+     'the fall is clamped and the countdown is not, which is the two halves of the header '
+     'disagreeing about what a block of negative time means',
+     COUNTDOWN,
+     '            state.holdRemaining -= blockSeconds;'),
 
 ]
 

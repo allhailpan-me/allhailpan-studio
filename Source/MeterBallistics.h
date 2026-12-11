@@ -432,7 +432,23 @@ namespace MeterBallistics
         if (peak < silenceFloor)
             peak = 0.0f;
 
-        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, blockSeconds);
+        // THE COUNTDOWN AND THE FALL READ THE SAME LENGTH OF TIME, and it is
+        // clamped once here rather than trusted from the caller. fallPerBlock
+        // treats a non positive block as no fall at all and says so in its own
+        // comment, which presents a non positive blockSeconds as a supported
+        // input; the countdown below then subtracted it raw, so a negative one
+        // would have lengthened the hold instead of shortening it, without
+        // bound, while the bar it marks stood still. An audit pointed out that
+        // the comment was inviting exactly the input the code did not handle.
+        //
+        // Not reachable from the engine, which computes numSamples/sampleRate
+        // and passes 0 when either is unusable. Clamped anyway, because the
+        // alternative is a header whose two halves disagree about what a block
+        // of negative time means, and because it costs one comparison on a
+        // path that already does a std::pow.
+        const double elapsed = blockSeconds > 0.0 ? blockSeconds : 0.0;
+
+        const auto fall = (float) fallPerBlock (config.fallDbPerSecond, elapsed);
 
         state.level = std::max (peak, state.level * fall);
 
@@ -446,7 +462,7 @@ namespace MeterBallistics
         }
         else if (state.holdRemaining > 0.0)
         {
-            state.holdRemaining -= blockSeconds;
+            state.holdRemaining -= elapsed;
 
             // The snap, without the freeze. See the note above.
             if (state.holdRemaining <= 0.0)

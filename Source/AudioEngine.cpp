@@ -3792,11 +3792,24 @@ void AudioEngine::scanMeterOver (int index, InsertControls& ctl,
     MeterBallistics::scanForOver (stateL, left,  numSamples, config);
     MeterBallistics::scanForOver (stateR, right, numSamples, config);
 
-    // Published here as well as in publishMeter, because the input position
-    // scans in updateMeterPoints and the other two in processInsert, and on
-    // the input position's path this is the call that happens first. Storing a
-    // latch twice in a block is storing the same bool twice: it is monotonic
-    // until something clears it, so neither call can undo the other.
+    // Published here as well as in publishMeter, and an audit established that
+    // at present this store reaches nothing publishMeter would not have
+    // reached microseconds later in the same block. Both call sites are
+    // followed unconditionally by publishMeter: in updateMeterPoints the scan
+    // is inside `if (l != nullptr)` and the publish is the next statement
+    // outside it, and in processInsert the scan runs only from takeReading,
+    // which is the only thing that sets `metered`, with `if (metered)
+    // publishMeter` as the function's last statement and no return in between.
+    //
+    // Kept rather than deleted, and the reason is honest about that: the rule
+    // is that whoever writes the latch publishes it, so a future position that
+    // scans without going on to publish cannot leave an over invisible. The
+    // earlier version of this comment claimed an ordering the input position
+    // depended on, which is not a reason, and the declaration in the header
+    // already states the real one.
+    //
+    // Safe to store twice because the latch is monotonic until something
+    // clears it, so neither call can undo the other.
     ctl.overL.store (stateL.over);
     ctl.overR.store (stateR.over);
 }
@@ -4751,6 +4764,60 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
     const bool   savedPlaying  = playing.load();
     const auto   savedLastClickIndex = lastClickIndex;
 
+    // AND THE METERS, WHICH THE EPILOGUE'S PROMISE HAS TO COVER TOO.
+    //
+    // A render drives processInsert and updateMeterPoints for every insert, so
+    // it writes the bar, the marker and the over latch exactly as playback
+    // does. Before this change there was nothing much to restore: a decaying
+    // peak left by a bounce was gone in ten blocks and nobody could have seen
+    // it. The latch is new and it never expires, so an export could leave a
+    // strip lit red for the rest of the session.
+    //
+    // That reading would be a statement about a signal the user never heard.
+    // A bounce is fully compensated and unmonitored, which is the right trade
+    // for a file and deliberately not what came out of the speakers, so the
+    // levels inside it are legitimately not the levels of the playback they
+    // came from: an insert can go over in a render that playback never lit.
+    // Lit afterwards, it is indistinguishable from an over that happened while
+    // somebody was listening, which is the exact failure MeterBallistics.h's
+    // first page is about.
+    //
+    // The ballistics also run in rendered time rather than wall clock during a
+    // render, since blockSeconds is the render block's own length: a four
+    // minute bounce finishing in ten seconds advances the meter twenty four
+    // times too fast, so the plateau flickers past in 125 ms. Restoring makes
+    // that unobservable rather than merely undocumented.
+    //
+    // What the file measures is reported by the mix report, which is built for
+    // it and says so with a true peak reading to BS.1770-4. The strip meters
+    // answer for what is being played, and an export is not that.
+    // THE TRANSPORT BAR'S "In" METER IS DELIBERATELY NOT IN HERE, and that is
+    // the one thing to get right about this. inputMeterState is advanced by the
+    // device callback outside the graph lock, because it sits ahead of the
+    // try-lock and ahead of the offlineActive early return, so it is the one
+    // piece of meter state a render shares with a thread that is still running.
+    // A render never writes it: updateMeterPoints touches the per insert
+    // ballistics and nothing else. Saving and restoring it from here would
+    // therefore add a race that does not currently exist, and would clobber a
+    // live input reading with one from before the bounce.
+    const auto savedBallisticsL = meterBallisticsL;
+    const auto savedBallisticsR = meterBallisticsR;
+
+    std::array<float, kNumInserts> savedPeakL {}, savedPeakR {};
+    std::array<float, kNumInserts> savedHoldL {}, savedHoldR {};
+    std::array<bool,  kNumInserts> savedOverL {}, savedOverR {};
+
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        auto& ctl = controls[(size_t) i];
+        savedPeakL[(size_t) i] = ctl.peakL.load();
+        savedPeakR[(size_t) i] = ctl.peakR.load();
+        savedHoldL[(size_t) i] = ctl.holdL.load();
+        savedHoldR[(size_t) i] = ctl.holdR.load();
+        savedOverL[(size_t) i] = ctl.overL.load();
+        savedOverR[(size_t) i] = ctl.overR.load();
+    }
+
     playing.store (true);
     position = fromBeat;
     lastClickIndex = noClickYet;
@@ -4932,6 +4999,26 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
     lastClickIndex = savedLastClickIndex;
     playing.store (savedPlaying);
     playHead.playing = savedPlaying;
+
+    // The meters included, for the reasons written where these were saved. Both
+    // halves are needed: the ballistics state because a live block would
+    // otherwise carry on falling from whatever the render left, and the
+    // published readings because nothing republishes them while the transport
+    // is stopped, so a bounce made with the device closed would leave the
+    // render's figures on screen indefinitely.
+    meterBallisticsL = savedBallisticsL;
+    meterBallisticsR = savedBallisticsR;
+
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        auto& ctl = controls[(size_t) i];
+        ctl.peakL.store (savedPeakL[(size_t) i]);
+        ctl.peakR.store (savedPeakR[(size_t) i]);
+        ctl.holdL.store (savedHoldL[(size_t) i]);
+        ctl.holdR.store (savedHoldR[(size_t) i]);
+        ctl.overL.store (savedOverL[(size_t) i]);
+        ctl.overR.store (savedOverR[(size_t) i]);
+    }
 
     offlineActive.store (false);
     return ok;

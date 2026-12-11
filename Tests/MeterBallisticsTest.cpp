@@ -112,6 +112,19 @@ static void require (bool condition, const std::string& what)
         fail (what);
 }
 
+// std::to_string gives six decimals and nothing else, which is useless for the
+// quantities here: a countdown that drifts by a nanosecond a block and a
+// denormal marker both print as 0.000000, so a failure message would say the
+// two sides were equal while the check that printed it had just found them
+// unequal. That is the shape of mistake this whole file is about, in the
+// reporting rather than in the code.
+static std::string figure (double v)
+{
+    char buf[48];
+    std::snprintf (buf, sizeof (buf), "%.17g", v);
+    return buf;
+}
+
 // ---- the sweeps ------------------------------------------------------------
 
 // Every buffer size the studio can be run at, plus a prime between each pair of
@@ -1922,6 +1935,26 @@ static void checkGeneratedConfigurations()
                      "the marker fell below the bar: marker " + std::to_string (state.hold)
                      + ", bar " + std::to_string (state.level));
 
+            // AND THE MARKER NEVER HOLDS A LEVEL THE BAR HAS CALLED SILENCE,
+            // which is the one claim in the header this file was not asking
+            // for. The floor is applied to the incoming peak so that the bar
+            // and the marker cannot disagree about what silence is, and an
+            // audit proved the gap by reverting that line and running this
+            // whole file, with the sanitizers on, to a clean exit.
+            //
+            // It passed because the only invariant that could have seen it is
+            // the one above: with the floor gone, a sub floor denormal arms
+            // the marker while the bar is floored to zero, and a denormal is
+            // comfortably >= 0.0f. Shape 3 below generates exactly that input
+            // on both sides of the floor and nothing was reading the result.
+            //
+            // A true invariant and not a restatement of the formula: on
+            // correct code the marker is only ever assigned the incoming peak
+            // or the bar, and both of those have been through the floor.
+            require (state.hold == 0.0f || state.hold >= MB::silenceFloor,
+                     "the marker holds a level the bar has already called silence: marker "
+                     + figure (state.hold));
+
             require (state.holdRemaining >= 0.0
                      && state.holdRemaining <= std::max (0.0, config.holdSeconds) + 1.0e-12,
                      "the hold countdown left its own range");
@@ -1979,6 +2012,72 @@ static void checkGeneratedConfigurations()
 // changing one has to come here and change the citation too, which is the only
 // place the reasoning and the number sit together.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+/** A BLOCK OF NO TIME, OR OF NEGATIVE TIME, MOVES NOTHING FORWARD.
+
+    fallPerBlock's own comment presents a non positive block length as a
+    supported input, because that is the device not being open yet or a block
+    of no samples, and holding the reading still is the only answer to it that
+    is not an invention. The countdown has to agree: it used to subtract the
+    length raw, so a negative one lengthened the hold without bound while the
+    bar it marks stood still, and an audit pointed out that the comment was
+    inviting precisely the input the code did not handle.
+
+    The property is the one the engine relies on at a closed device. Nothing
+    about the state may move: not the bar, not the marker, and not the
+    countdown. A hold that grows is the failure, and it grows silently, since
+    a longer plateau looks exactly like a correct plateau. */
+static void checkABlockOfNoTime()
+{
+    int cases = 0;
+
+    for (double length : { 0.0, -0.0, -1.0e-9, -1.0 / 48000.0, -3.0, -1.0e6 })
+    {
+        for (int r = 0; r < numFallRates; ++r)
+        {
+            MB::Config config;
+            config.fallDbPerSecond = fallRates[r];
+
+            // Armed partway through a hold, which is the state with something
+            // in every field for a block of no time to be able to damage.
+            MB::State state;
+            MB::advance (state, 0.5f, 1024.0 / 48000.0, config);
+            MB::advance (state, 0.25f, 1024.0 / 48000.0, config);
+
+            const MB::State before = state;
+
+            require (before.holdRemaining > 0.0 && before.hold > 0.0f && before.level > 0.0f,
+                     "the fixture did not arm, so this check would prove nothing");
+
+            for (int n = 0; n < 64; ++n)
+                MB::advance (state, 0.0f, length, config);
+
+            require (state.level == before.level,
+                     "a block of no time moved the bar");
+            require (state.hold == before.hold,
+                     "a block of no time moved the marker");
+            // The difference rather than the two values, because the fault
+            // this catches moves the countdown by a nanosecond a block and
+            // std::to_string would print both sides as the same six decimals.
+            require (state.holdRemaining == before.holdRemaining,
+                     "a block of no time moved the hold countdown by "
+                     + figure (state.holdRemaining - before.holdRemaining)
+                     + " seconds over 64 blocks");
+
+            // The one that was actually wrong: sixty four blocks of negative
+            // time must not have bought the plateau more time than the
+            // configuration gives it.
+            require (state.holdRemaining <= std::max (0.0, config.holdSeconds),
+                     "a block of negative time lengthened the hold past its own setting");
+
+            ++cases;
+        }
+    }
+
+    std::printf ("  %d cases: a block of zero or negative length moves the bar, the marker"
+                 " and the countdown by nothing\n", cases);
+}
+
 static void checkTheFiguresAreTheResearchedOnes()
 {
     // Ardour's shipped meter_falloff default, which the header attributes to
@@ -2084,6 +2183,9 @@ int main()
 
     std::printf (" export path parity\n");
     checkExportPathParity();
+
+    std::printf (" a block of no time, and of negative time\n");
+    checkABlockOfNoTime();
 
     std::printf (" generated configurations\n");
     checkGeneratedConfigurations();

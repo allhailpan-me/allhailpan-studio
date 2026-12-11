@@ -1774,6 +1774,21 @@ private:
     // arithmetic. It used to be its own constant factor per block, which is
     // the fault MeterBallistics.h exists to correct, in the one meter a record
     // level is actually set by.
+    //
+    // OWNED BY THE DEVICE CALLBACK ALONE, which is a different discipline from
+    // the per insert state above and has to be said rather than assumed from
+    // the two sitting near each other. It is advanced in
+    // audioDeviceIOCallbackWithContext ahead of both the offlineActive early
+    // return and the try-lock, so no lock protects it and none needs to: the
+    // only other writer is audioDeviceAboutToStart, and JUCE does not run the
+    // callback across a stop, prepare and start cycle. renderOffline must not
+    // touch it, and deliberately does not: a render drives the per insert
+    // ballistics and leaves this one alone, so there is no thread that writes
+    // it while another is reading it.
+    //
+    // An audit asked for this paragraph, on the grounds that a member a reader
+    // will assume is symmetric with the array above, with no note saying it is
+    // not, is how the next person adds a message thread write to it.
     MeterBallistics::State inputMeterState {};
     std::atomic<bool>   tunerListening { false };
     std::atomic<int>    tunerSource { 0 };     // 0 is "follow the mixer", not "input 1"
