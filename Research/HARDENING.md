@@ -7,6 +7,358 @@ Newest first.
 
 ---
 
+## 2026-12-10: the copying between the audio thread and the take file
+
+### What is being looked at
+
+`Source/Recorder.h`: the ring buffer the device callback writes a capture into,
+the background thread that moves it into memory, the split of one continuous
+capture into loop passes, and `writeWavFile`, which is the only code in the
+studio that turns a finished take into bytes on disk. `MainComponent.cpp` line
+1065 calls it once per pass of every audio recording this studio makes.
+
+It had no test of any kind and did not appear anywhere in this log. Last night
+hardened `RecordAlign.h`, the arithmetic that decides where a take belongs;
+this is the copying either side of that decision, and the header's own comment
+claimed the division between them: "What is left here is the buffer copying,
+which fails loudly." That claim is what was doubted, and it was false. Four of
+the six faults below are silent.
+
+Picked under CLAUDE.md's first heading, with the standing exception five
+previous nights have recorded: `Fx/Unit.h` is still the only JUCE free header
+in `Source` with no test, nothing in the tree includes it, and `Fx/Plugin.h`
+still does not exist, so a fault in it would have no consequence today.
+`Source/Recorder.h` was the next target and nothing had looked at it.
+
+### Six faults, all of them in the shipped file
+
+Every one is reproduced as a one line mutation in
+`Research/recorder-mutations.py`, so the test that found it cannot quietly
+stop catching it. The order is by what a musician would lose.
+
+**1. A device restart part way through a take lost audio, uncounted, and moved
+every later loop join.** `prepare()` calls `fifo.setTotalSize`, and
+`AbstractFifo::setTotalSize` calls `reset()`. Nothing looked at `active`.
+`audioDeviceAboutToStart` calls `prepare` on every recorder on every device
+start, and a buffer size change in Preferences > Audio is a device start, so
+this is two clicks away while recording.
+
+The writer thread is `drain(); wait (15);` round a loop, so up to a poll
+period plus a block sits in the ring at any instant: 1232 frames at 48 kHz
+with a 512 buffer, about 26 ms. All of it discarded, and `dropped` untouched,
+so `finishAudioRecording`'s "N samples dropped" never fired.
+
+The lost audio is the smaller half. `push` stamps a wrap at `base +` the
+accepted count and `end()` slices against what arrived, and those two agree
+only while every accepted frame is drained. After the reset `framesPushed` ran
+permanently ahead of `total`, so **every** loop join recorded afterwards was
+placed about 26 ms late: each pass boundary cut that far into the following
+performance, and the join landed mid note. The comp is the performance.
+
+`prepare` now drains before it resizes. Safe where it is: the comment at
+`AudioEngine.cpp:1670` already relies on JUCE stopping the device callback
+around a restart, so nothing is pushing while it runs.
+
+**2. `writeWavFile` reported success for a file it had not finished writing.**
+Not one `out.write` return value was checked, and the verdict was
+`out.getStatus().wasOk()` alone. `FileOutputStream::write` returns false for a
+**short** write and leaves `status` ok. Read from the real 9.0.3 source rather
+than assumed:
+
+```
+auto bytesWritten = writeInternal (src, numBytes);
+if (bytesWritten < 0) return false;
+currentPosition += (int64) bytesWritten;
+return bytesWritten == (ssize_t) numBytes;      // status untouched
+```
+
+`juce_FileOutputStream.cpp:114-120`, with `juce_SharedCode_posix.h` setting
+`status` only when `::write` returns -1. So on Linux and macOS a disk that
+filled up half way through a take reported a saved take: `anyToDisk` set,
+`unsaved` at zero, the status bar saying where it went. And the session still
+sounded perfect, because `cache.adopt` keeps the float audio in memory, so the
+loss only appeared when the project was reopened. Windows differs, because
+`WriteFile` returning FALSE does set the status, which is the worst kind of
+platform difference: it is the two platforms where it is silent.
+
+Every write is checked now, and the status as well, because they see different
+failures. A failure at the final `flush()` sets the status and returns nothing
+to anybody, since `flush` is void.
+
+**3. A take past about two hours overflowed a signed int working out its own
+size.** `dataSize = frames * channels * bytes` and `writeInt (36 + dataSize)`
+were both `int`. At 48 kHz stereo 24 bit that overflows at 357913936 frames,
+which is **2 h 04 min 16.5 s**, and signed overflow is undefined behaviour
+rather than a wrong answer. In a release build the RIFF size field became
+negative and `(size_t) dataSize` asked `MemoryBlock` for about 1.8e19 bytes.
+A two hour rehearsal capture is not an absurd thing for a band to do.
+
+The arithmetic is 64 bit now and the length is refused before anything is
+written. The refusal is its own function, `wavCanDescribe`, for a reason worth
+keeping: it is the one decision in the file no test will ever reach by writing
+a file, because the boundary is 4 GB of samples. Apart, the boundary can be
+asked where it is, which is how the two ways of being wrong are told apart.
+Too low refuses a capture the format holds perfectly well; too high is a
+negative size in a file that looks finished. The test binary searches it and
+reports 715827876 frames of stereo, 4.1425 hours at 48 kHz, so the figure the
+comment quotes is reproducible rather than remembered.
+
+**4. A take folder could be built with one more take than a project can
+store.** `maxPasses` was 512 **wraps**, and a capture with n wraps is cut into
+n + 1 passes, so 513. `CompModel.h:87` sets `kMaxCompTakes = 512` and
+`ProjectIO.cpp:1488` stops loading there; `Project::addTakeFolder` does not
+clamp. So loop recording a two bar loop at 120 bpm for 34 minutes built a
+folder of 513 takes that comped fine, and the next time the project was opened
+the 513th was gone and the comp span that pointed at it resolved, through
+`CompModel.h:147`, to take 512: the last stretch of the comp playing a
+different performance than it did before the save, and the one that had been
+chosen no longer existing. The cap is now `kMaxCompTakes - 1`.
+
+**5. A block that could not be read was skipped in silence.** `push` returned
+early on a null left channel without counting anything. CLAUDE.md states the
+rule it breaks: "A recorder that cannot read its input for a block is padded
+with silence, not skipped. Skipping shortens the take and shifts everything
+after it earlier against the arrangement with nothing to say so." The engine
+honours that where it can, at `AudioEngine.cpp:2082-2089`, and the null is
+still reachable: the input tap checks its resolved indices against the
+device's channel count but never the pointer, while the tuner tap reading the
+same array two hundred lines earlier does check it
+(`AudioEngine.cpp:1863`). One of those two is wrong. The block is counted in
+`dropped` now, which is the only report there is.
+
+**6. A file that could not be removed was appended to.** `file.deleteFile()`'s
+result was ignored, and JUCE's `openHandle` opens an **existing** file
+`O_RDWR` and seeks to `SEEK_END` (`juce_SharedCode_posix.h:487-506`). So a
+take written where a read only file, or one held open by another application,
+already sat was appended to it, under a header describing a fraction of the
+result, and reported as written. Refused now.
+
+Two smaller changes came with these. The file is written a few thousand frames
+at a time rather than built into one `MemoryBlock` first, so a long take needs
+no second copy of itself in memory and a failed allocation cannot throw
+`std::bad_alloc` past a function whose caller is reading a `bool`. And a data
+chunk of odd length gets the pad byte RIFF requires of every chunk, which no
+take reaches, since a take always has two channels and so an even chunk, but
+which any mono buffer handed to this function would have needed.
+
+### Three comments corrected
+
+- The file's own claim that the copying left in it "fails loudly". Four of the
+  six above were silent, which is the opposite.
+- `passCount()`, documented as "one less than the number of takes it will
+  produce". It is an upper bound: a pass with nothing audible in it is dropped
+  when the capture is split, and the count saturates at `maxPasses`.
+- `end()`'s comment that the shorter of the two channel buffers is what the
+  slicing is "allowed to read: one of these is indexed with a number the audio
+  thread supplied". Neither is. Both are indexed with the same `firstFrame`
+  from `RecordAlign::passes`, and `total` is already the minimum of the two.
+  The comment made a belt and braces bound sound load bearing, which is the
+  wrong way round for whoever touches it next.
+
+### Mutation testing: 67 breakages, 64 caught, 3 proven no-ops
+
+Compiled with the sanitizers, exactly the flags `Tests/run.sh` uses. The
+harness is `Research/recorder-mutations.py` and it refuses a mutation whose
+anchor text no longer appears exactly once, which is the guard #109's harness
+had to learn the hard way.
+
+Six of the sixty-seven are not inventions. They are the six faults above,
+reproduced as one line edits so the test that found each one cannot quietly
+stop catching it.
+
+The first run caught 57 of 64 and the seven survivors were worth more than the
+fifty-seven catches, because four of them were gaps:
+
+- **A loop join inside a block the ring could not take whole.** Two separate
+  mutations, the ledger counting the frames offered rather than the frames
+  accepted, and the wrap offset left unclamped, both moved the join past the
+  end of the capture. `RecordAlign` then clamps it to the end, which does not
+  crash and does not error: it loses the boundary, and two performances arrive
+  in one pass. The test asked for an overrun and asked for a join, and never
+  for both at once.
+- **`begin()` called twice with no `end()` between**, which is a public entry
+  point. The first capture can be waiting in either of two places, drained
+  into memory or still in the ring, and `begin()` has a different line for
+  each. Asking only one of the two cases let either line cover for the other,
+  so removing either one on its own survived.
+- **The header's channel count** was only ever read by the stereo check, so
+  writing a hard two in its place survived a loop that runs over mono as well.
+- **A stream that fails when it is flushed** rather than when it is written is
+  the one failure the per write checks cannot see, because `flush` returns
+  void and the small writes of the header sit in the buffer until then. That
+  is the half of the verdict the status is there for, and nothing asked it.
+
+Seven more mutations were added for the ground those fixes opened up, and the
+last of the seven original survivors was answered by deleting the arithmetic
+it covered rather than by testing it twice, which is the entry below.
+
+### The four survivors, with a judgement on each
+
+**Two are proven no-ops rather than argued ones.**
+
+`push`'s `active` check, removed: covered for by `begin()`, which resets every
+piece of state a push touches, so a push arriving while nothing is recording
+leaves nothing behind that the next take can see. What the check is really for
+is the audio thread not touching the ring while the message thread resizes it
+in `prepare()`, and that is a race rather than a value, so no single threaded
+test can tell it from its absence. Left uncovered deliberately.
+
+The release of the two capture buffers at the end of `end()`, removed:
+`begin()` clears them as well, and that clear is the one under test. The proof
+is in the other direction rather than in the argument: the two mutations that
+remove `begin()`'s clear are both caught, and the one that removes `end()`'s
+is not, which places the correctness in `begin()` and leaves `end()`'s as what
+it really is, handing the memory back early. A take is 8 bytes a frame across
+those two vectors, so without it an hour of stereo sits in the recorder until
+the next take starts.
+
+**One is a redundancy this night created.** The early return for a stream that
+would not open is now covered by the per write checks, because JUCE's `write`
+refuses outright on a closed stream, so the verdict is false either way. It
+was load bearing until tonight, when the verdict was the status alone. Kept,
+because refusing where the reason is known beats discovering it forty four
+writes later.
+
+**One was a gap, and the answer was to delete the arithmetic rather than test
+it twice.** The 64 bit cast in the writer's own size calculation survived,
+because `wavSizes` refuses anything past 4 GB and the lengths where a 32 bit
+multiply goes wrong while that check still passes are between two and four
+hours: 2 to 4 GB of samples, which no test reaches by writing a file. So the
+cast was doing real work that nothing could see. The sizes are wanted twice,
+once to decide whether the file is possible and once to write it down, and two
+expressions that have to agree is one of them being wrong later. There is one
+function and one multiplication now, and it is the one the boundary check
+already asks. Three mutations took its place and all three are caught.
+
+### Found in the wiring around it, and not touched here
+
+These are in `AudioEngine.cpp` and `MainComponent.cpp`, which open pull
+requests change, so they are recorded rather than fixed. An auditor who had
+not written any of it found them; each one was then read against the real JUCE
+source or the surrounding code rather than taken on the report.
+
+**The instrument recorder captures only the first output pair of a multi
+output instrument, while the mix folds all of them.** The tap at
+`AudioEngine.cpp:2283-2289` is channels 0 and 1 of the channel buffer, and
+`mixChannelOutput` at `:3946-3951` folds every output to stereo when
+`sumOutputs` is set, which `:1344` sets for every instrument with more than
+one bus. So with an eight output drum plugin armed on Rec: Instrument, what
+plays is eight outputs folded and what lands in the take folder is outputs 1
+and 2. If the kit has the kick on 1/2, the take is the kick alone. This is the
+playback-does-not-match-the-recorded-path shape CLAUDE.md warns about, in the
+one place in the studio where a bounce is made by recording rather than by
+`renderOffline`.
+
+**The outer guard on the input tap defeats the padding the inner one
+honours.** `AudioEngine.cpp:2060` requires `numInputChannels > 0 &&
+inputChannelData != nullptr` for the whole loop, so switching mid take to a
+device with no inputs means the per recorder silence padding twenty lines
+below it never runs at all and the take simply stops where the device changed.
+The padding rule was written for exactly this and the guard above it skips the
+whole block. Same shape: the `numSamples <= (int) silence.size()` guard in
+front of both padding paths (`:2086`, `:2381`) gives up rather than padding.
+With `dropped` now counting a skipped block, the second of those is at least
+reported; the first is not, because it never reaches the recorder at all.
+
+**The instrument take is hard clipped into the file and nothing says so.** The
+instrument recorder taps the plugin's output before `mixChannelOutput` and
+before any fader, so a synth peaking above full scale is clipped to 1.0 in the
+24 bit file while `cache.adopt` keeps the unclipped float buffer the session
+plays from. It sounds clean all session, and the same clip is distorted after
+a save and a reopen. The clipping itself is right for a 24 bit file; what is
+missing is any report of it.
+
+**Take filenames are not made unique.** `MainComponent.cpp:1012-1013` builds
+`<insert name> take <stamp>` with one second resolution, and every armed
+insert's takes are written in the same `stopAudioRecording` turn, so the
+stamps are identical and uniqueness rests on the insert names differing.
+`MixerComponent.h:1283` enforces non empty and a length cap, not uniqueness.
+Two inserts both named "Vox" for a double tracked part, both armed, gives one
+file: the second call deletes the first's and both playlist clips point at it.
+Both takes sound right in the session, because each float buffer is held
+separately, and after a reopen both tracks play the second performance.
+`juce::File::getNonexistentChildFile` is the standard way out and is not used.
+
+Two smaller ones. The tuner tap at `AudioEngine.cpp:1863` null checks the
+input channel pointer and the recorder tap at `:2076-2078` does not, reading
+the same array: one of those two is wrong, and the asymmetry is how the next
+person decides the check does not matter. And the comment at `:1678` says
+seventeen rings of four seconds is "a few tens of megabytes", which is true at
+44.1 and 48 kHz and is 104 MB at 192 kHz, which the studio offers.
+
+### Checked and found sound, so nobody spends another night on it
+
+- **Nothing can make `end()` index the capture out of bounds.** Proven rather
+  than reasoned, by an auditor driving `RecordAlign::passes` over 400000
+  randomised captures with the full shape `push` can produce, including wrap
+  frames deliberately placed past the end, out of order wrap lists, offsets
+  swept over plus and minus 50000 and a zero tempo, performing the exact copy
+  `end()` performs, under both sanitizers: 800242 passes emitted, 118262
+  iterations carrying a wrap past the end, zero diagnostics. Last night's
+  hardening of `RecordAlign.h` is what makes that safe, and its clamp is doing
+  real work rather than being defensive.
+- **The inputs `end()` hands `RecordAlign` are all in range**: the offset is
+  bounded by `AudioDefaults::maxLatencySamples` or zero, the wrap count by
+  `maxPasses` by construction, wrap frames are non negative, and `startBeat`
+  cannot still be -1 when anything arrived.
+- **A mono source is centred.** `InputSource::resolve` returns the same
+  channel twice for a mono choice, the call site turns that into a null right
+  pointer, and `push` duplicates left into both. Now also a check.
+- **`push` is clean for the audio thread**: no allocation, no lock, no logging,
+  a fixed size wrap list, and the fifo's "at most one fewer than the buffer"
+  property respected by construction.
+- **The pre-roll really is performance from before the record point**, which is
+  worth having checked rather than assumed: capture frame f was played at
+  `punch + (f - offset)`, so the first `offset` frames were played before the
+  punch even though the tap only opens at it.
+- **The 24 bit packing and every header field are right**, verified
+  numerically rather than read: a round trip over all 16777215 codes with zero
+  error, and the endpoints, interleave and byte order each checked against the
+  specification's own layout.
+- **The instrument recorder's silence fallback is correct**, including the
+  cases that look like they would catch it out: a channel with no plugin has a
+  zero size buffer, so the tap is skipped and the pad runs, and `channelsFor`
+  is `max({2, ...})` so a mono out plugin cannot produce a one channel tap.
+
+### Left for another night, with the reasoning rather than the intention
+
+**`begin()` immediately after `end()` with a push still in flight.** `end()`
+does not stop the audio callback, so a `push` that has passed `active.load()`
+can still be running, and its `ScopedWrite` destructor publishes its frames
+after the wrap bookkeeping. If `begin()` runs in between, it resets the fifo
+under `dataLock`, which `push` does not take, and the in flight
+`finishedWrite` then claims frames written at the old ring position: the new
+take opens with a chunk of the previous one. It needs a stop and a restart
+inside one audio block, which a human cannot do from the transport button, so
+it is a hole rather than a bug today. Fixing it properly wants a generation
+counter that `push` checks, which is a change to the audio thread's own path
+and wants an audit of its own rather than the tail of a night.
+
+**`prepare()` reallocates the ring that `push` writes into.** It takes
+`dataLock`, which `push` does not, so the only thing standing in front of a
+use after free on the audio thread is JUCE stopping the device callback around
+a restart, which `AudioEngine.cpp:1670` relies on explicitly. It holds, and it
+is not a property `Recorder` enforces or writes down, and the comment that
+looks like it is about this ("Message thread only ... so the audio thread
+never touches either") is about the capture offset instead.
+
+**A take is still built in memory three times over.** At the moment the file
+is written there are `takeL` and `takeR` at 8 bytes a frame, the `Take::audio`
+copy `end()` made at 8, and, before tonight, the whole file at 6. The file is
+streamed now, which takes it to 16 bytes a frame, but a 40 minute stereo take
+still wants 1.8 GB live. Worth doing something about, and it is a change to
+who owns the capture rather than to the copying.
+
+### Verification
+
+`./Tests/run.sh` on this branch: every test program passes, including the new
+one. `Research/recorder-mutations.py` reports 67 mutations, 64 caught by the
+test, 0 that would not compile, 3 survivors, all three expected and recorded
+above with their reasons, and 0 stale anchors.
+
+
+---
+
 ## 2026-12-09: where a take lands, and the passes a loop recording is cut into
 
 ### What is being looked at
