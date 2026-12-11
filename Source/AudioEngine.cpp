@@ -1744,6 +1744,36 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     loudness.prepare (sampleRate);
     corrLR = corrLL = corrRR = 0.0;
 
+    // THE METERS START FROM NOTHING ON A DEVICE OPENING, which the loudness
+    // meter two lines up has always done and which the strip meters now need
+    // for the same reason plus one of their own.
+    //
+    // The ballistics themselves survive a restart correctly, because the fall
+    // and the hold are both counted in seconds: that is the whole point of the
+    // change and it works. What does not survive is the meaning of the
+    // readings. A buffer size changed in Preferences closes and reopens the
+    // device, and without this the first block after it resumes the old bar
+    // and falls from it over up to four and a half seconds, keeps the old
+    // marker, and keeps the old over latched with nothing to say which session
+    // it came from. The latch is the one that matters: it never expires, so
+    // left here it would be permanent.
+    //
+    // Published as well as cleared, so a strip that is not reached by any
+    // position this block does not keep showing the old figure.
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        MeterBallistics::clear (meterBallisticsL[(size_t) i]);
+        MeterBallistics::clear (meterBallisticsR[(size_t) i]);
+
+        auto& ctl = controls[(size_t) i];
+        ctl.peakL.store (0.0f); ctl.peakR.store (0.0f);
+        ctl.holdL.store (0.0f); ctl.holdR.store (0.0f);
+        ctl.overL.store (false); ctl.overR.store (false);
+    }
+
+    MeterBallistics::clear (inputMeterState);
+    inputLevel.store (0.0f);
+
     // Plugins report their latency only once prepared, and the block size just
     // changed, so the delay lines are sized and set here.
     updateLatency();
@@ -1834,7 +1864,28 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                     inPeak = std::max (inPeak, std::abs (in[s]));
     }
 
-    inputLevel.store (std::max (inPeak, inputLevel.load() * 0.85f));
+    // THE SAME BALLISTICS AS A STRIP METER, which this did not have and which
+    // is the whole reason the change that introduced MeterBallistics.h is worth
+    // anything here. This line used to be
+    //
+    //     inputLevel.store (std::max (inPeak, inputLevel.load() * 0.85f));
+    //
+    // a constant factor per block, so -1059 dB/s at a 64 sample buffer and
+    // -66 dB/s at 1024: the identical fault the strip meters had, in the one
+    // meter in the studio that is labelled "In" and the one a record level is
+    // actually set by. An audit found it still here after the strips were
+    // fixed, which would have left the transport bar's two meters visibly
+    // disagreeing, "Out" gliding down over four and a half seconds beside an
+    // "In" that snapped off in tens of milliseconds.
+    //
+    // Through the same function the strips use rather than a second copy of the
+    // arithmetic, so there is one fall rate in the studio and not two.
+    MeterBallistics::advance (inputMeterState, inPeak,
+                              (numSamples > 0 && sampleRate > 0.0)
+                                ? (double) numSamples / sampleRate : 0.0,
+                              MeterBallistics::Config{});
+
+    inputLevel.store (inputMeterState.level);
 
     // ---- the tuner's tap ----
     // Only while the tuner is on screen, and only one channel. The left of the
@@ -3203,6 +3254,37 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         meterL  = slot.buffer.getMagnitude (0, 0, numSamples);
         meterR  = slot.buffer.getMagnitude (1, 0, numSamples);
         metered = true;
+
+        // THE OVER SCAN HAPPENS HERE AND NOT AT THE END OF THIS FUNCTION, and
+        // that is the whole reason it is a separate call from publishMeter. An
+        // over is a statement about individual samples, so it has to be asked
+        // of the buffer at the instant the meter reads it: by the end of this
+        // function the fader, the pan and the mute have been multiplied
+        // through, and a pre fader position would then be reporting overs that
+        // only exist after a fader it sits in front of.
+        //
+        // A second pass over the block rather than one fused with the
+        // magnitude above. getMagnitude is JUCE's own loop and the rule is in
+        // MeterBallistics.h with no JUCE in it, and keeping them apart is what
+        // lets the rule be tested at all.
+        //
+        // What it costs, stated against the branch this function usually
+        // takes rather than the expensive one. An earlier version of this
+        // comment set the scan beside "the per sample gain chord this same
+        // function multiplies through", and an audit pointed out that two
+        // hundred lines below, the settled path says a steady mix is one
+        // constant multiply per channel and that this is "the common case by a
+        // long way". So on almost every block there is no chord to be lost
+        // beside, and the scan is of the same order as the whole gain stage:
+        // an absolute value, a comparison and a branch per sample per channel,
+        // over memory already in cache from the magnitude. That is still
+        // nothing worth fusing two loops for, and it is nothing measured
+        // against the eight effect slots the same block has just been through,
+        // but it is not free and the comment should not have implied it was.
+        scanMeterOver (index, ctl,
+                       slot.buffer.getReadPointer (0),
+                       slot.buffer.getReadPointer (1),
+                       numSamples);
     };
 
     // THE INPUT STAGE, which is the first thing on the strip and so the first
@@ -3473,7 +3555,7 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     takeReading (MeterTap::Moment::afterStripGains);
 
     if (metered)
-        publishMeter (ctl, meterL, meterR);
+        publishMeter (index, ctl, meterL, meterR, numSamples);
 }
 
 // ---------------------------------------------------------------------------
@@ -3648,16 +3730,109 @@ void AudioEngine::updateClipGateTargets (int numInputChannels) noexcept
                   ? 1.0 : 0.0;
 }
 
-void AudioEngine::publishMeter (InsertControls& ctl, float left, float right) noexcept
+void AudioEngine::publishMeter (int index, InsertControls& ctl,
+                                float left, float right, int numSamples) noexcept
 {
-    // The fall is unchanged from the single tap this replaced, and it is in
-    // one function rather than at each tap so that three positions cannot end
-    // up with three ballistics. It is a decay per block, which means it falls
-    // faster at a smaller buffer size: that is a property of the meter rather
-    // than of this change, it is left exactly as it was found, and it is
-    // written down in Research/BACKLOG.md as the next thing to look at here.
-    ctl.peakL.store (std::max (left,  ctl.peakL.load() * 0.9f));
-    ctl.peakR.store (std::max (right, ctl.peakR.load() * 0.9f));
+    // In one function rather than at each tap, so that three metering
+    // positions cannot end up with three ballistics.
+    //
+    // WHAT CHANGED HERE AND WHY IT WAS WRONG. This used to be two lines:
+    //
+    //     ctl.peakL.store (std::max (left, ctl.peakL.load() * 0.9f));
+    //
+    // A constant factor per block, so the fall rate was a function of the
+    // buffer size: 0.9 per block is -686 dB/s at 64 samples and 48 kHz and
+    // -43 dB/s at 1024, sixteen times the rate for the same instrument,
+    // decided by a control in the audio preferences that has nothing to do
+    // with metering. Tracking is done at a small buffer and mixing at a large
+    // one, so both were met in ordinary use. The rate is now in decibels per
+    // second and the block reaches it only through its own length in seconds,
+    // which is the unit Reaper's guide and Ardour's constants both publish.
+    // MeterBallistics.h has the sources and the figures.
+    //
+    // The block length comes in as an argument rather than being taken from a
+    // member, because this runs from two places with two different cadences:
+    // the device callback's buffer and renderOffline's render block. A member
+    // would be whichever of those wrote it last, which is the shape of fault
+    // the engine has already shipped once in this exact corner.
+    const double blockSeconds = (numSamples > 0 && sampleRate > 0.0)
+                                  ? (double) numSamples / sampleRate
+                                  : 0.0;
+
+    auto& stateL = meterBallisticsL[(size_t) index];
+    auto& stateR = meterBallisticsR[(size_t) index];
+
+    // Default configured: none of the four figures is a preference yet, which
+    // MeterBallistics.h records as a decision with the reasoning.
+    const MeterBallistics::Config config {};
+
+    MeterBallistics::advance (stateL, left,  blockSeconds, config);
+    MeterBallistics::advance (stateR, right, blockSeconds, config);
+
+    ctl.peakL.store (stateL.level);
+    ctl.peakR.store (stateR.level);
+    ctl.holdL.store (stateL.hold);
+    ctl.holdR.store (stateR.hold);
+
+    // The latch is published from the same state the scan writes, so an over
+    // reaches the interface in the same block it happened in rather than
+    // waiting for the next one.
+    ctl.overL.store (stateL.over);
+    ctl.overR.store (stateR.over);
+}
+
+void AudioEngine::scanMeterOver (int index, InsertControls& ctl,
+                                 const float* left, const float* right, int numSamples) noexcept
+{
+    auto& stateL = meterBallisticsL[(size_t) index];
+    auto& stateR = meterBallisticsR[(size_t) index];
+
+    const MeterBallistics::Config config {};
+
+    MeterBallistics::scanForOver (stateL, left,  numSamples, config);
+    MeterBallistics::scanForOver (stateR, right, numSamples, config);
+
+    // Published here as well as in publishMeter, and an audit established that
+    // at present this store reaches nothing publishMeter would not have
+    // reached microseconds later in the same block. Both call sites are
+    // followed unconditionally by publishMeter: in updateMeterPoints the scan
+    // is inside `if (l != nullptr)` and the publish is the next statement
+    // outside it, and in processInsert the scan runs only from takeReading,
+    // which is the only thing that sets `metered`, with `if (metered)
+    // publishMeter` as the function's last statement and no return in between.
+    //
+    // Kept rather than deleted, and the reason is honest about that: the rule
+    // is that whoever writes the latch publishes it, so a future position that
+    // scans without going on to publish cannot leave an over invisible. The
+    // earlier version of this comment claimed an ordering the input position
+    // depended on, which is not a reason, and the declaration in the header
+    // already states the real one.
+    //
+    // Safe to store twice because the latch is monotonic until something
+    // clears it, so neither call can undo the other.
+    ctl.overL.store (stateL.over);
+    ctl.overR.store (stateR.over);
+}
+
+void AudioEngine::clearInsertMeter (int index) noexcept
+{
+    if (index < 0 || index >= kNumInserts)
+        return;
+
+    // The flag only. The state it clears belongs to the audio thread, which
+    // consumes this at the top of the next block: see the declaration, and
+    // InsertControls::meterClearRequested for why the message thread must not
+    // write that state itself.
+    controls[(size_t) index].meterClearRequested.store (true);
+}
+
+void AudioEngine::clearAllInsertMeters() noexcept
+{
+    // Insert 0 included, and deliberately: the master is the strip whose overs
+    // are the ones that reach the file, so a "clear everything" that left it
+    // lit would clear every meter except the one worth looking at.
+    for (int i = 0; i < kNumInserts; ++i)
+        clearInsertMeter (i);
 }
 
 void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
@@ -3680,6 +3855,45 @@ void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
     // behaviour that holds by accident, which is how the faults in this file
     // usually start.
     const bool rendering = offlineActive.load();
+
+    // THE CLEARS, CONSUMED BEFORE ANY SCAN OR ANY PUBLISH IN THIS BLOCK, and
+    // in one loop of their own rather than beside the work, which is the only
+    // arrangement that makes the gesture mean one thing.
+    //
+    // The two readings of a meter are taken in two different places: the
+    // input position scans the device's own channels in this function, and the
+    // other two scan an insert's buffer in processInsert, which runs after
+    // this. So a clear consumed next to either one would be consumed after the
+    // other had already scanned, and an over that arrived in the same block as
+    // the click would survive on one position and not on the other. Up here it
+    // is ahead of both, so a click clears what was on the meter when it was
+    // clicked and this block is then metered from nothing.
+    //
+    // A signal that is still over re-lights the indicator immediately, which
+    // is the right answer and is what Pro Tools does: the latch says the
+    // signal is over now, not that somebody has not acknowledged it yet.
+    //
+    // Over every insert including 0, because the master takes no input and so
+    // never enters the loop below.
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        if (controls[(size_t) i].meterClearRequested.exchange (false))
+        {
+            MeterBallistics::clear (meterBallisticsL[(size_t) i]);
+            MeterBallistics::clear (meterBallisticsR[(size_t) i]);
+
+            // Published at once rather than left to the next publishMeter, so
+            // a click on a silent strip clears the display instead of leaving
+            // the old reading on it until something plays. An insert whose
+            // chosen position is not reached this block, which is every strip
+            // not metering its input in this function, would otherwise not be
+            // published here at all.
+            auto& ctl = controls[(size_t) i];
+            ctl.peakL.store (0.0f); ctl.peakR.store (0.0f);
+            ctl.holdL.store (0.0f); ctl.holdR.store (0.0f);
+            ctl.overL.store (false); ctl.overR.store (false);
+        }
+    }
 
     // The master, written rather than left to the loop bound below, because
     // this array is read by index and an entry nothing ever writes is an entry
@@ -3763,15 +3977,38 @@ void AudioEngine::updateMeterPoints (const float* const* inputChannelData,
                 if (r == nullptr) r = l;
 
                 if (l != nullptr)
+                {
                     for (int n = 0; n < numSamples; ++n)
                     {
                         left  = std::max (left,  std::abs (l[n]));
                         right = std::max (right, std::abs (r[n]));
                     }
+
+                    // THE READING THAT ANSWERS FOR WHAT AN INPUT RECORDER
+                    // WRITES, and for that recorder only: the instrument one
+                    // taps a channel's output inside the mixer and no position
+                    // meters it, so no over indication exists for it. See
+                    // MeterBallistics.h, which carries the whole limit, and
+                    // MeterTap.h, which carries the gap it comes from.
+                    //
+                    // An over seen
+                    // at either of the other two positions is an over on the
+                    // strip, with the trim, the effects and possibly the fader
+                    // in front of it; the recorders are upstream of all of
+                    // those. So this is the position whose latch means the
+                    // take itself went over, and on an armed strip it is the
+                    // position MeterTap::resolve has already selected.
+                    //
+                    // A mono pick has resolved both sides to the same channel
+                    // above, so both latches see the same samples, which is
+                    // right: a mono source is the same signal in both halves
+                    // of the buffer.
+                    scanMeterOver (i, ctl, l, r, numSamples);
+                }
             }
         }
 
-        publishMeter (ctl, left, right);
+        publishMeter (i, ctl, left, right, numSamples);
     }
 }
 
@@ -4527,6 +4764,60 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
     const bool   savedPlaying  = playing.load();
     const auto   savedLastClickIndex = lastClickIndex;
 
+    // AND THE METERS, WHICH THE EPILOGUE'S PROMISE HAS TO COVER TOO.
+    //
+    // A render drives processInsert and updateMeterPoints for every insert, so
+    // it writes the bar, the marker and the over latch exactly as playback
+    // does. Before this change there was nothing much to restore: a decaying
+    // peak left by a bounce was gone in ten blocks and nobody could have seen
+    // it. The latch is new and it never expires, so an export could leave a
+    // strip lit red for the rest of the session.
+    //
+    // That reading would be a statement about a signal the user never heard.
+    // A bounce is fully compensated and unmonitored, which is the right trade
+    // for a file and deliberately not what came out of the speakers, so the
+    // levels inside it are legitimately not the levels of the playback they
+    // came from: an insert can go over in a render that playback never lit.
+    // Lit afterwards, it is indistinguishable from an over that happened while
+    // somebody was listening, which is the exact failure MeterBallistics.h's
+    // first page is about.
+    //
+    // The ballistics also run in rendered time rather than wall clock during a
+    // render, since blockSeconds is the render block's own length: a four
+    // minute bounce finishing in ten seconds advances the meter twenty four
+    // times too fast, so the plateau flickers past in 125 ms. Restoring makes
+    // that unobservable rather than merely undocumented.
+    //
+    // What the file measures is reported by the mix report, which is built for
+    // it and says so with a true peak reading to BS.1770-4. The strip meters
+    // answer for what is being played, and an export is not that.
+    // THE TRANSPORT BAR'S "In" METER IS DELIBERATELY NOT IN HERE, and that is
+    // the one thing to get right about this. inputMeterState is advanced by the
+    // device callback outside the graph lock, because it sits ahead of the
+    // try-lock and ahead of the offlineActive early return, so it is the one
+    // piece of meter state a render shares with a thread that is still running.
+    // A render never writes it: updateMeterPoints touches the per insert
+    // ballistics and nothing else. Saving and restoring it from here would
+    // therefore add a race that does not currently exist, and would clobber a
+    // live input reading with one from before the bounce.
+    const auto savedBallisticsL = meterBallisticsL;
+    const auto savedBallisticsR = meterBallisticsR;
+
+    std::array<float, kNumInserts> savedPeakL {}, savedPeakR {};
+    std::array<float, kNumInserts> savedHoldL {}, savedHoldR {};
+    std::array<bool,  kNumInserts> savedOverL {}, savedOverR {};
+
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        auto& ctl = controls[(size_t) i];
+        savedPeakL[(size_t) i] = ctl.peakL.load();
+        savedPeakR[(size_t) i] = ctl.peakR.load();
+        savedHoldL[(size_t) i] = ctl.holdL.load();
+        savedHoldR[(size_t) i] = ctl.holdR.load();
+        savedOverL[(size_t) i] = ctl.overL.load();
+        savedOverR[(size_t) i] = ctl.overR.load();
+    }
+
     playing.store (true);
     position = fromBeat;
     lastClickIndex = noClickYet;
@@ -4647,7 +4938,17 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
         // Cheap enough offline to need no second thought: a render is not
         // realtime, and the alternative is a per block flag threaded through
         // for no gain.
-        updateMeterPoints (nullptr, 0, 0);
+        // THE RENDER BLOCK'S OWN LENGTH, not zero, and the difference matters
+        // now that the fall is a rate per second. A block length of zero means
+        // no time has passed, so MeterBallistics::fallPerBlock holds the
+        // reading exactly still, and a strip metering its input would keep
+        // whatever figure the live session last left on it for the whole
+        // bounce: the same symptom the paragraph above describes from when
+        // this was called once instead of per block, arriving by a different
+        // route. The input data is still null, so nothing is scanned and the
+        // reading falls to nothing through the export, which is the honest
+        // answer because nothing is coming in during one.
+        updateMeterPoints (nullptr, 0, n);
 
         for (int slotIndex = 0; slotIndex < kNumChannels; ++slotIndex)
         {
@@ -4698,6 +4999,26 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
     lastClickIndex = savedLastClickIndex;
     playing.store (savedPlaying);
     playHead.playing = savedPlaying;
+
+    // The meters included, for the reasons written where these were saved. Both
+    // halves are needed: the ballistics state because a live block would
+    // otherwise carry on falling from whatever the render left, and the
+    // published readings because nothing republishes them while the transport
+    // is stopped, so a bounce made with the device closed would leave the
+    // render's figures on screen indefinitely.
+    meterBallisticsL = savedBallisticsL;
+    meterBallisticsR = savedBallisticsR;
+
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        auto& ctl = controls[(size_t) i];
+        ctl.peakL.store (savedPeakL[(size_t) i]);
+        ctl.peakR.store (savedPeakR[(size_t) i]);
+        ctl.holdL.store (savedHoldL[(size_t) i]);
+        ctl.holdR.store (savedHoldR[(size_t) i]);
+        ctl.overL.store (savedOverL[(size_t) i]);
+        ctl.overR.store (savedOverR[(size_t) i]);
+    }
 
     offlineActive.store (false);
     return ok;

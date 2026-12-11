@@ -566,6 +566,59 @@ void ProjectIO::resetEngine (AudioEngine& engine)
         for (auto& b : ctl.bypass)
             b.store (false);
     }
+
+    // AND WHAT THE METER IS SHOWING, which is not the same thing as where it
+    // reads and which an audit found missing here.
+    //
+    // The held peak would have healed itself in about thirteen seconds,
+    // because the marker tracks the bar once its hold expires. The over
+    // latch would not have healed at all: nothing sets it false except a
+    // clear, so an over from the project somebody just closed would sit
+    // red on that strip for the whole of the next session, over a signal
+    // that never went anywhere near full scale, saying in the tooltip that
+    // the signal went over. A statement about a session that is no longer
+    // open, with no way to tell it from a true one.
+    //
+    // Exactly the fault CLAUDE.md names twice over: the reset is the one of
+    // the four that survives testing and then leaks between projects, and
+    // the leak is a number that is present, plausible and wrong. The old
+    // meter could not have it, because a decaying peak was gone in ten
+    // blocks; a latch is the price of being able to see an over you were
+    // not watching for, and this is what pays it.
+    //
+    // OUTSIDE THE LOOP ABOVE AND NOT INSIDE IT, which a second audit had to
+    // point out: both of these already cover every insert, so inside the per
+    // insert loop they ran seventeen times each and the inner loop's own
+    // counter shadowed the outer one. Idempotent, so it was never a wrong
+    // answer, which is precisely why it would have stayed.
+    //
+    // Asynchronous, like every other clear of this state: the audio thread
+    // does the clearing between blocks. clearAllInsertMeters covers insert
+    // 0 as well, which the loop above cannot reach.
+    engine.clearAllInsertMeters();
+
+    // And the published readings zeroed from here as well, which is the
+    // one place that is worth doing and is safe to do. Safe because these
+    // are the atomics the interface reads and not the mixing thread's own
+    // state, which is the thing the message thread must never touch. Worth
+    // doing because the request above is only consumed while something is
+    // mixing, and a project opened with no audio device, which is what
+    // happens when the studio starts and the device fails to open, would
+    // otherwise sit there showing the last session's over with nothing
+    // coming to clear it.
+    //
+    // The cost is that if a device is running, it republishes this block's
+    // real figures at the end of the block and the request is consumed at
+    // the top of the next one, so the old reading can appear for a single
+    // block. One block on a project load against a permanent wrong latch
+    // with no device is not a close decision.
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        auto& m = engine.insert (i);
+        m.peakL.store (0.0f); m.peakR.store (0.0f);
+        m.holdL.store (0.0f); m.holdR.store (0.0f);
+        m.overL.store (false); m.overR.store (false);
+    }
 }
 
 // ---------------------------------------------------------------------------

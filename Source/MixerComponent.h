@@ -809,7 +809,33 @@ private:
                            : ", because this strip is recording or armed to: a meter on a "
                              "strip being captured shows what is going to the file. Set to "
                              "the " + juce::String (MeterTap::displayName (chosen)) + ".")
-                    + " Right click the strip to change it.");
+                    // Only off the master, because only off the master is it
+                    // true. Insert 0 has one position and setInsertMeterPoint
+                    // refuses it, so offering the menu there would be a
+                    // control that does nothing. See MeterTap::resolve.
+                    + (index > 0 ? juce::String (" Right click the strip to change it.")
+                                 : juce::String (" The master has only this position: it is what"
+                                                 " every strip is summed into, so there is no"
+                                                 " input on it to read."))
+                    // "Held for three seconds", and not "the loudest level of
+                    // the last three seconds", which is what this said until a
+                    // second audit read it against the code. The marker holds
+                    // for three seconds FROM THE LAST NEW MAXIMUM and then
+                    // snaps to the bar and tracks it down: it is not a rolling
+                    // window. The two part company the moment the hold expires.
+                    // After a single transient at -6 dBFS the rolling reading
+                    // would be silence by 3.1 seconds while the marker reads
+                    // about -47, so the wording over-read by 47 dB about the
+                    // one thing it names. User facing text that says more than
+                    // the code is the same fault as a comment that does, and
+                    // worse, because the user cannot read the code to check it.
+                    + "\n\nThe line across the meter is the loudest level the signal reached, "
+                      "held for three seconds. The red mark at the top means the signal went "
+                      "over full scale, and it stays lit until you clear it. Click the meter "
+                      "to clear this strip, alt click to clear every strip."
+                    + "\n\nNothing has clipped when that mark lights: this mixer works in "
+                      "floating point and has the headroom. It means the signal will clip if "
+                      "it reaches your interface or a 16 or 24 bit export at this level.");
         }
 
         void refresh()
@@ -865,8 +891,13 @@ private:
             // the one chosen. Saying only the live one would look like the
             // choice had been forgotten, and saying only the choice is the
             // thing that makes a meter untrustworthy in the first place.
-            if (index > 0)
-                refreshMeterTooltip();
+            // Including the master, which used to be left out of this, so the
+            // one strip whose overs are the ones that reach the file was the
+            // one strip with no explanation of the mark that says so. An audit
+            // found it when the hold and the over were added to this text: the
+            // gesture worked there all along, since mouseDown has no index
+            // guard, and only the words were missing.
+            refreshMeterTooltip();
 
             mute.setButtonText (ctl.mute.load() ? "muted" : "on");
             mute.setToggleState (! ctl.mute.load(), juce::dontSendNotification);
@@ -1119,7 +1150,11 @@ private:
             // exists for: under Rule::tapeMachine, arming a strip and pressing
             // play moved the live point and left the tooltip naming the old
             // one, which is worse than no tooltip at all.
-            if (index > 0 && owner.engine.getInsertMeterPointInUse (index) != shownMeterPoint)
+            // No index guard here either, for the same reason as in refresh.
+            // On the master this can never fire, because resolve pins insert 0
+            // to the output position, so the master's text is built once in
+            // refresh and then left alone, which is what it should be.
+            if (owner.engine.getInsertMeterPointInUse (index) != shownMeterPoint)
                 refreshMeterTooltip();
 
             repaint (meterArea.expanded (0, 1));
@@ -1136,8 +1171,46 @@ private:
                 showMenu();
                 return;
             }
+
+            // The rename first, which is ordering for a reader rather than
+            // for the code: an audit checked the geometry and the two regions
+            // do not touch. resized() puts the meter column below the name row,
+            // the effect count, the pan knob and the solo and mute rows, so
+            // meterArea starts around y=72 on the master and y=177 on a
+            // channel strip, while the rename wants y < 22. An earlier version
+            // of this comment said the name row's top right corner was also the
+            // top of the meter column and built the ordering on that, which is
+            // not true of this layout. The only thing the order actually
+            // decides is that a double click inside the meter clears it twice,
+            // which is harmless because clearing is idempotent.
             if (e.eventComponent == this && e.getNumberOfClicks() == 2 && e.y < 22)
+            {
                 rename();
+                return;
+            }
+
+            // A CLICK ON THE METER CLEARS IT, which is the one gesture every
+            // reference agrees on: Pro Tools says "Click anywhere on the
+            // meter", and Ardour, Reaper, Logic and Bitwig all do the same.
+            // Alt for every strip at once, which is Pro Tools' and Ardour's
+            // modifier for it as well.
+            //
+            // It clears the held peak and the over together, because there is
+            // one of them here and not Ardour's two: see
+            // AudioEngine::clearInsertMeter for why its shorter clear is a
+            // trap worth not copying.
+            if (e.eventComponent == this && meterArea.contains (e.getPosition()))
+            {
+                if (e.mods.isAltDown())
+                    owner.engine.clearAllInsertMeters();
+                else
+                    owner.engine.clearInsertMeter (index);
+
+                // Not owner.edited(). Clearing a meter changes no project
+                // state and must not mark the project dirty: a meter is an
+                // observation, which is the same rule MeterTap.h states for
+                // the metering point being saved but never undoable.
+            }
         }
 
         void resized() override
@@ -1256,14 +1329,110 @@ private:
 
             g.setColour (Ahp::black);
             g.fillRect (meterArea);
-            auto bar = [&] (juce::Rectangle<int> m, float level)
+
+            // ONE NORMALISATION FOR THE BAR AND FOR THE HELD PEAK, which is
+            // the only reason this is a lambda of its own. A second copy of
+            // this expression would be a second chance for the marker to sit
+            // somewhere other than where the bar's own top is for that level,
+            // and a marker that disagrees with the thing it marks is worse
+            // than no marker: it would read as the meter being wrong.
+            //
+            // -60 dBFS at the floor and +6 at the top, so 66 dB of scale.
+            const auto norm = [] (float level)
             {
-                const float norm = juce::jlimit (0.0f, 1.0f, (juce::Decibels::gainToDecibels (level, -60.0f) + 60.0f) / 66.0f);
-                g.setColour (level >= 1.0f ? Ahp::rec : Ahp::bone.withAlpha (0.85f));
-                g.fillRect (m.withTop (m.getBottom() - (int) (m.getHeight() * norm)));
+                return juce::jlimit (0.0f, 1.0f,
+                                     (juce::Decibels::gainToDecibels (level, -60.0f) + 60.0f) / 66.0f);
             };
-            bar (meterArea.withWidth (meterArea.getWidth() / 2).reduced (1, 0), ctl.peakL.load());
-            bar (meterArea.withLeft (meterArea.getCentreX()).reduced (1, 0), ctl.peakR.load());
+
+            // HOW MANY ROWS OF THE COLUMN A LEVEL FILLS, which is the question
+            // both the bar and the marker have to ask, and asking it in one
+            // place is what finally makes them agree. norm alone was not
+            // enough: it is the same decibels for both, and the truncation to
+            // whole rows afterwards was still written twice.
+            const auto rows = [&] (juce::Rectangle<int> m, float level)
+            {
+                return (int) ((float) m.getHeight() * norm (level));
+            };
+
+            auto bar = [&] (juce::Rectangle<int> m, float level, float hold, bool over)
+            {
+                g.setColour (level >= 1.0f ? Ahp::rec : Ahp::bone.withAlpha (0.85f));
+                g.fillRect (m.withTop (m.getBottom() - rows (m, level)));
+
+                // The held peak as a line across the column, which is what
+                // every reference that draws it draws: Cubase's own words are
+                // "static horizontal lines", and Ardour and Pro Tools both
+                // mark the bar rather than printing a number beside it. There
+                // is no room for a number on a meter this wide.
+                //
+                // GUARDED AGAINST THE SCALE'S OWN FLOOR, NOT AGAINST ZERO, and
+                // an audit measured what the difference costs. The marker sits
+                // on the bar once its hold has expired, by design, so on a
+                // quiet strip it is wherever the bar is. The bar is only forced
+                // to exactly zero at -200 dBFS, while this scale ends at -60,
+                // so a test for `hold > 0` passed everything in between and
+                // drew a bright line in the bottom row with no bar under it:
+                // 10.5 seconds of two dashes along the floor of all seventeen
+                // meters after every single sound, which is the one thing that
+                // would have made the whole feature look broken.
+                //
+                // GUARDED BY THE ROWS THE BAR WOULD FILL, NOT BY THE DECIBELS,
+                // and the difference is one pixel that a second audit had to
+                // find after the first audit fixed the obvious half.
+                //
+                // Guarding on `norm (hold) > 0.0f` asks whether the level is
+                // above the bottom of the scale, which is the right question
+                // in decibels and the wrong one in pixels. A level just above
+                // -60 dBFS normalises to something positive that still
+                // truncates to zero whole rows, and the marker was then drawn
+                // at `m.getBottom()`, which is one past the last row of the
+                // column: a bone coloured dash immediately BELOW the black
+                // meter, outside the rectangle the meter owns.
+                //
+                // The band runs from just above -60.0000 dBFS up to -59.1316
+                // on a channel strip's 76 pixel column, and up to -59.6354 on
+                // the master's 181, and the bar crosses it coming down from
+                // every sound, so every decay painted a dash under each of the
+                // 34 columns for about 65 ms. A block landing in the band, room
+                // noise on a live mic or a reverb tail, armed a full three
+                // second hold there and parked the dash outside the meter for
+                // the whole plateau. On a mixer window short enough to leave
+                // the master 16 pixels of column the band is 4.1 dB wide.
+                //
+                // Asking for the rows closes it from both ends: the marker can
+                // only exist where the bar has at least one row to sit on, and
+                // it is placed by the same expression the bar's top edge is,
+                // so the expiry case really is invisible rather than nearly
+                // invisible. The bar needed no such guard because a height of
+                // zero draws an empty rectangle, which is why this was the
+                // half that survived.
+                if (const int filled = rows (m, hold); filled > 0)
+                {
+                    const int y = std::max (m.getY(), m.getBottom() - filled);
+
+                    g.setColour (Ahp::bone);
+                    g.fillRect (m.getX(), y, m.getWidth(), 1);
+                }
+
+                // The over, latched until the meter is clicked, drawn as the
+                // topmost segment of the column because that is where Pro
+                // Tools puts it: "If clipping occurs, the topmost LED will
+                // stay lit."
+                //
+                // Over the bar and the marker rather than under them, so it
+                // cannot be hidden by a signal that is still loud: the whole
+                // point of a latch is that it is visible after the fact.
+                if (over)
+                {
+                    g.setColour (Ahp::rec);
+                    g.fillRect (m.withHeight (2));
+                }
+            };
+
+            bar (meterArea.withWidth (meterArea.getWidth() / 2).reduced (1, 0),
+                 ctl.peakL.load(), ctl.holdL.load(), ctl.overL.load());
+            bar (meterArea.withLeft (meterArea.getCentreX()).reduced (1, 0),
+                 ctl.peakR.load(), ctl.holdR.load(), ctl.overR.load());
         }
 
     private:
