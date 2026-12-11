@@ -115,9 +115,88 @@ quotes, 13.3 dB/s and sixteen times, were checked against the constants in
 
 ### What the verification of the release found
 
-Dispatched, and to be filled in by the run that sees it land. Anything still
-empty here means the release was dispatched and not yet verified, which is the
-half of this job nobody else does.
+**v0.13.0 is published**, as run **48767706447**, dispatched on `main` at
+11:51Z and finished at 12:04Z. The tag points at `be139ce`, the commit carrying
+this entry, confirmed from the git ref and from the release's own target rather
+than from what was intended.
+
+**All four jobs came green inside the release run itself**, which is the
+standard the 12-08 entry set: `tests` 11:28 to 11:39Z, `windows-latest` to
+11:45Z, `ubuntu-latest` to 11:45Z, `macos-latest` to 12:03Z. The release is not
+a draft and not a pre-release.
+
+**The Windows build has ASIO, and the artifact says so as well as the log.**
+The configure step printed its own line in this run rather than an earlier one:
+
+```
+-- ASIO support enabled from D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK
+```
+
+And the shipped `ALLHAILPAN Studio.exe` carries the driver names JUCE's ASIO
+backend blacklists, "ASIO DirectX Full Duplex", "ASIO Multimedia Driver",
+"asio4all" and "denon dj asio", which are in `juce_ASIO_windows.cpp` and are
+compiled only when `JUCE_ASIO` is defined. That is the binary saying it rather
+than the build saying it, which is worth having because a silently ASIO-less
+Windows build is a studio that cannot reach an interface's driver at all.
+
+**All three archives are attached and were fetched through the
+`releases/latest` redirect** rather than inspected in the API, so the redirect
+the website's download links go through is proved to have moved: each of
+`ALLHAILPAN-Studio-Windows.zip`, `-macOS.zip` and `-Linux.zip` answers 302 to
+`.../releases/download/v0.13.0/...`.
+
+Each is a real archive: `unzip -t` reports no errors on all three. Windows
+carries one PE32+ x86-64 GUI executable, Linux one 64 bit x86-64 ELF pie
+executable, and **the macOS one is a Mach-O universal binary with both
+architectures in it**, x86_64 and arm64, which is the claim the workflow makes.
+
+**The archives are this run's and not an earlier run's artifacts.** Each
+asset's upload time sits within seconds of the end of its own job: Windows
+11:44:54Z against a job ending 11:45:00Z, Linux 11:45:57Z against 11:45:59Z,
+macOS 12:03:46Z against 12:03:56Z. The timestamps inside the zips read seven
+hours behind that, which is the Linux and macOS runners' own time zone rather
+than a stale file, and the Windows zip, written by `Compress-Archive`, reads
+11:44 in UTC.
+
+**One real fault found, and it is not a reason to pull the release: the release
+body is truncated at 125,000 characters.**
+
+`RELEASE_NOTES.md` is 135,311 characters and GitHub caps a release body at
+125,000, so the published body is a prefix of the file cut in the middle of a
+sentence inside `## Since v0.2.0`, with 10,312 characters missing. What is gone
+entirely is the tail of the file: `## Fixed in this release`,
+`## Before this release`, `## Downloads`, `## Before you run it` and
+`## Known limitations`. Everything this release is about is intact, because the
+file is newest first and the cut is at the oldest end, which is the only reason
+this is a defect to fix rather than a release to pull.
+
+**It started at v0.12.0 and the 12-08 verification did not see it**, because it
+checked that the body was the notes rather than an empty string or a commit
+list and did not compare lengths. Measured: v0.10.0's file was 113,598
+characters against a body of 113,596 and v0.11.0's 118,409 against 118,407,
+both whole; v0.12.0's was 125,968 against 124,999, so v0.12.0 quietly lost
+about 970 characters off its own tail. The file grows by roughly nine thousand
+characters a release, so v0.14.0 would lose about twenty thousand, and the loss
+eats upward through the history toward the part anybody reads.
+
+The remedy is the owner's call rather than this run's, because it is a decision
+about what the release page is for, but the shape of it is not in doubt. Either
+`RELEASE_NOTES.md` keeps being the body and everything older than the last few
+versions moves into a history file the body links to, or `body_path` points at
+a generated extract of the newest sections. Two things are worth doing whichever
+way it goes. The check that catches this is a comparison of the file's length
+against the published body's, and nothing does it today, which is why it
+shipped twice. And `## Downloads`, `## Before you run it` and
+`## Known limitations` are the three sections a new reader most needs and they
+sit at the bottom of a newest first file, so they are the first casualties of
+the cap every time: they belong at the top, where no future truncation can
+reach them.
+
+**The rest of the release page is right.** The title is
+"ALLHAILPAN Studio v0.13.0", and the body begins with the summary paragraph's
+first sentence about the hold and the over mark rather than with an empty string
+or a commit list. No open pull request was touched.
+
 
 ## Standing question: answered on 2026-12-08 by cutting v0.12.0, after two deferrals
 
