@@ -7,6 +7,37 @@ Newest first.
 
 ---
 
+## 2026-12-11: the noise shaping on the 16 bit export, which no night has read
+
+### What is being looked at
+
+`Source/NoiseShape.h`: the ITU-R BS.468-4 weighting table and its
+interpolation, the autocorrelation of that weighting over the band, the
+Levinson-Durbin recursion that designs the shaping filter from it, the
+theoretical bound the design is judged against, and the weighted gain the
+result is reported as.
+
+It arrived with the feature that added it, #100, together with its own test,
+its own probe and its own mutation script, and it has never been read by
+anybody who did not write it. It does not appear anywhere in this log. At 667
+lines of code against 347 lines of test it is the widest gap between a header
+and its test in the project.
+
+The subject matter is this project's recurring fault in its purest form. A
+noise shaper with a dropped term, a sign the wrong way round or an off by one
+in the recursion still designs a filter, still runs, and still exports a file.
+What changes is a number nobody can hear directly: where the noise sits in the
+band. A shaper that is quietly worse than no shaping at all would look exactly
+like one that works.
+
+### What is left to do
+
+Read it against BS.468-4 and against the Levinson-Durbin recursion as
+published, mutation test it with sanitizers on, and record every survivor with
+a judgement on whether it is a gap or a genuine no-op.
+
+---
+
 ## 2026-12-10: the copying between the audio thread and the take file
 
 ### What is being looked at
