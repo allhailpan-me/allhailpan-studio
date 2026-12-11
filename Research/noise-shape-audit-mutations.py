@@ -217,7 +217,36 @@ MUTATIONS = [
      '            for (int j = filter.order - 2; j > 0; --j)\n                history[j] = history[j - 1];'),
 ]
 
-EXPECTED_SURVIVORS = {}
+EXPECTED_SURVIVORS = {
+    'interpolation brackets on the strict side':
+        'a piecewise linear interpolation is continuous, so which side of a '
+        'knot owns it cannot matter: moved to the segment above, the fraction '
+        'comes out at exactly zero and the same value is returned. Every '
+        'tabulated point either hits one of the two flat guards or lands at a '
+        'fraction of zero in the next segment. Measured over all 21 knots and '
+        'a 0 to 200 kHz sweep at half hertz: the worst difference is 4.4e-16 '
+        'dB, which is one unit in the last place of a double.',
+
+    'bound measured on the band edges rather than the midpoints':
+        'the quadrature rule for the bound, as opposed to its point count. At '
+        '4096 points it moves the bound by between 8.8e-5 and 1.7e-3 dB, '
+        'while order nine sits 0.21 to 0.34 dB below the bound, so nothing '
+        'the design does gets within three orders of magnitude of the '
+        'difference. The header warns about the bound and the design using '
+        'different grid SIZES, which is a real hazard and a different '
+        'mutation; the rule itself is not observable here and a check on it '
+        'would be a check on the grid rather than on the filter.',
+
+    'recursion accumulates one term too many':
+        'the extra term is a[m] * r[0], and at the start of iteration m the '
+        'recursion has only ever written a[1] through a[m-1], so a[m] is still '
+        'the zero it was initialised to. The term is therefore exactly zero '
+        'every time, deterministically, not merely small. Measured by building '
+        'both recursions and comparing coefficients with memcmp at all six '
+        'rates and orders 1, 2, 3, 5, 9, 16 and 32: bit for bit identical '
+        'throughout. It reads outside the logical range and inside the array, '
+        'so there is nothing for a sanitizer to see either.',
+}
 
 
 def run(index):
