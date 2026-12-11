@@ -1,5 +1,124 @@
 # Research backlog
 
+## Standing question: answered on 2026-12-11 by cutting v0.13.0, as the 12-09 entry said it had to be
+
+**v0.13.0 is going out.** The last tag is **v0.12.0**, cut on 2026-12-08 from
+`05d82d8`, and `main` has reached **ten** commits past it over **three days**.
+The span was counted with `git rev-list --count v0.12.0..HEAD` rather than from
+what this session remembered merging, which is the discipline the 12-08 entry
+added after describing ten commits as eight.
+
+**Two of the ten are things the owner would notice**, and they are the same
+corner of the studio twice:
+
+- `9dfecfb` on the 9th, a metering point per mixer strip. Every strip's meter
+  read one place, the end of the strip after the fader and the pan, so a guitar
+  coming in on a strip with its fader at minus ten metered ten decibels under
+  the take being written, with nothing on screen to say so. A strip's meter
+  follows its input on its own while the strip is armed now, and the position
+  can also be set by hand per strip.
+- `5cc4fdb` tonight, the meter's ballistics. The fall was a constant factor per
+  audio block, so the fall rate was a function of the buffer size: 686 dB/s at
+  64 samples against 43 at 1024, and the fast one was the one you had while
+  setting a record level. It is a rate in decibels per second now, 13.3, which
+  is Ardour's shipped default. The meter also gained a three second peak hold
+  drawn as a line and a latched over mark, cleared by clicking the meter or alt
+  clicking to clear every strip. The transport bar's "In" meter had the same
+  fault with a worse constant and was fixed with it.
+
+The other eight are three hardening pull requests, `e15aec0`, `0a6919f` and
+`aef8024`, and five commits of prose: the release notes for both features, two
+corrections to this file, and the v0.12.0 record.
+
+**This is the third run over essentially this span and the first two deferred
+it.** The 12-09 entry deferred on the standing question's own first condition,
+all three platforms green on the tree that would ship, and said plainly that
+the next run should not treat cutting v0.13.0 as optional. The condition it set
+was all three platforms green on `main` at `ae4c2ad` or later. That is met at
+`5cc4fdb`, four commits later.
+
+**What was verified rather than assumed, before anything was dispatched.**
+
+Run **48758096096** on `5cc4fdb` is green on all four jobs, `tests`,
+`windows-latest`, `ubuntu-latest` and `macos-latest`, finishing at 10:37Z. That
+is the whole matrix on the code that ships rather than two platforms and a
+pending macOS, which is where the last three attempts at this span stopped.
+
+The shipping tree is `5cc4fdb`, plus `8542e58`, plus the commit carrying this
+entry, and the only files those two commits touch are `RELEASE_NOTES.md` and
+this one. Neither is compiled by a platform build and neither is read by
+`Tests/run.sh`, which compiles `Tests/*Test.cpp` against `Source` and nothing
+else. So the green run above is a green run on the shipping code exactly, not
+on an ancestor of it. The release run builds the shipping tree itself and is
+the check that this stays true.
+
+The sanitized suite was also run locally on the shipping tree, 63 of 63
+programs, which is three more than the 60 the 12-08 release ran.
+
+**The tag points at the commit carrying this entry**, which is `main`'s head
+when the build is dispatched. The entry goes in first because a dispatch with
+no record of why would leave the next run guessing, and this lane has already
+been cut off by a usage limit once tonight.
+
+**The concurrency group serialises every run on `main`, which is worth knowing
+before dispatching one.** `build.yml` groups on the workflow and the ref and
+only cancels in progress runs for a pull request, and a dispatch with
+`ref=main` carries the same ref as a push to it. The evidence is in the clock
+rather than in the configuration: run **48758285363** on `8542e58` was created
+at 09:52Z and its first job started at 10:37:12Z, two seconds after the run on
+`5cc4fdb` finished. So a release dispatch queues behind whatever is already
+running on `main`, and three runs of identical code would be three macOS builds
+in a line on the resource this workflow's own comment calls the scarce one.
+
+That is why the commit carrying this entry is marked `[skip ci]`, which nothing
+in this repository's history has used before. It suppresses one build of a
+markdown only change whose code is already green at `5cc4fdb` and is about to
+be built again by the release run. A dispatch is never skipped by a commit
+message, so the release itself is unaffected. The run on `8542e58` was left
+alone rather than cancelled: it proves nothing the release run will not prove
+better, but cancelling a run this session did not start is not this agent's
+call.
+
+**Knowingly shipping with these**, named here and, where the owner would meet
+them, in the notes:
+
+- The three figures the new ballistics use, the 13.3 dB/s fall, the three
+  second hold and the full scale threshold, are fixed rather than settable. The
+  notes say so and say a page for them is next in this corner.
+- No metering position reads the point an instrument take is recorded from, so
+  PAN One and hosted plugins have no over indication and no input metering. The
+  notes say so rather than letting a mark be trusted where it cannot see.
+- `meterPointLive` is not reset by `ProjectIO::resetEngine`, from the 12-09
+  entry's own list of three things left alone. It self heals on the next block
+  that takes the graph lock, so the whole of it is a fader tooltip naming the
+  previous project's live position while the device is idle.
+- `monitorViewFor`'s comment still says one resolve per insert per block and
+  there are now three callers.
+- The monitoring control on the toolbar still reads off, armed and on, with
+  nothing up there saying a strip can override it. Owed since v0.12.0 and held
+  by `MainComponent.cpp`, which an open pull request owns.
+- Nine `harden/` pull requests are open and are not a reason to hold, on the
+  11-17 entry's own argument: they strengthen tests over code already merged,
+  so they change what the next release is confident about rather than what this
+  one contains. None of them was touched.
+
+**The summary paragraph was read against the 11-26 entry's check and left as it
+stands.** It leads with the hold, the over mark and the fall rate before it
+reaches the metering point and then "Below that, from v0.12.0", so the fault
+that entry found, a summary that fails to mention the thing the release is most
+about, does not recur. It is also careful in the one place it has to be: it
+says nothing has clipped when the mark lights, because the mixer works in
+floating point, and that what the mark means is that the signal will clip if it
+reaches an interface or a 16 or 24 bit export at that level. The two figures it
+quotes, 13.3 dB/s and sixteen times, were checked against the constants in
+`MeterBallistics.h` and against the 686 and 43 in the section below it.
+
+### What the verification of the release found
+
+Dispatched, and to be filled in by the run that sees it land. Anything still
+empty here means the release was dispatched and not yet verified, which is the
+half of this job nobody else does.
+
 ## Standing question: answered on 2026-12-08 by cutting v0.12.0, after two deferrals
 
 **v0.12.0 is out**, cut from `05d82d8`. The last tag was **v0.11.0** on
