@@ -714,6 +714,23 @@ reload after a move being consistent. It also grepped for everything that
 addresses an effect by slot rather than trusting the list in the pull request,
 and found only the three the change handles plus the async closure above.
 
+### What shipped, and why no release
+
+Merged as `fad9101`. The whole matrix is green on exactly this code: `tests`,
+`ubuntu-latest`, `windows-latest` and `macos-latest` all succeeded on the pull
+request's run **48962607545**. macOS took 100 minutes against the 24 to 30 the
+last two releases took, which is slow runners today rather than anything in the
+change: the run on `main` queued behind it and was still compiling the same code
+when this was written, having already passed the other three jobs.
+
+**No release.** `v0.13.0` was cut yesterday and this is one commit past it. The
+standing question counts the span with `git rev-list --count v0.13.0..HEAD`
+rather than from what a session remembers merging, and one user visible change
+one day later is not a span. The release note is in `RELEASE_NOTES.md` under a
+heading of its own for what comes after v0.13.0, so whoever cuts the next one
+has it written. The top summary paragraph was deliberately left alone, because
+it describes what is downloadable.
+
 ### Deliberately left for later
 
 - **Copying an effect, which is Alt-drag in three of the references.** Needs
