@@ -422,6 +422,320 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-12: reordering an effect, and the automation that addresses it by slot number
+
+### What was looked at
+
+Nine pull requests are open, all of them the hardening lane's, and between them
+they hold `RELEASE_NOTES.md`, `Project.h`, `MainComponent.cpp`,
+`PlaylistComponent.cpp`, `PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`,
+`LatencyGraph.h`, `Envelope.h`, `Punch.h`, `NoteSelection.h`, `TruePeak.h`,
+`LoudnessMeter.h`, `Spectrogram.h`, `Fx/Svf.h` and `Fx/BellMatch.h`. `Project.h`
+and `MainComponent.cpp` being held is what shaped tonight: almost every feature
+that adds state or a menu item needs one of them.
+
+| Candidate | Verdict |
+|---|---|
+| **Moving and reordering an effect inside a mixer insert's rack, and moving one to another insert** | **Chosen.** There is no way to reorder an effect at all. The only operations a slot offers are add, open, replace and remove, so putting a compressor in front of a reverb that is already loaded means removing the reverb and loading it again, which throws away every setting it had. Reordering is a drag in all eight studios researched. It needs no new project state and no menu in the window, because `MixerComponent` already holds the engine and the project and already calls the engine directly for bypass. |
+| Loudness normalisation on export | **Deferred, sixth night, on the same hold.** `ExportJob` takes its depth and dither as constructor arguments at `MainComponent.cpp:3204`, and a target would be a third. Still the best candidate the moment that file is free. |
+| A per strip delay to time align two microphones | **Deferred, sixth night.** Still `LatencyGraph.h`, still held by #72. |
+| A per send panner | **Deferred.** `SendTap.h` is free but a send's state lives in `Project.h`. |
+| Speaker set switching, A/B/Alt | **Deferred.** Needs a stored calibration, and the one route from a stored preference to the engine is `preferenceActions()` in `MainComponent.cpp`. |
+| A tail length on the bounce, settable the way Reaper's is | **Rejected as a gap: the backlog would have been wrong again.** `ExportJob` already passes four seconds of tail to `renderOffline`, so a reverb is not cut off. Making the four seconds settable is a preference, which is the held file again. Recorded because the 11-18 entry's lesson keeps earning its place: check the code before trusting a deferral, and check it before trusting an absence. |
+| Copying an effect rather than moving it, which is Alt-drag everywhere | **Rejected for tonight, with the reason being a fact about this codebase rather than a preference.** A copy needs a second instance created from the plugin description and its state copied into it, and plugin creation lives in `MainComponent`/`PluginManager`, not in the mixer. Move needs no creation at all: the instance itself changes hands, so its settings, its editor window and its parameter pointers all survive for free. |
+
+### What was chosen, and why
+
+**The studio cannot reorder an effect, and the reason it is worse than it
+sounds is that the only way to do it loses the plugin's settings.** Order is
+most of what an effect chain is: a saturator in front of a filter and a filter
+in front of a saturator are different sounds, which is the whole reason
+`Fx/Saturator.h` and `Fx/Svf.h` are separate units. Somebody mixing reaches for
+this several times an hour, and here it is remove, re-add, and dial the plugin
+in again from nothing.
+
+**And the thing that makes it a correctness job rather than a convenience: an
+automation curve and a modulator routing address an effect parameter by
+`(insert, fxSlot, paramIndex)`.** So a plugin that changes slot leaves every
+lane aimed at it pointing at whatever now sits in the old slot. That is the
+fault `Synth/ModMatrix.h` exists to prevent, in its own words: losing a routing
+is a patch that is less than it was, redirecting it is a patch that is wrong,
+and the second is much worse because nothing about it looks broken. A move that
+did not carry the lanes with it would silently put the filter envelope on the
+reverb mix.
+
+### Where the behaviour came from
+
+Researched from the manufacturers' own manuals. The per host table and the
+quotes are in the pull request; the decisions they settle are here.
+
+- **The drop on an occupied slot is an insert and shift, not a swap and not a
+  replace.** Seven of eight references describe a drop as landing between
+  items with the rest shifting. Steinberg is the one that states it for a rack
+  shaped like this one, positional and numbered with gaps allowed, in the
+  Nuendo and Cubase Operation Manual under "Rearranging Insert Effects": "The
+  insert effect is removed from the source slot and placed on the destination
+  slot", and "If the destination slot already contains an insert effect, this
+  effect is moved to the next insert slot". Apple says the same for the within
+  strip case in the Logic Pro 9.1.6 manual: "The effects below the drop
+  position (new slot) are shifted down by one".
+- **Swap has no documentary support anywhere.** The only manual sentence
+  containing the word is Logic 9's, about a move to an **unused** slot, and the
+  same manual rules it out for its other case: "replaced, not swapped". Worth
+  recording because a swap is the obvious thing to write for a positional rack
+  and it is what nobody does.
+- **Replace is Pro Tools' rule and only Pro Tools'**, documented in the Plug-In
+  Inserts help as "Dragging an insert on top of an existing insert will replace
+  it and any automation". Not followed here: with no instance duplication in
+  this build and no undo of the gesture, a mouse slip would destroy a plugin
+  and its automation.
+- **An empty slot drop is a plain move and the rack does not close the gap.**
+  Steinberg's sentence above says only that the effect is removed from the one
+  and placed in the other. Image-Line's FL Studio manual confirms gaps are the
+  user's to manage, with separate menu commands "Insert slot..." ("Inserts an
+  empty slot above the current slot") and "Delete slot...".
+- **Automation follows the plugin.** The only host that documents it documents
+  it plainly, in Avid's Plug-In Inserts help: "Inserts that are moved or
+  duplicated retain their original settings and automation", for a move "to a
+  different position on the same track or a different track". Apple agrees for
+  the one shift case it describes, where inserting a Channel EQ pushes
+  everything down and Logic will "redirect their automation data accordingly".
+  Cubase, Studio One, Live, Ardour and FL Studio say nothing at all about it.
+- **A move to another insert is standard**, in six of the eight, and in five of
+  those the target is the other strip's slot rather than its header.
+- **The menu wording comes from the only host that documents a menu.**
+  Image-Line's manual names them "Move Up" ("Moves the effect one slot up") and
+  "Move Down", one slot per invocation.
+- **Nothing in any manual says whether a reorder is undoable, whether latency
+  compensation is recomputed, or what a cascade does when it reaches the last
+  slot of a fixed size rack.** Said plainly rather than filled in. The last of
+  those is decided below and marked as a choice.
+
+### What was decided where the references do not reach
+
+- **Room is made by sliding the run of occupied slots between the destination
+  and the first free slot in the direction of the slot being vacated.** Cubase's
+  sentence is a single step downward, and it is silent about which way to push
+  when the drag goes down the rack, about a cascade that meets a second occupied
+  slot, and about a rack with no room below at all, which an eight slot rack
+  meets far sooner than its sixteen.
+
+  Sliding toward the slot the plugin is leaving agrees with Cubase for every
+  upward drag, agrees with the five list shaped studios for both directions, and
+  can never fail inside one rack, because that slot is itself the room.
+
+  **It is also the only one of the candidate rules that makes a downward drag
+  do anything.** The first version of the header looked for the nearest free
+  slot in either direction instead, with ties going downward, on the argument
+  that moving the fewest plugins means remapping the fewest automation lanes.
+  Dropping A, in slot 1, onto slot 2 where B sat then pushed B down to slot 3
+  and left A at 2, so the rack came out as A then B: A was in the slot it was
+  dropped on, every count and conservation property held, and the order, which
+  is the entire point of the gesture, had not changed. The test's there and back
+  sweep failed on 377 racks and is the only thing that said so. Recorded because
+  the wrong rule is the one that sounds more careful.
+
+  A move between racks has no vacated slot in the destination to aim at, so
+  there the run slides downward, which is Steinberg's documented direction, and
+  upward only when the rack has room but none of it below.
+
+- **A move to another insert is refused when the destination rack is full**,
+  rather than displacing a plugin out of it. Nothing documents the full rack
+  case, and displacing would destroy an instance and its automation on a mouse
+  slip, which is the one outcome no manual describes and nobody would expect.
+- **The gesture is refused while recording**, which is the one restriction Avid
+  documents on it: "Plug-ins cannot be moved or duplicated during recording".
+  It protects the same thing `RecordAlign.h` latches its figure to protect.
+
+### What was built
+
+`Source/FxMove.h`, with no JUCE in it: the rack arithmetic and the address
+remap, as one plan that the engine applies and the project reads. `AudioEngine`
+keeps only the part that needs JUCE, which is swapping the prepared slots under
+the graph lock and recomputing the compensation.
+
+### Knowingly shipped with this, and it is the one thing to read before the
+### next night in this corner
+
+**Undo does not reach the rack, so it does not reach the remap either.** A
+move rewrites the automation and modulator addresses in the project, which are
+undoable state, while the rack itself is engine state and has never been in the
+undo history, exactly as loading and removing a plugin have never been. So an
+undo that crosses a move restores the addresses from before it against a rack
+that is still arranged after it, and a lane whose old slot now holds a
+different plugin is redirected onto it.
+
+Two things keep that from being a reason to hold the feature, and both are
+worth stating rather than assuming.
+
+The hazard is **structural and already here**, not introduced tonight: an
+address names a slot, and slot occupancy is not undoable, so removing a plugin
+and loading a different one into the same slot already redirects every lane
+aimed at it, with no undo involved. Carrying the lanes through a move strictly
+reduces the number of ways a lane ends up on the wrong plugin.
+
+And the real fix is the one the research arrived at independently from this
+project's own rules: **an automation target should address a plugin instance by
+a stable id rather than by a slot number**, which is the discipline
+`Synth/ModMatrix.h` already uses for modulation routings and `PanOneParams.h`
+for knobs. Then a move needs no remap, an undo cannot disagree with the rack,
+and an id nobody recognises drops the lane rather than redirecting it, which is
+the right way round. It needs a field in `AutoTarget`, so it needs `Project.h`
+and a file format version, and both are held tonight. That is the next night in
+this corner.
+
+### What the audit found
+
+Ten findings, and the first two are the reason this project does not merge
+anything in this corner without one. Both are in the JUCE facing half, which is
+the half no test here can reach and no compiler in this sandbox can see.
+
+**The feature could not be reached at all.** The move menu was opened from a
+right click test inside the slot row's `onClick`, which is false on Windows and
+Linux and true on macOS only for ctrl+click. `juce::Button::mouseUp` passes its
+own event modifiers down to `clicked (const ModifierKeys&)` and then calls
+`onClick` with nothing, and every platform peer clears the mouse button bits
+out of the global modifiers before the mouse up is dispatched:
+`withoutFlags (rightButtonModifier)` in `juce_XWindowSystem_linux.cpp`,
+`updateModifiersWithMouseWParam` before `doMouseEvent` in
+`juce_Windowing_windows.cpp`, `withoutFlags (getModifierForButtonNumber (...))`
+in `juce_NSViewComponentPeer_mac.mm`. The event survives because
+`Component::internalMouseUp` builds it from the modifiers saved before the
+release. The rows are a small `juce::TextButton` subclass now, overriding
+`clicked`, which is handed the real ones.
+
+Two things about it worth more than the fix. The comment above the guard cited
+the arm and monitor override buttons on the strip as the precedent for the
+idiom, and **four older uses of it in this same file are no-ops for the same
+reason**: `MixerComponent.h`'s solo, arm and monitor override handlers and the
+control room's dim button. The first three are harmless, since what they guard
+against cannot happen through them either; the fourth makes the dim amount menu
+reachable only by ctrl+click on macOS. Left alone tonight because they are
+somebody else's lane and not this change, and recorded here so they are not
+rediscovered one at a time. And the thing the guard was written to prevent does
+not exist: the rows are children of `MixerComponent`, which has no `mouseDown`
+and adds no mouse listener to them, so nothing was competing for the click.
+
+**The remap was written into the project and never handed to the engine.**
+Automation runs off `AudioEngine::Snapshot`, which holds copies of every
+target, and the only thing that rebuilds it is `pushArrangement` off
+`project.changed()`. `edited()` marks the project dirty and retitles the
+window, which is all the mixer has ever needed, because everything else it
+writes is engine state. So the project was right and the engine was a move
+behind: a lane on the effect that had just moved drove whatever arrived in the
+slot it left, every block, for as long as it played. The worst part was how it
+healed. The next unrelated edit anywhere pushes the arrangement, the lane snaps
+onto the right plugin, and whatever the curve did to the other one in the
+meantime stays. `moveFx` calls `project.changed()` now.
+
+**The undo gap is sharper than the section above says**, and the audit is right
+about it. There is no undo step for a move, because `edited()` does not reach
+`commit()`. So the **first** Ctrl+Z after a move, including one aimed at an
+edit from well before it, pops the pre-move state, restores the old addresses
+and pushes them into the engine, while the rack does not move. The user sees an
+undo that did nothing and gets every lane on that insert one slot wrong,
+attributed to an action that had nothing to do with it. Still shipped, for the
+reasons in the section above, and the owner facing notes say so plainly rather
+than leaving it to be found.
+
+**A move to another insert landed in the lowest free slot**, which the comment
+called an append. It is not: the master with slot 1 empty and an EQ in slot 2,
+which is exactly what a downward reorder of the master's own rack leaves
+behind, took a limiter in front of the EQ. It lands after everything in the
+rack now, falling back to the lowest gap only when there is no room after the
+last effect.
+
+**The header claimed the chosen slide rule moves the fewest plugins.** The
+audit measured it over all 7168 reorders of an eight slot rack that do
+anything: the rejected nearest gap rule emits fewer shifts in 334 of them, six
+against one in the worst case. Since every shifted plugin is a lane to remap,
+the rule chosen is the more expensive one on the measure that matters most
+here. It is still the right rule, for the order it gives, and the comment now
+says that instead. A justification that is present, plausible and wrong, which
+is the thing `CLAUDE.md` is most emphatic about, two entries after the last
+time.
+
+**One of the four properties the test's own banner leads with could not
+fail.** "Nothing outside the span moves" skipped exactly the slots the plan
+names, and the applier only ever writes those, so it was a restatement of the
+applier. Measured against all 23 mutations with every other message silenced:
+it caught none. It is bounded against what the user asked for now, the slots
+from and to, rather than against the plan, which a rule sliding the wrong way
+or one slot too far breaks.
+
+**The modulator half of the remap is defence, not a fix.** No modulator can
+name an effect slot: `Project::assignModulation` writes `channelParam` and
+`AudioEngine::applyModulation` reads nothing else. Three comments and this
+entry claimed a move would otherwise redirect a modulator routing. Corrected
+where they said it; the pass stays, because it costs nothing and is what stops
+this becoming a hole the day modulators reach an insert.
+
+**A refused move said nothing.** Choosing Move Down mid take did nothing and
+gave no reason. The menu now says why, in a disabled item, rather than
+offering items that will be silently refused.
+
+**Knowingly shipped, both found by the audit and both needing a held file:**
+
+- **An asynchronous plugin load can overwrite a moved effect.** `loadFx` in
+  `MainComponent.cpp` captures its insert and slot and completes seconds later,
+  so loading a slow plugin into slot 2 and moving an effect there while it
+  loads ends with the moved effect destroyed and its lanes on the new arrival.
+  If what moved there was a missing plugin, its saved state is erased. The
+  closure's assumption is older than this change, since two loads into one slot
+  race the same way, but a move is a second gesture that can reach it. The fix
+  is a check in that callback that the slot is still empty, and the file is
+  held by #77.
+- **A cross insert move leaves the automation clip on the source insert's
+  playlist track.** The lane plays correctly, because the engine applies it by
+  target, but it is drawn under the wrong strip's track and that track's
+  automation menu no longer offers the moved plugin's other parameters. Lanes
+  live on tracks and tracks carry an insert, so following the move means moving
+  a clip between tracks, which is `Project.h` and the playlist.
+
+**And one comment describing a state that cannot occur**: the local that
+carries the leftovers out from under the graph lock was said to be holding the
+previous plugin's buffer, and a slot with no plugin owns no allocation, because
+`setFx` moves empty ones in as it empties a slot. The code is right to be
+conservative and the comment says why for the real reason now.
+
+**What the audit checked and found sound**, which is worth recording because it
+is most of the change: the rack arithmetic against an independently written
+list reorder model over all 8192 reorders; lift first and the aliasing of
+source and destination for a reorder; `remap` being injective, so the missing
+plugin table cannot drop an entry; nothing allocated or freed under the graph
+lock, traced through `std::swap`'s own temporary and the real 9.0.3
+`AudioBuffer`, `HeapBlock` and libstdc++ vector behaviour; the engine's
+validator being unfoolable in either direction, since its occupancy is always a
+subset of the mixer's; bypass travelling with the effect and being read before
+it is cleared; an open plugin editor surviving, because the window map is keyed
+on the instance; playback still matching export, since the change moves state
+rather than signal flow and a render holds the lock throughout; and save and
+reload after a move being consistent. It also grepped for everything that
+addresses an effect by slot rather than trusting the list in the pull request,
+and found only the three the change handles plus the async closure above.
+
+### Deliberately left for later
+
+- **Copying an effect, which is Alt-drag in three of the references.** Needs
+  plugin instantiation, which the mixer has no reach into. See the table above.
+- **Dragging, as well as the menu.** Every reference's gesture is a drag and
+  this ships a menu, on Image-Line's documented precedent, because a popup menu
+  is code this sandbox can reason about and a drag and drop interaction across
+  a rack and a strip grid is code that is only ever tested by running it. The
+  arithmetic and the engine operation are the same for both, so the drag is a
+  component change and nothing else.
+- **Making the automation path fail safe when an address and the plugin in
+  that slot disagree.** The target already remembers `paramName` for display,
+  so a lane could be dropped rather than applied when the name in the slot is
+  not the one the lane was drawn against. It is the cheap half of the stable id
+  fix and it would make every redirect in the paragraph above a loss instead.
+  Not done tonight because resolution happens per block in `applyAutomation`,
+  on the audio thread, where a string comparison does not belong: it wants
+  resolving once when the snapshot is built, which is a change to the
+  arrangement push rather than to the mixer.
+
+---
+
 ## 2026-12-10: the meter's fall rate, which was a constant per block, plus the hold and the over it never had
 
 ### What was looked at

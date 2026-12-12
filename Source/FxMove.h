@@ -1,0 +1,371 @@
+#pragma once
+
+//==============================================================================
+/** Moving an effect from one slot to another, and what that does to everything
+    that addresses a slot by its number.
+
+    A mixer insert here holds eight fixed effect slots and a slot may be empty,
+    so the rack is positional like Pro Tools' lettered inserts, Cubase's
+    numbered insert slots and FL Studio's mixer slots, rather than a gapless
+    list like Reaper's FX chain or Live's device chain. Effects process in slot
+    order, so the order is most of what a chain is, and until this header there
+    was no way to change it: a slot offered add, open, replace and remove, so
+    putting one effect in front of another that was already loaded meant
+    removing that one and loading it again, losing every setting it had.
+
+    Everything in here is arithmetic over which slot holds what, which is why it
+    carries no JUCE and can be swept exhaustively by a test. `AudioEngine` keeps
+    only the part that genuinely needs JUCE, which is handing the prepared slots
+    over under the graph lock and recomputing the delay compensation.
+
+    WHAT THE RULES ARE, AND WHERE THEY COME FROM
+
+    Researched from the manufacturers' own manuals rather than from intuition,
+    because a drop that behaves differently from every other studio is the kind
+    of wrong that looks plausible. The full per host table is in
+    `Research/BACKLOG.md`; the sources for each rule are here.
+
+    - **A drop on an occupied slot shifts, it does not swap and it does not
+      replace.** Seven of the eight studios read describe a drop as landing
+      between items with the rest shifting. Steinberg states it for a rack
+      shaped like this one, in the Nuendo and Cubase Operation Manual under
+      "Rearranging Insert Effects": "The insert effect is removed from the
+      source slot and placed on the destination slot", and "If the destination
+      slot already contains an insert effect, this effect is moved to the next
+      insert slot". Apple says the same for the within strip case in the Logic
+      Pro 9.1.6 manual: "The effects below the drop position (new slot) are
+      shifted down by one".
+
+      Swapping the two is the obvious thing to write for a positional rack and
+      it is what nobody does. The only manual sentence containing the word is
+      Logic 9's, and it is about a move to an unused slot; the same manual rules
+      it out for its other case, "replaced, not swapped". Replacing is Pro
+      Tools' rule and only Pro Tools': "Dragging an insert on top of an existing
+      insert will replace it and any automation". Not followed here, because
+      with no way to duplicate a plugin instance in this build a mouse slip
+      would destroy a plugin and its automation outright.
+
+    - **A drop on an empty slot is a plain move and the rack does not close the
+      gap behind it.** Steinberg's sentence says only that the effect is removed
+      from the one and placed in the other. Image-Line's FL Studio manual
+      confirms that gaps are the user's to manage, with separate "Insert
+      slot..." and "Delete slot..." commands for the slots themselves.
+
+    - **Room is made by shifting the shortest run of occupied slots into the
+      nearest free slot, and for a move inside one rack the slot being vacated
+      counts as free.** This is the one decision no manual reaches. Cubase's
+      sentence is a single step downward, and it is silent about which way to
+      push when the drag goes down the rack, about a cascade that meets a second
+      occupied slot, and about a rack with no room below at all, which an eight
+      slot rack meets far sooner than its sixteen.
+
+      Shifting toward the slot the plugin is leaving agrees with Cubase for
+      every upward drag, agrees with the five list shaped studios for both
+      directions, and can never fail inside one rack, because that slot is
+      itself the room.
+
+      **It does not move the fewest plugins, and an earlier version of this
+      paragraph claimed it did.** Looking for the nearest gap in either
+      direction moves fewer: measured over every reorder of an eight slot rack
+      that does anything, 7168 of them, this rule emits more shifts in 334 and
+      the worst case is six against one. Every extra shift is another
+      automation lane to remap, so the rule chosen is the more expensive one on
+      the measure that matters most here. It is still the right one, for the
+      reason below, and the comment said otherwise until an audit measured it:
+      a justification that is present, plausible and wrong, sitting where the
+      next person would read it as the reason not to change the code.
+
+    - **A move to another insert is refused when the destination rack is full**,
+      rather than displacing a plugin out of it. Nothing documents the full rack
+      case. Displacing would destroy an instance and its automation on a mouse
+      slip, which is the one outcome no manual describes and nobody expects.
+
+    WHY A PLAN RATHER THAN A FUNCTION THAT MOVES THINGS
+
+    The shifts have to be applied in an order where each destination is already
+    empty when its step runs, or a step overwrites a plugin that has not moved
+    yet. Working that order out is the arithmetic; carrying a `unique_ptr` from
+    one slot to another is not. So this header answers with a plan, the engine
+    applies it under the graph lock, and the test applies the same plan to a
+    rack of integers and checks what came out.
+
+    WHY THE REMAP IS IN HERE TOO
+
+    An automation curve addresses an effect parameter by
+    `(insert, fxSlot, paramIndex)`. A plugin that changes slot therefore leaves
+    every lane aimed at it pointing at whatever now sits in the old slot, which
+    is the fault `Synth/ModMatrix.h` exists to prevent, in its own words: losing
+    a routing is a patch that is less than it was, redirecting it is a patch
+    that is wrong, and the second is much worse because nothing about it looks
+    broken. A modulator routing carries the same fields and nothing in the
+    studio points one at an effect slot today, so the remap covers it as
+    defence rather than as a fix: `MixerComponent::remapAddresses` says which is
+    which. The only studio that documents what happens to automation says it
+    travels, in Avid's Plug-In Inserts help: "Inserts that are moved or
+    duplicated retain their original settings and automation", for a move "to a
+    different position on the same track or a different track". Apple agrees for
+    the one shift case it describes, where inserting a Channel EQ pushes
+    everything down and Logic will "redirect their automation data accordingly".
+
+    So the same plan that says where the plugins went says where the addresses
+    went, and `remap` is the one place that knows. Two places would be two
+    chances to disagree, and a disagreement here is silent.
+*/
+//==============================================================================
+namespace FxMove
+{
+    /** More slots than any rack this studio has, so a plan can be a value with
+        no allocation in it. `AudioEngine` asserts its own `kNumFxSlots` fits. */
+    inline constexpr int maxSlots = 16;
+
+    /** One displaced plugin, inside the destination rack. */
+    struct Shift
+    {
+        int from = -1, to = -1;
+
+        bool operator== (const Shift&) const = default;
+    };
+
+    /** A rack's occupancy, which is all the arithmetic needs to know about it.
+        Not the plugins themselves: this header never sees one. */
+    struct Rack
+    {
+        bool occupied[maxSlots] {};
+        int  slots = 0;
+
+        bool isOccupied (int slot) const noexcept
+        {
+            return slot >= 0 && slot < slots && occupied[slot];
+        }
+
+        int freeCount() const noexcept
+        {
+            int n = 0;
+            for (int i = 0; i < slots; ++i)
+                if (! occupied[i])
+                    ++n;
+            return n;
+        }
+    };
+
+    /** What a move comes to.
+
+        APPLIED IN THREE STEPS, IN THIS ORDER, AND THE ORDER IS LOAD BEARING:
+
+          1. lift the plugin out of `fromSlot`, leaving it empty,
+          2. apply `shifts` in the order they appear, each one moving a slot's
+             contents into a slot that is empty by the time it runs,
+          3. put the lifted plugin into `toSlot`.
+
+        The lift has to come first because a reorder inside one rack shifts the
+        displaced run **into the slot being vacated**, so the first shift's
+        destination is `fromSlot` itself. Apply the shifts before the lift and
+        that shift overwrites the plugin being dragged, which is a plugin
+        destroyed by a reorder.
+
+        Each shift's destination being empty when its step runs is the whole
+        reason the order is computed in here rather than left to the caller.
+
+        `allowed` false means nothing is to be done: either the move was asked
+        for with a slot that holds nothing or is out of range, or the
+        destination rack is full. A refused move changes nothing at all, which
+        is the point of refusing rather than displacing. */
+    struct Plan
+    {
+        bool allowed = false;
+        bool sameRack = true;
+        int  fromSlot = -1, toSlot = -1;
+        int  numShifts = 0;
+        Shift shifts[maxSlots] {};
+
+        /** True when the move is a move and not a request to put a plugin back
+            where it already is. A no-op is allowed and does nothing, so a
+            caller can treat it as success without checking first. */
+        bool movesAnything() const noexcept
+        {
+            return allowed && (! sameRack || fromSlot != toSlot);
+        }
+    };
+
+    /** An automation or modulator address: which insert, and which slot in it.
+        The parameter index is not here because a move never changes it: the
+        plugin keeps its own parameters wherever it is put. */
+    struct Address
+    {
+        int insert = -1, slot = -1;
+
+        bool operator== (const Address&) const = default;
+    };
+
+    namespace detail
+    {
+        /** The first free slot from `to` in the direction of `target`, with
+            `target` itself counted as free whatever the rack says, because for
+            a reorder it is the slot the dragged plugin is being lifted out of.
+
+            Searching toward the vacated slot rather than for the nearest free
+            slot in either direction is what makes a downward drag actually move
+            a plugin later in the chain. Dropping A, in slot 0, onto slot 1
+            where B sits has to come out as B then A. Slide the run the other
+            way instead, into a gap below B, and the rack comes out as A then B:
+            A is in the slot it was dropped on, every property about counts and
+            conservation holds, and the drag did nothing to the order, which is
+            the one thing it was for. That is how this was first written and
+            what `Tests/FxMoveTest.cpp`'s there and back sweep caught.
+
+            `target` is always reachable, so this never fails for a reorder. */
+        inline int freeTowards (const Rack& rack, int to, int target) noexcept
+        {
+            const int step = target > to ? 1 : -1;
+
+            for (int slot = to + step; ; slot += step)
+            {
+                if (slot < 0 || slot >= rack.slots)
+                    return -1;                  // unreachable: target stops the walk
+                if (slot == target || ! rack.occupied[slot])
+                    return slot;
+            }
+        }
+
+        /** The first free slot below `to`, and above it only if there is none
+            below. For a move between racks there is no vacated slot in the
+            destination to aim at, so the direction is Steinberg's documented
+            one: "this effect is moved to the next insert slot".
+
+            Going upward when the rack has room but none of it is below is a
+            choice no manual reaches. The alternative is refusing a drop into a
+            rack that has a free slot in it, which reads as the studio being
+            broken rather than as the studio being careful.
+
+            Returns -1 only when the rack is full, which is the one case that is
+            refused outright. */
+        inline int freeBelowThenAbove (const Rack& rack, int to) noexcept
+        {
+            for (int slot = to + 1; slot < rack.slots; ++slot)
+                if (! rack.occupied[slot])
+                    return slot;
+
+            for (int slot = to - 1; slot >= 0; --slot)
+                if (! rack.occupied[slot])
+                    return slot;
+
+            return -1;
+        }
+
+        /** Fills in the shifts that clear `to` by sliding the contiguous run of
+            occupied slots between `to` and the free slot one step into it.
+
+            Every slot strictly between the two is occupied, because the free
+            slot is the nearest one, so this is one pass with no search in it.
+            The steps are emitted from the free end inward, which is what makes
+            each destination empty when its step runs. */
+        inline void emitShifts (Plan& plan, int to, int freeSlot) noexcept
+        {
+            if (freeSlot > to)
+                for (int slot = freeSlot - 1; slot >= to; --slot)
+                    plan.shifts[plan.numShifts++] = { slot, slot + 1 };
+            else
+                for (int slot = freeSlot + 1; slot <= to; ++slot)
+                    plan.shifts[plan.numShifts++] = { slot, slot - 1 };
+        }
+    }
+
+    /** A move inside one insert's rack: a reorder.
+
+        Always allowed when `from` holds a plugin and both slots are in range,
+        because the slot being vacated is itself the room the shift needs. */
+    inline Plan within (const Rack& rack, int from, int to) noexcept
+    {
+        Plan plan;
+        plan.sameRack = true;
+
+        if (rack.slots <= 0 || rack.slots > maxSlots
+            || ! rack.isOccupied (from)
+            || to < 0 || to >= rack.slots)
+            return plan;
+
+        plan.allowed  = true;
+        plan.fromSlot = from;
+        plan.toSlot   = to;
+
+        if (from == to || ! rack.occupied[to])
+            return plan;                    // lands in a gap, nothing displaced
+
+        // `from` is free by the time anything else moves, because the dragged
+        // plugin is lifted out first. That is what guarantees a free slot
+        // exists in that direction, so this cannot return -1 here.
+        const int freeSlot = detail::freeTowards (rack, to, from);
+        detail::emitShifts (plan, to, freeSlot);
+        return plan;
+    }
+
+    /** A move from one insert's rack to another's.
+
+        The source rack simply loses its plugin: nothing in it shifts, because
+        a gap left behind is a gap, exactly as it is when an effect is removed.
+        The destination rack follows the same rules as a reorder, except that
+        the vacated slot is in another rack and so is no help, which is why this
+        is the one that can be refused. */
+    inline Plan across (const Rack& source, int from, const Rack& dest, int to) noexcept
+    {
+        Plan plan;
+        plan.sameRack = false;
+
+        if (source.slots <= 0 || source.slots > maxSlots
+            || dest.slots <= 0 || dest.slots > maxSlots
+            || ! source.isOccupied (from)
+            || to < 0 || to >= dest.slots)
+            return plan;
+
+        if (! dest.occupied[to])
+        {
+            plan.allowed  = true;
+            plan.fromSlot = from;
+            plan.toSlot   = to;
+            return plan;
+        }
+
+        // -1 means the destination rack is full. Refused rather than displacing
+        // whatever is at the far end out of the rack: see the header comment.
+        const int freeSlot = detail::freeBelowThenAbove (dest, to);
+        if (freeSlot < 0)
+            return plan;
+
+        plan.allowed  = true;
+        plan.fromSlot = from;
+        plan.toSlot   = to;
+        detail::emitShifts (plan, to, freeSlot);
+        return plan;
+    }
+
+    /** Where an address ends up once the plan has been applied.
+
+        Addresses that name neither the plugin being moved nor one the shift
+        displaced come back unchanged, which is most of them: the least
+        disturbance rule above exists to keep it that way.
+
+        The dragged plugin is tested first, and testing the shifts first would
+        answer identically: no shift ever reads the slot being vacated, because
+        that slot is what the shifts slide into, and for a move between racks
+        the two tests are about different inserts anyway. So the order is a
+        statement of which case is the clearer one to read, not a correctness
+        requirement, and `Research/fx-move-mutations.py` records a deliberate
+        swap of the two as a survivor for exactly that reason. What the order
+        does rest on is asserted directly instead, by the reorder sweep in
+        `Tests/FxMoveTest.cpp`: no shift may name the dragged slot. */
+    inline Address remap (const Plan& plan, int fromInsert, int toInsert, Address address) noexcept
+    {
+        if (! plan.movesAnything())
+            return address;
+
+        if (address.insert == fromInsert && address.slot == plan.fromSlot)
+            return { toInsert, plan.toSlot };
+
+        if (address.insert == toInsert)
+            for (int i = 0; i < plan.numShifts; ++i)
+                if (plan.shifts[i].from == address.slot)
+                    return { toInsert, plan.shifts[i].to };
+
+        return address;
+    }
+}

@@ -2,6 +2,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "AudioEngine.h"
 #include "AhpLookAndFeel.h"
+#include <map>
+#include <set>
 
 // The mixer: the master on the left, the 16 inserts in a compact grid that
 // wraps instead of stretching across the screen, and the effect rack for the
@@ -34,11 +36,28 @@ public:
 
         for (int k = 0; k < kNumFxSlots; ++k)
         {
-            auto* row = slots.add (new juce::TextButton());
+            auto* row = slots.add (new SlotButton());
             row->setWantsKeyboardFocus (false);
             row->setMouseClickGrabsKeyboardFocus (false);
             row->setColour (juce::TextButton::buttonColourId, Ahp::panel3);
-            row->onClick = [this, k] { if (onSlotClicked) onSlotClicked (selected, k); };
+            // Through clicked() rather than onClick, because onClick cannot
+            // tell which mouse button was used: see SlotButton.
+            row->onClickWithMods = [this, k] (const juce::ModifierKeys& mods)
+            {
+                // A right click on a slot that holds an effect offers to move
+                // it. An empty slot keeps the behaviour it has always had and
+                // opens the picker on either button: there is nothing in it to
+                // move, and a right click that did nothing at all would read as
+                // the studio having stopped responding.
+                if (mods.isPopupMenu() && rackFor (selected).isOccupied (k))
+                {
+                    showSlotMoveMenu (k);
+                    return;
+                }
+
+                if (onSlotClicked)
+                    onSlotClicked (selected, k);
+            };
             addAndMakeVisible (row);
 
             auto* power = powers.add (new juce::TextButton ("on"));
@@ -203,6 +222,9 @@ public:
             {
                 row->setButtonText (plugin->getName());
                 row->setColour (juce::TextButton::textColourOffId, bypassed ? Ahp::muted : Ahp::bone);
+                row->setTooltip ("Click to open, replace or remove it. Right click to move it to "
+                                 "another slot or another insert, which carries its settings, its "
+                                 "window and anything automating it with it.");
                 power->setVisible (true);
                 power->setButtonText (bypassed ? "off" : "on");
                 power->setToggleState (! bypassed, juce::dontSendNotification);
@@ -214,12 +236,18 @@ public:
                     name = d->getStringAttribute ("name", name);
                 row->setButtonText ("missing: " + name);
                 row->setColour (juce::TextButton::textColourOffId, Ahp::rec);
+                // Movable like any other effect. The state is all there is of
+                // it on this computer and it travels with the slot, so a rack
+                // can be arranged now and the plugin installed later.
+                row->setTooltip ("This effect is not installed on this computer. Its settings are "
+                                 "kept and come back when it is. Right click to move it.");
                 power->setVisible (false);
             }
             else
             {
                 row->setButtonText ("+  add effect");
                 row->setColour (juce::TextButton::textColourOffId, Ahp::muted);
+                row->setTooltip ("Click to load an effect into this slot");
                 power->setVisible (false);
             }
         }
@@ -2192,6 +2220,266 @@ private:
 
     void edited() { if (onEdited) onEdited(); }
 
+    //=========================================================================
+    // MOVING AN EFFECT
+    //
+    // The rules and the arithmetic are FxMove.h, which cites the manuals they
+    // came from. The engine carries the plan out. What is here is the two
+    // things only this class can do: see the whole of which slots are full, and
+    // put the project's own addresses through the same plan.
+    //=========================================================================
+
+    /** Which slots of an insert's rack are spoken for.
+
+        Not the same question as which ones hold a plugin. A project saved with
+        an effect this computer has no copy of keeps that effect's state in
+        `Project::missingFx` and gives the engine nothing, so the engine's rack
+        reads the slot as free. It is not free: the mixer draws it as "missing:
+        <name>", `ProjectIO` writes it back out from there, and installing the
+        plugin brings it back. A move that treated it as a gap would drop an
+        effect on top of it and that state would be gone, with nothing to say
+        so, which is why the wider view is the one that plans. */
+    FxMove::Rack rackFor (int insert) const
+    {
+        auto rack = engine.fxRack (insert);
+
+        for (int slot = 0; slot < kNumFxSlots && slot < rack.slots; ++slot)
+            if (project.missingFx.count (insert * kNumFxSlots + slot) > 0)
+                rack.occupied[slot] = true;
+
+        return rack;
+    }
+
+    /** Puts every address the project holds through a plan.
+
+        An automation curve names an effect parameter by
+        `(insert, fxSlot, paramIndex)`, and the missing plugin table is keyed on
+        the same pair. So a plugin that changes slot takes both with it, or it
+        leaves them aimed at whatever arrives in the slot it left, which is the
+        fault `Synth/ModMatrix.h` states in one line: losing a routing is a
+        patch that is less than it was, redirecting it is a patch that is wrong,
+        and the second is much worse because nothing about it looks broken.
+
+        **The modulator pass is defence and not a fix for anything today, and
+        that is worth stating rather than implying.** A `ModTarget` carries the
+        same fields and could name an effect slot, but nothing makes one that
+        does: `Project::assignModulation` writes `channelParam` and nothing
+        else, and `AudioEngine::applyModulation` reads nothing else, so a
+        modulator reaches an instrument channel's plugin and never a mixer
+        insert's. The pass costs nothing and is what stops this becoming a hole
+        the day modulators do reach an insert. An audit found the comments here
+        claiming it fixed a live fault; it does not.
+
+        Avid is the only vendor that documents what happens to automation here
+        and documents that it travels: "Inserts that are moved or duplicated
+        retain their original settings and automation", for a move "to a
+        different position on the same track or a different track".
+
+        Only `insertFxParam` names a slot. A curve on a fader or a pan names an
+        insert and nothing else, and moving an effect does not move those, so
+        they are left exactly alone rather than passed through a remap that
+        would happen to be the identity today. */
+    void remapAddresses (const FxMove::Plan& plan, int fromInsert, int toInsert)
+    {
+        const auto remapTarget = [&] (AutoTarget& target)
+        {
+            if (target.kind != AutoTargetKind::insertFxParam)
+                return;
+
+            const auto to = FxMove::remap (plan, fromInsert, toInsert,
+                                           { target.insert, target.fxSlot });
+            target.insert = to.insert;
+            target.fxSlot = to.slot;
+        };
+
+        // Once per curve, not once per clip holding one. Nothing in the studio
+        // today puts the same `AutoCurve` on two live clips, because every path
+        // that duplicates a clip goes through `Clip::deepCopy`, which gives the
+        // copy its own. Relying on that would be relying on something a later
+        // paste could change, and the cost of being wrong about it is a lane
+        // remapped twice: a plugin dragged from slot 6 to slot 3 lands at 3,
+        // and a second pass over the same curve reads 3 as a slot the shift
+        // moved and sends the lane on to 4. Redirected, silently, by the code
+        // written to stop exactly that.
+        std::set<AutoCurve*> seen;
+        for (auto& clip : project.clips)
+            if (clip.curve != nullptr && seen.insert (clip.curve.get()).second)
+                remapTarget (clip.curve->target);
+
+        for (auto& modulator : project.modulators)
+            for (auto& target : modulator.targets)
+                remapTarget (target);
+
+        // The missing plugin table is a map keyed by the same pair packed into
+        // one integer, so it is rebuilt rather than edited in place: moving an
+        // entry to a key that is still occupied by the entry about to move out
+        // of it would drop one of the two.
+        std::map<int, std::shared_ptr<juce::XmlElement>> remapped;
+        for (auto& [key, state] : project.missingFx)
+        {
+            const int insert = key / kNumFxSlots;
+            const int slot   = key % kNumFxSlots;
+            const auto to    = FxMove::remap (plan, fromInsert, toInsert, { insert, slot });
+            remapped[to.insert * kNumFxSlots + to.slot] = state;
+        }
+        project.missingFx = std::move (remapped);
+    }
+
+    /** One move: plan it over the whole truth, have the engine do it, and put
+        the project's addresses through the same plan. One plan, made once, so
+        the rack and the addresses cannot be arranged differently.
+
+        @returns false when nothing happened at all. */
+    bool moveFx (int fromInsert, int fromSlot, int toInsert, int toSlot)
+    {
+        const auto plan = fromInsert == toInsert
+                            ? FxMove::within (rackFor (fromInsert), fromSlot, toSlot)
+                            : FxMove::across (rackFor (fromInsert), fromSlot,
+                                              rackFor (toInsert), toSlot);
+
+        if (! engine.applyFxMove (plan, fromInsert, toInsert))
+            return false;
+
+        remapAddresses (plan, fromInsert, toInsert);
+        refresh();
+        edited();
+
+        // AND THE ENGINE HAS TO BE TOLD. Everything else this component does
+        // writes engine state directly, so `edited()` is enough: it marks the
+        // project dirty and retitles the window. The addresses are not engine
+        // state. Automation runs off `AudioEngine::Snapshot`, which holds
+        // COPIES of every target, and the only thing that rebuilds it is
+        // `MainComponent::pushArrangement` off `project.changed()`.
+        //
+        // Without this line the project is right and the engine is a move
+        // behind, so a lane on the effect that just moved drives whatever has
+        // arrived in the slot it left, every block, for as long as it plays.
+        // An audit found it, and the worst part was how it heals: the next
+        // unrelated edit anywhere pushes the arrangement, the lane snaps onto
+        // the right plugin, and what the curve did to the other one in the
+        // meantime stays.
+        project.changed();
+        return true;
+    }
+
+    /** Where a move to another insert lands: after everything already in that
+        rack, or in the lowest gap if there is no room after it, or -1 when the
+        rack is full.
+
+        A menu cannot show a drop position, so it has to choose one, and the
+        end of the chain is the only choice that cannot change what the
+        destination already sounds like: the newcomer processes what the rack
+        has already done rather than being spliced in front of it.
+
+        The lowest free slot was the first answer and it is wrong by exactly
+        that measure. An audit found the case: move a limiter to the master
+        while the master has slot 1 empty and an EQ in slot 2, which is what a
+        downward reorder of the master's own rack leaves behind, and the
+        limiter lands in front of the EQ. */
+    int appendSlot (int insert) const
+    {
+        const auto rack = rackFor (insert);
+
+        int lastOccupied = -1;
+        for (int slot = 0; slot < rack.slots; ++slot)
+            if (rack.occupied[slot])
+                lastOccupied = slot;
+
+        for (int slot = lastOccupied + 1; slot < rack.slots; ++slot)
+            if (! rack.occupied[slot])
+                return slot;
+
+        // Nothing free after the last effect, so the rack ends at slot 8 with
+        // something in it and the only room is a gap further up. Taking it is
+        // better than refusing a rack that plainly has a slot free, and the
+        // user can see where it landed and reorder from there.
+        for (int slot = 0; slot < rack.slots; ++slot)
+            if (! rack.occupied[slot])
+                return slot;
+
+        return -1;
+    }
+
+    void showSlotMoveMenu (int slot)
+    {
+        const auto rack = rackFor (selected);
+        if (! rack.isOccupied (slot))
+            return;
+
+        juce::PopupMenu menu;
+
+        // A move is refused outright while anything is recording, which is the
+        // one restriction Avid documents on this gesture. Said here rather than
+        // left to the engine's refusal, because a menu item that is offered,
+        // chosen, and then silently does nothing is a studio that looks broken:
+        // the reason is the point, and it is also a reason that goes away on
+        // its own as soon as the take ends.
+        if (engine.isRecordingAudio() || engine.isRecordingMidi())
+        {
+            menu.addItem (1, "Moving an effect is not available while recording", false, false);
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (slots[slot]),
+                                [] (int) {});
+            return;
+        }
+
+        // Named the way the one studio that documents a menu for this names
+        // them: Image-Line's "Move Up" moves the effect one slot up, and
+        // "Move Down" one slot down. One slot, not one effect, so a move into
+        // a gap is a move into the gap.
+        menu.addItem (1, "Move up",   slot > 0,                 false);
+        menu.addItem (2, "Move down", slot + 1 < rack.slots,     false);
+
+        juce::PopupMenu toSlot;
+        for (int k = 0; k < rack.slots; ++k)
+            toSlot.addItem (100 + k, "Slot " + juce::String (k + 1), k != slot, false);
+        menu.addSubMenu ("Move to slot", toSlot);
+
+        juce::PopupMenu toInsert;
+        for (int i = 0; i < kNumInserts; ++i)
+        {
+            if (i == selected)
+                continue;
+
+            // Insert 0 is the master, which is a destination like any other:
+            // moving a limiter to the master is the ordinary reason somebody
+            // would reach for this.
+            auto name = engine.insert (i).name;
+            if (name.isEmpty())
+                name = i == 0 ? "Master" : "Insert " + juce::String (i);
+
+            toInsert.addItem (200 + i, name, appendSlot (i) >= 0, false);
+        }
+        menu.addSubMenu ("Move to insert", toInsert);
+
+        juce::Component::SafePointer<MixerComponent> safe (this);
+        const int from   = slot;
+        const int insert = selected;   // the rack the menu was opened on, not
+                                       // whichever one is selected when it closes
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (slots[slot]),
+                            [safe, from, insert] (int result)
+        {
+            if (safe == nullptr || result == 0)
+                return;
+
+            if (result == 1)
+                safe->moveFx (insert, from, insert, from - 1);
+            else if (result == 2)
+                safe->moveFx (insert, from, insert, from + 1);
+            else if (result >= 100 && result < 200)
+                safe->moveFx (insert, from, insert, result - 100);
+            else if (result >= 200 && result < 200 + kNumInserts)
+            {
+                const int destination = result - 200;
+
+                // Asked again rather than remembered from when the menu was
+                // built: the rack it lands in is the rack as it is now.
+                const int landing = safe->appendSlot (destination);
+                if (landing >= 0)
+                    safe->moveFx (insert, from, destination, landing);
+            }
+        });
+    }
+
     // Set by the main window so the strip menu can clear a rack
     friend class MainComponent;
     std::function<void (int insert, int slot)> removeFxCallback;
@@ -2242,7 +2530,45 @@ private:
     juce::Rectangle<int>    rackArea, masterArea;
 
     juce::Label rackTitle, routing, sendsTitle;
-    juce::OwnedArray<juce::TextButton> slots, powers;
+    /** A rack slot's row.
+
+        It exists for one reason: `juce::Button::onClick` is handed no
+        modifiers, and asking the global ones which button was pressed does not
+        work from in there. `Button::mouseUp` passes its own `e.mods` down to
+        `sendClickMessage`, which passes them to this `clicked` and then calls
+        `onClick` with nothing, and the platform peers have already cleared the
+        mouse button bits out of `ModifierKeys::getCurrentModifiers()` before
+        the mouse up is dispatched: `withoutFlags (rightButtonModifier)` in
+        juce_XWindowSystem_linux.cpp, `updateModifiersWithMouseWParam` before
+        `doMouseEvent` in juce_Windowing_windows.cpp, and
+        `withoutFlags (getModifierForButtonNumber (...))` in
+        juce_NSViewComponentPeer_mac.mm. The event's modifiers survive because
+        `Component::internalMouseUp` builds it from the ones saved before the
+        release.
+
+        So a right click test inside `onClick` is false on Windows and Linux,
+        and on macOS it passes only for ctrl+click, which is how the first
+        version of the move menu came to be unreachable on two platforms out of
+        three. An audit found it, and it found four older uses of the same
+        idiom in this file which are no-ops for the same reason: see the entry
+        for 2026-12-12 in Research/BACKLOG.md.
+
+        Read out of the 9.0.3 sources rather than remembered. None of this
+        compiles in the sandbox and a click is not something a test here can
+        make happen. */
+    struct SlotButton  : public juce::TextButton
+    {
+        std::function<void (const juce::ModifierKeys&)> onClickWithMods;
+
+        void clicked (const juce::ModifierKeys& mods) override
+        {
+            if (onClickWithMods != nullptr)
+                onClickWithMods (mods);
+        }
+    };
+
+    juce::OwnedArray<SlotButton> slots;
+    juce::OwnedArray<juce::TextButton> powers;
     juce::OwnedArray<juce::ComboBox>   sendDest;
     juce::OwnedArray<juce::Slider>     sendAmount;
     juce::OwnedArray<juce::TextButton> sendTap;

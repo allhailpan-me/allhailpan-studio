@@ -1556,6 +1556,153 @@ void AudioEngine::setFx (int insertIndex, int slotIndex, std::unique_ptr<juce::A
         old->releaseResources();
 }
 
+FxMove::Rack AudioEngine::fxRack (int insertIndex) const noexcept
+{
+    FxMove::Rack rack;
+
+    // An insert that does not exist comes back with no slots in it, which every
+    // plan in FxMove.h refuses, rather than as an empty rack of the usual size,
+    // which they would happily plan a move over.
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts))
+        return rack;
+
+    rack.slots = kNumFxSlots;
+    for (int slot = 0; slot < kNumFxSlots; ++slot)
+        rack.occupied[(size_t) slot] = insertSlots[(size_t) insertIndex].fx[(size_t) slot].plugin != nullptr;
+
+    return rack;
+}
+
+bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toInsert)
+{
+    static_assert (kNumFxSlots <= FxMove::maxSlots,
+                   "FxMove::maxSlots has to cover a whole rack: a plan writes one shift per slot");
+
+    if (! juce::isPositiveAndBelow (fromInsert, kNumInserts)
+        || ! juce::isPositiveAndBelow (toInsert, kNumInserts))
+        return false;
+
+    if (! plan.allowed)
+        return false;
+
+    if (! plan.movesAnything())
+        return true;                  // dropped on its own slot: nothing to do, and nothing wrong
+
+    if (! juce::isPositiveAndBelow (plan.fromSlot, kNumFxSlots)
+        || ! juce::isPositiveAndBelow (plan.toSlot, kNumFxSlots)
+        || plan.numShifts > kNumFxSlots)
+        return false;
+
+    if ((plan.sameRack) != (fromInsert == toInsert))
+        return false;                 // a plan made for the other shape of move
+
+    // The one restriction Avid documents on this gesture: "Plug-ins cannot be
+    // moved or duplicated during recording". It is the right one to keep. A
+    // move changes which plugins sit in front of which, so it moves the
+    // compensation figure, and RecordAlign.h latches that figure once when a
+    // take starts precisely so it cannot move partway through a performance.
+    if (isRecordingAudio() || isRecordingMidi())
+        return false;
+
+    // Does the plan fit the rack this engine actually holds? The caller plans
+    // over a wider view of it, where a slot whose plugin is missing from this
+    // computer counts as occupied, so a shift may well read a slot that is
+    // empty in here. What may never happen is a shift arriving on a slot that
+    // still holds a plugin, because that overwrites it: an effect destroyed by
+    // a reorder, with its automation left addressing the one that replaced it.
+    // Walked through on a copy of the occupancy first so that a plan which does
+    // not fit is refused whole rather than applied halfway.
+    {
+        bool sourceFull[kNumFxSlots] {}, destFull[kNumFxSlots] {};
+        for (int slot = 0; slot < kNumFxSlots; ++slot)
+        {
+            sourceFull[slot] = insertSlots[(size_t) fromInsert].fx[(size_t) slot].plugin != nullptr;
+            destFull[slot]   = insertSlots[(size_t) toInsert].fx[(size_t) slot].plugin != nullptr;
+        }
+
+        bool* const dest = plan.sameRack ? sourceFull : destFull;
+        sourceFull[plan.fromSlot] = false;                 // the lift
+
+        for (int i = 0; i < plan.numShifts; ++i)
+        {
+            const auto shift = plan.shifts[i];
+            if (! juce::isPositiveAndBelow (shift.from, kNumFxSlots)
+                || ! juce::isPositiveAndBelow (shift.to, kNumFxSlots)
+                || dest[shift.to])
+                return false;
+
+            dest[shift.to]   = dest[shift.from];
+            dest[shift.from] = false;
+        }
+
+        if (dest[plan.toSlot])
+            return false;
+    }
+
+    auto& source = insertSlots[(size_t) fromInsert];
+    auto& dest   = insertSlots[(size_t) toInsert];
+    auto& sourceBypass = controls[(size_t) fromInsert].bypass;
+    auto& destBypass   = controls[(size_t) toInsert].bypass;
+
+    // Declared out here so that whatever it is holding when the lock goes is
+    // destroyed out here too. Today it comes out holding nothing worth freeing,
+    // because a slot with no plugin owns no allocation: setFx moves an empty
+    // scratch buffer and an empty lastAuto into a slot as it empties it. That
+    // is a property of one other function rather than of anything in here, so
+    // this does not lean on it. The audio thread only ever *tries* the graph
+    // lock, every moment it is held is a moment a block can be dropped, and a
+    // free is an allocator call like any other.
+    //
+    // Every step below is a swap rather than an assignment for the same reason,
+    // and the reason it works is in the headers rather than in anything this
+    // code does. juce::AudioBuffer's move assignment hands its allocation over
+    // through juce::HeapBlock, whose own move assignment is a pointer swap, so
+    // no buffer is ever freed by one of these. std::vector's is not: assigning
+    // over a non empty lastAuto frees it there and then. Swapping through a
+    // slot that is empty leaves every one of those frees to this local, after
+    // the lock. Read out of juce_AudioSampleBuffer.h and juce_HeapBlock.h at
+    // the 9.0.3 tag rather than remembered, because none of it compiles here.
+    FxSlot inTransit;
+
+    {
+        const juce::SpinLock::ScopedLockType lock (graphLock);
+
+        // The three steps FxMove::Plan specifies, in its order. The lift has to
+        // come first: a reorder slides the displaced run into the slot being
+        // vacated, so the first shift's destination is that slot, and shifting
+        // before lifting would overwrite the plugin being moved.
+        std::swap (inTransit, source.fx[(size_t) plan.fromSlot]);
+        const bool movedBypass = sourceBypass[(size_t) plan.fromSlot].load();
+        sourceBypass[(size_t) plan.fromSlot].store (false);
+
+        for (int i = 0; i < plan.numShifts; ++i)
+        {
+            const auto shift = plan.shifts[i];
+            std::swap (dest.fx[(size_t) shift.to], dest.fx[(size_t) shift.from]);
+
+            // Bypass belongs to the effect, not to the slot it is sitting in.
+            // Left behind, a displaced plugin comes back switched on and the
+            // one that took its place is silently switched off, which is a
+            // chain that no longer sounds like the one that was built.
+            destBypass[(size_t) shift.to].store (destBypass[(size_t) shift.from].load());
+            destBypass[(size_t) shift.from].store (false);
+        }
+
+        std::swap (dest.fx[(size_t) plan.toSlot], inTransit);
+        destBypass[(size_t) plan.toSlot].store (movedBypass);
+
+        // CLAUDE.md's standing rule, and this operation belongs on its list.
+        // A move between inserts changes what each insert's chain costs, so it
+        // moves the compensation figure for both of them and for everything
+        // lined up against them. A reorder inside one insert leaves the total
+        // alone for a plugin that reports a fixed latency, which is most of
+        // them, and nothing here may assume that of all of them.
+        updateLatency();
+    }
+
+    return true;
+}
+
 juce::AudioPluginInstance* AudioEngine::getFx (int insertIndex, int slotIndex) const noexcept
 {
     if (! juce::isPositiveAndBelow (insertIndex, kNumInserts) || ! juce::isPositiveAndBelow (slotIndex, kNumFxSlots))
