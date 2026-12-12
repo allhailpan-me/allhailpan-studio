@@ -7,6 +7,27 @@ Newest first.
 
 ---
 
+## 2026-12-12: the bandlimited read every audio clip is played through
+
+### What is being looked at
+
+`Source/ClipResampler.h`, merged in #98 on 2026-11-28 as "A bandlimited read
+for every audio clip, in place of the lerp", and never read by a hardening
+night since. It is 856 lines of JUCE free arithmetic, it is mutation tested by
+the session that wrote it, and it has never been audited by anybody who was not
+the author, which is the one thing `.claude/agents/auditor.md` says the audit is
+for.
+
+It is worth a night for the same reason `LatencyGraph.h` is. Every audio clip in
+the playlist is read through it, on playback and in the export, and nothing it
+can get wrong announces itself: a resampler that is slightly wrong does not
+error and does not crackle, it just puts grit on every sample in the session at
+a level nobody can place.
+
+Still to do: read the header and its test, mutation test with the sanitizers,
+check that the measured figures in the comments still reproduce, and audit the
+two places in `AudioEngine` that read through it.
+
 ## 2026-12-11: the noise shaping on the 16 bit export, which no night has read
 
 ### What is being looked at
