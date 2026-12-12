@@ -1645,12 +1645,13 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
     auto& destBypass   = controls[(size_t) toInsert].bypass;
 
     // Declared out here so that whatever it is holding when the lock goes is
-    // destroyed out here too. It ends up with the leftovers of the empty slot
-    // the plugin moved into, which can still be carrying the scratch buffer and
-    // the automation history the last plugin in that slot was given. The audio
-    // thread only ever *tries* the graph lock, so every moment this is held is
-    // a moment a block can be dropped, and a free is an allocator call like any
-    // other.
+    // destroyed out here too. Today it comes out holding nothing worth freeing,
+    // because a slot with no plugin owns no allocation: setFx moves an empty
+    // scratch buffer and an empty lastAuto into a slot as it empties it. That
+    // is a property of one other function rather than of anything in here, so
+    // this does not lean on it. The audio thread only ever *tries* the graph
+    // lock, every moment it is held is a moment a block can be dropped, and a
+    // free is an allocator call like any other.
     //
     // Every step below is a swap rather than an assignment for the same reason,
     // and the reason it works is in the headers rather than in anything this

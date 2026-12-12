@@ -561,12 +561,13 @@ public:
         plan that disagreed with the one that was applied is an automation lane
         pointing at the wrong plugin.
 
-        **And the caller owes the project the remap.** `FxMove::remap` says
-        where every `(insert, slot)` address went, and an automation curve, a
-        modulator routing and the missing plugin table all address a slot that
-        way. `MixerComponent::moveFx` is the one caller, makes the plan from
-        both halves of the truth, and does the remap with the same plan it
-        passed in here.
+        **And the caller owes the project the remap, and the engine the new
+        arrangement.** `FxMove::remap` says where every `(insert, slot)` address
+        went, and an automation curve and the missing plugin table both address
+        a slot that way. Rewriting them is not enough on its own: this engine
+        runs automation off a `Snapshot` holding copies of those addresses, so
+        the move is only finished once the arrangement has been pushed again.
+        `MixerComponent::moveFx` is the one caller and does all three.
 
         @returns false when nothing was done: a plan that was refused, an index
                  out of range, a plan that does not fit the rack this engine can

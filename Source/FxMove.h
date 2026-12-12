@@ -61,12 +61,19 @@
 
       Shifting toward the slot the plugin is leaving agrees with Cubase for
       every upward drag, agrees with the five list shaped studios for both
-      directions, can never fail inside one rack, and moves the fewest plugins.
-      That last part matters here for a reason it does not matter in Cubase:
-      every plugin that changes slot is an automation lane that has to be
-      remapped, so the least disturbance rule is also the least remapping rule.
-      A tie between a free slot above and one below goes downward, which is the
-      direction Steinberg documents.
+      directions, and can never fail inside one rack, because that slot is
+      itself the room.
+
+      **It does not move the fewest plugins, and an earlier version of this
+      paragraph claimed it did.** Looking for the nearest gap in either
+      direction moves fewer: measured over every reorder of an eight slot rack
+      that does anything, 7168 of them, this rule emits more shifts in 334 and
+      the worst case is six against one. Every extra shift is another
+      automation lane to remap, so the rule chosen is the more expensive one on
+      the measure that matters most here. It is still the right one, for the
+      reason below, and the comment said otherwise until an audit measured it:
+      a justification that is present, plausible and wrong, sitting where the
+      next person would read it as the reason not to change the code.
 
     - **A move to another insert is refused when the destination rack is full**,
       rather than displacing a plugin out of it. Nothing documents the full rack
@@ -84,13 +91,16 @@
 
     WHY THE REMAP IS IN HERE TOO
 
-    An automation curve and a modulator routing address an effect parameter by
+    An automation curve addresses an effect parameter by
     `(insert, fxSlot, paramIndex)`. A plugin that changes slot therefore leaves
     every lane aimed at it pointing at whatever now sits in the old slot, which
     is the fault `Synth/ModMatrix.h` exists to prevent, in its own words: losing
     a routing is a patch that is less than it was, redirecting it is a patch
     that is wrong, and the second is much worse because nothing about it looks
-    broken. The only studio that documents what happens to automation says it
+    broken. A modulator routing carries the same fields and nothing in the
+    studio points one at an effect slot today, so the remap covers it as
+    defence rather than as a fix: `MixerComponent::remapAddresses` says which is
+    which. The only studio that documents what happens to automation says it
     travels, in Avid's Plug-In Inserts help: "Inserts that are moved or
     duplicated retain their original settings and automation", for a move "to a
     different position on the same track or a different track". Apple agrees for

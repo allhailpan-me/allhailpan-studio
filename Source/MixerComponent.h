@@ -36,25 +36,20 @@ public:
 
         for (int k = 0; k < kNumFxSlots; ++k)
         {
-            auto* row = slots.add (new juce::TextButton());
+            auto* row = slots.add (new SlotButton());
             row->setWantsKeyboardFocus (false);
             row->setMouseClickGrabsKeyboardFocus (false);
             row->setColour (juce::TextButton::buttonColourId, Ahp::panel3);
-            row->onClick = [this, k]
+            // Through clicked() rather than onClick, because onClick cannot
+            // tell which mouse button was used: see SlotButton.
+            row->onClickWithMods = [this, k] (const juce::ModifierKeys& mods)
             {
                 // A right click on a slot that holds an effect offers to move
-                // it. juce::Button does not filter on which mouse button, which
-                // is the same thing the arm and monitor override buttons on the
-                // strip each carry a guard for, so without this a right click
-                // would open the move menu and the add or replace menu one on
-                // top of the other.
-                //
-                // An empty slot keeps the behaviour it has always had and opens
-                // the picker on either button: there is nothing in it to move,
-                // and a right click that did nothing at all would read as the
-                // studio having stopped responding.
-                if (juce::ModifierKeys::getCurrentModifiers().isPopupMenu()
-                    && rackFor (selected).isOccupied (k))
+                // it. An empty slot keeps the behaviour it has always had and
+                // opens the picker on either button: there is nothing in it to
+                // move, and a right click that did nothing at all would read as
+                // the studio having stopped responding.
+                if (mods.isPopupMenu() && rackFor (selected).isOccupied (k))
                 {
                     showSlotMoveMenu (k);
                     return;
@@ -2257,13 +2252,23 @@ private:
 
     /** Puts every address the project holds through a plan.
 
-        An automation curve and a modulator routing name an effect parameter by
+        An automation curve names an effect parameter by
         `(insert, fxSlot, paramIndex)`, and the missing plugin table is keyed on
-        the same pair. So a plugin that changes slot takes all three with it, or
-        it leaves them aimed at whatever arrives in the slot it left, which is
-        the fault `Synth/ModMatrix.h` states in one line: losing a routing is a
+        the same pair. So a plugin that changes slot takes both with it, or it
+        leaves them aimed at whatever arrives in the slot it left, which is the
+        fault `Synth/ModMatrix.h` states in one line: losing a routing is a
         patch that is less than it was, redirecting it is a patch that is wrong,
         and the second is much worse because nothing about it looks broken.
+
+        **The modulator pass is defence and not a fix for anything today, and
+        that is worth stating rather than implying.** A `ModTarget` carries the
+        same fields and could name an effect slot, but nothing makes one that
+        does: `Project::assignModulation` writes `channelParam` and nothing
+        else, and `AudioEngine::applyModulation` reads nothing else, so a
+        modulator reaches an instrument channel's plugin and never a mixer
+        insert's. The pass costs nothing and is what stops this becoming a hole
+        the day modulators do reach an insert. An audit found the comments here
+        claiming it fixed a live fault; it does not.
 
         Avid is the only vendor that documents what happens to automation here
         and documents that it travels: "Inserts that are moved or duplicated
@@ -2338,20 +2343,60 @@ private:
         remapAddresses (plan, fromInsert, toInsert);
         refresh();
         edited();
+
+        // AND THE ENGINE HAS TO BE TOLD. Everything else this component does
+        // writes engine state directly, so `edited()` is enough: it marks the
+        // project dirty and retitles the window. The addresses are not engine
+        // state. Automation runs off `AudioEngine::Snapshot`, which holds
+        // COPIES of every target, and the only thing that rebuilds it is
+        // `MainComponent::pushArrangement` off `project.changed()`.
+        //
+        // Without this line the project is right and the engine is a move
+        // behind, so a lane on the effect that just moved drives whatever has
+        // arrived in the slot it left, every block, for as long as it plays.
+        // An audit found it, and the worst part was how it heals: the next
+        // unrelated edit anywhere pushes the arrangement, the lane snaps onto
+        // the right plugin, and what the curve did to the other one in the
+        // meantime stays.
+        project.changed();
         return true;
     }
 
-    /** The first slot of an insert nothing is using, or -1 when the rack is
-        full. What the menu's move to another insert lands on, so that the
-        gesture that cannot show a drop position cannot displace anything
-        either: it appends, the way loading an effect into the next free slot
-        would. */
-    int firstFreeSlot (int insert) const
+    /** Where a move to another insert lands: after everything already in that
+        rack, or in the lowest gap if there is no room after it, or -1 when the
+        rack is full.
+
+        A menu cannot show a drop position, so it has to choose one, and the
+        end of the chain is the only choice that cannot change what the
+        destination already sounds like: the newcomer processes what the rack
+        has already done rather than being spliced in front of it.
+
+        The lowest free slot was the first answer and it is wrong by exactly
+        that measure. An audit found the case: move a limiter to the master
+        while the master has slot 1 empty and an EQ in slot 2, which is what a
+        downward reorder of the master's own rack leaves behind, and the
+        limiter lands in front of the EQ. */
+    int appendSlot (int insert) const
     {
         const auto rack = rackFor (insert);
+
+        int lastOccupied = -1;
+        for (int slot = 0; slot < rack.slots; ++slot)
+            if (rack.occupied[slot])
+                lastOccupied = slot;
+
+        for (int slot = lastOccupied + 1; slot < rack.slots; ++slot)
+            if (! rack.occupied[slot])
+                return slot;
+
+        // Nothing free after the last effect, so the rack ends at slot 8 with
+        // something in it and the only room is a gap further up. Taking it is
+        // better than refusing a rack that plainly has a slot free, and the
+        // user can see where it landed and reorder from there.
         for (int slot = 0; slot < rack.slots; ++slot)
             if (! rack.occupied[slot])
                 return slot;
+
         return -1;
     }
 
@@ -2362,6 +2407,21 @@ private:
             return;
 
         juce::PopupMenu menu;
+
+        // A move is refused outright while anything is recording, which is the
+        // one restriction Avid documents on this gesture. Said here rather than
+        // left to the engine's refusal, because a menu item that is offered,
+        // chosen, and then silently does nothing is a studio that looks broken:
+        // the reason is the point, and it is also a reason that goes away on
+        // its own as soon as the take ends.
+        if (engine.isRecordingAudio() || engine.isRecordingMidi())
+        {
+            menu.addItem (-1, "Moving an effect is not available while recording", false, false);
+            juce::Component::SafePointer<MixerComponent> safeThis (this);
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (slots[slot]),
+                                [safeThis] (int) {});
+            return;
+        }
 
         // Named the way the one studio that documents a menu for this names
         // them: Image-Line's "Move Up" moves the effect one slot up, and
@@ -2388,7 +2448,7 @@ private:
             if (name.isEmpty())
                 name = i == 0 ? "Master" : "Insert " + juce::String (i);
 
-            toInsert.addItem (200 + i, name, firstFreeSlot (i) >= 0, false);
+            toInsert.addItem (200 + i, name, appendSlot (i) >= 0, false);
         }
         menu.addSubMenu ("Move to insert", toInsert);
 
@@ -2409,7 +2469,7 @@ private:
             else if (result >= 200 && result < 200 + kNumInserts)
             {
                 const int destination = result - 200;
-                const int landing     = safe->firstFreeSlot (destination);
+                const int landing     = safe->appendSlot (destination);
                 if (landing >= 0)
                     safe->moveFx (safe->selected, from, destination, landing);
             }
@@ -2466,7 +2526,45 @@ private:
     juce::Rectangle<int>    rackArea, masterArea;
 
     juce::Label rackTitle, routing, sendsTitle;
-    juce::OwnedArray<juce::TextButton> slots, powers;
+    /** A rack slot's row.
+
+        It exists for one reason: `juce::Button::onClick` is handed no
+        modifiers, and asking the global ones which button was pressed does not
+        work from in there. `Button::mouseUp` passes its own `e.mods` down to
+        `sendClickMessage`, which passes them to this `clicked` and then calls
+        `onClick` with nothing, and the platform peers have already cleared the
+        mouse button bits out of `ModifierKeys::getCurrentModifiers()` before
+        the mouse up is dispatched: `withoutFlags (rightButtonModifier)` in
+        juce_XWindowSystem_linux.cpp, `updateModifiersWithMouseWParam` before
+        `doMouseEvent` in juce_Windowing_windows.cpp, and
+        `withoutFlags (getModifierForButtonNumber (...))` in
+        juce_NSViewComponentPeer_mac.mm. The event's modifiers survive because
+        `Component::internalMouseUp` builds it from the ones saved before the
+        release.
+
+        So a right click test inside `onClick` is false on Windows and Linux,
+        and on macOS it passes only for ctrl+click, which is how the first
+        version of the move menu came to be unreachable on two platforms out of
+        three. An audit found it, and it found four older uses of the same
+        idiom in this file which are no-ops for the same reason: see the entry
+        for 2026-12-12 in Research/BACKLOG.md.
+
+        Read out of the 9.0.3 sources rather than remembered. None of this
+        compiles in the sandbox and a click is not something a test here can
+        make happen. */
+    struct SlotButton  : public juce::TextButton
+    {
+        std::function<void (const juce::ModifierKeys&)> onClickWithMods;
+
+        void clicked (const juce::ModifierKeys& mods) override
+        {
+            if (onClickWithMods != nullptr)
+                onClickWithMods (mods);
+        }
+    };
+
+    juce::OwnedArray<SlotButton> slots;
+    juce::OwnedArray<juce::TextButton> powers;
     juce::OwnedArray<juce::ComboBox>   sendDest;
     juce::OwnedArray<juce::Slider>     sendAmount;
     juce::OwnedArray<juce::TextButton> sendTap;

@@ -30,13 +30,22 @@
 //     order they went in. A chain is an order, so an operation that quietly
 //     reorders something else has changed the sound of a strip the user was
 //     not editing.
-//   * NOTHING OUTSIDE THE SPAN MOVES. Every slot that is neither the dragged
-//     plugin's nor inside the shifted run keeps its occupant and its number.
-//     That is the property that distinguishes the rule the header cites, which
-//     slides the shortest run into the nearest gap, from a list reorder that
-//     closes every gap behind it. Without this check both implementations pass
-//     everything else, and the difference between them is every automation
-//     lane in the project.
+//   * THE SHIFTED RUN STAYS BETWEEN THE TWO SLOTS. For a reorder, no shift
+//     may name a slot outside the span from the dragged plugin's slot to the
+//     one it was dropped on, and there may be no more shifts than there are
+//     slots between them. That is what distinguishes the rule the header
+//     cites, which slides a run into the gap being vacated, from a list
+//     reorder that closes every gap behind it, and every extra slot it moves
+//     is another automation lane to remap.
+//
+//     Its first version was a check that every slot outside the span kept its
+//     occupant, which reads like the same thing and cannot fail: the applier
+//     below only ever writes the slots the plan names, and the loop skipped
+//     exactly those. An audit measured it against all 23 mutations in
+//     Research/fx-move-mutations.py and it caught none of them. A property
+//     that restates what the code it is checking already did is the kind of
+//     test this project warns about, so it is bounded against the request
+//     rather than against the plan now.
 //
 //   ./Tests/run.sh
 // ---------------------------------------------------------------------------
@@ -264,20 +273,24 @@ void sweepReorder()
                                == withoutId (inOrder (before, slots), dragged),
                            what + ": the order of the plugins nobody dragged changed");
 
-                    // Nothing outside the dragged slot and the shifted run may
-                    // move. This is the property that says the rule cited is
-                    // the rule implemented.
-                    for (int slot = 0; slot < slots; ++slot)
+                    // The run that moves lives between the two slots the user
+                    // named, and is no longer than the gap between them. Bounded
+                    // against what was ASKED FOR rather than against the plan,
+                    // which is what makes it a property rather than a restatement
+                    // of the plan: a rule that slid a run away from the vacated
+                    // slot, or one slot too far, breaks it here.
+                    const int low  = from < to ? from : to;
+                    const int high = from < to ? to : from;
+
+                    check (plan.numShifts <= high - low,
+                           what + ": more slots were shifted than lie between the two");
+
+                    for (int i = 0; i < plan.numShifts; ++i)
                     {
-                        if (slot == from || slot == to)
-                            continue;
-                        bool touched = false;
-                        for (int i = 0; i < plan.numShifts; ++i)
-                            touched = touched || plan.shifts[i].from == slot
-                                              || plan.shifts[i].to == slot;
-                        if (! touched)
-                            check (after[(size_t) slot] == before[(size_t) slot],
-                                   what + ": a slot outside the shifted run changed");
+                        const auto shift = plan.shifts[i];
+                        check (shift.from >= low && shift.from <= high
+                                   && shift.to >= low && shift.to <= high,
+                               what + ": a shift reached outside the two slots named");
                     }
 
                     checkAddresses (plan, 3, 3, before, before, after, after,
