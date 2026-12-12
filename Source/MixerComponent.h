@@ -2416,10 +2416,9 @@ private:
         // its own as soon as the take ends.
         if (engine.isRecordingAudio() || engine.isRecordingMidi())
         {
-            menu.addItem (-1, "Moving an effect is not available while recording", false, false);
-            juce::Component::SafePointer<MixerComponent> safeThis (this);
+            menu.addItem (1, "Moving an effect is not available while recording", false, false);
             menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (slots[slot]),
-                                [safeThis] (int) {});
+                                [] (int) {});
             return;
         }
 
@@ -2453,25 +2452,30 @@ private:
         menu.addSubMenu ("Move to insert", toInsert);
 
         juce::Component::SafePointer<MixerComponent> safe (this);
-        const int from = slot;
+        const int from   = slot;
+        const int insert = selected;   // the rack the menu was opened on, not
+                                       // whichever one is selected when it closes
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (slots[slot]),
-                            [safe, from] (int result)
+                            [safe, from, insert] (int result)
         {
             if (safe == nullptr || result == 0)
                 return;
 
             if (result == 1)
-                safe->moveFx (safe->selected, from, safe->selected, from - 1);
+                safe->moveFx (insert, from, insert, from - 1);
             else if (result == 2)
-                safe->moveFx (safe->selected, from, safe->selected, from + 1);
+                safe->moveFx (insert, from, insert, from + 1);
             else if (result >= 100 && result < 200)
-                safe->moveFx (safe->selected, from, safe->selected, result - 100);
+                safe->moveFx (insert, from, insert, result - 100);
             else if (result >= 200 && result < 200 + kNumInserts)
             {
                 const int destination = result - 200;
-                const int landing     = safe->appendSlot (destination);
+
+                // Asked again rather than remembered from when the menu was
+                // built: the rack it lands in is the rack as it is now.
+                const int landing = safe->appendSlot (destination);
                 if (landing >= 0)
-                    safe->moveFx (safe->selected, from, destination, landing);
+                    safe->moveFx (insert, from, destination, landing);
             }
         });
     }
