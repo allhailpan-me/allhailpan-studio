@@ -21,6 +21,7 @@
 #include "SendTap.h"
 #include "StripInput.h"
 #include "MeterTap.h"
+#include "FxMove.h"
 #include "MeterBallistics.h"
 #include "MonitorRule.h"
 #include "TransportSilence.h"
@@ -540,6 +541,51 @@ public:
     void setSoloSettings (float soloMuteGain, bool soloOverridesMute, bool exclusive);
 
     void setFx (int insert, int slot, std::unique_ptr<juce::AudioPluginInstance>);
+
+    /** Carries out a move worked out by `FxMove.h`: an effect to another slot
+        in its own insert's rack, or to another insert's.
+
+        The instance itself changes hands rather than being recreated, which is
+        the whole reason this exists. Its settings, its open editor window and
+        the parameter pointers automation writes through all survive a move,
+        where the only way to reorder before this was to remove the effect and
+        load it again, and loading it again gave back a plugin at its defaults.
+
+        **The plan is made by the caller and not in here, and that is
+        deliberate.** A slot can hold something this engine has no instance for:
+        a plugin that is not installed on this computer leaves its saved state
+        in `Project::missingFx` and nothing in `insertSlots`. As far as the
+        project, the rack display and the file are concerned that slot is
+        occupied, so a move has to shift it like any other, and only the caller
+        can see it. Two views of which slots are full would be two plans, and a
+        plan that disagreed with the one that was applied is an automation lane
+        pointing at the wrong plugin.
+
+        **And the caller owes the project the remap.** `FxMove::remap` says
+        where every `(insert, slot)` address went, and an automation curve, a
+        modulator routing and the missing plugin table all address a slot that
+        way. `MixerComponent::moveFx` is the one caller, makes the plan from
+        both halves of the truth, and does the remap with the same plan it
+        passed in here.
+
+        @returns false when nothing was done: a plan that was refused, an index
+                 out of range, a plan that does not fit the rack this engine can
+                 see, or a recorder running. Moving a plugin mid take is the one
+                 restriction Avid documents on this gesture ("Plug-ins cannot be
+                 moved or duplicated during recording"), and it protects what
+                 `RecordAlign.h` latches its figure to protect: a compensation
+                 figure that moved partway through a capture would put a join in
+                 the middle of somebody's performance. True means the move
+                 happened in full; there is no half of it to undo.
+    */
+    bool applyFxMove (const FxMove::Plan& plan, int fromInsert, int toInsert);
+
+    /** The occupancy of one insert's rack as this engine sees it, which is the
+        plugins it actually holds. A caller that also knows about slots whose
+        plugin is missing from this computer has to add those: see
+        `applyFxMove`. Read without the graph lock, as `getFx` is, because the
+        message thread is the only one that ever loads or moves an effect. */
+    FxMove::Rack fxRack (int insert) const noexcept;
 
     /** Bypassing changes how long that insert's path is, so it goes through
         here rather than the atomic directly: delay compensation is recomputed
