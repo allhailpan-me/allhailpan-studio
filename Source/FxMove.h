@@ -334,10 +334,15 @@ namespace FxMove
         displaced come back unchanged, which is most of them: the least
         disturbance rule above exists to keep it that way.
 
-        Order matters in here. The dragged plugin is tested first because its
-        old slot is treated as free by the shifts, so no shift ever reads it,
-        and testing the shifts first would still be correct but would hide that
-        invariant rather than rest on it. */
+        The dragged plugin is tested first, and testing the shifts first would
+        answer identically: no shift ever reads the slot being vacated, because
+        that slot is what the shifts slide into, and for a move between racks
+        the two tests are about different inserts anyway. So the order is a
+        statement of which case is the clearer one to read, not a correctness
+        requirement, and `Research/fx-move-mutations.py` records a deliberate
+        swap of the two as a survivor for exactly that reason. What the order
+        does rest on is asserted directly instead, by the reorder sweep in
+        `Tests/FxMoveTest.cpp`: no shift may name the dragged slot. */
     inline Address remap (const Plan& plan, int fromInsert, int toInsert, Address address) noexcept
     {
         if (! plan.movesAnything())

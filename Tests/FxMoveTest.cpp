@@ -534,6 +534,53 @@ void checkDocumentedShapes()
         const Ids want { 0, 2, 0, 0, 3, 0, 1, 0 };
         check (after == want, "a drop into a gap did not leave the rack alone");
     }
+
+    // A move to another insert has no vacated slot in the destination to slide
+    // toward, so the direction there is Steinberg's documented one and the
+    // occupant goes DOWN: "this effect is moved to the next insert slot".
+    //
+    // Pinned because nothing else can see it. Sliding the destination's run
+    // upward instead satisfies every property in this file: the order is
+    // preserved either way, nothing is created or destroyed, and the addresses
+    // follow. The direction is a citation rather than a consequence, so it is
+    // checked against the citation. A mutation that reversed it survived the
+    // whole of the rest of this file.
+    //
+    // The rack here has a gap on BOTH sides of the destination, which is the
+    // only shape that can tell the directions apart: with a gap only below,
+    // the rule that searches upward first finds nothing there and falls back
+    // to the same answer. A pinned case without a gap above proves nothing,
+    // which is how the first version of this check let a reversed search pass.
+    {
+        const Ids source { 9, 0, 0, 0, 0, 0, 0, 0 };
+        const Ids dest   { 0, 1, 2, 0, 3, 0, 0, 0 };
+        Ids sourceAfter = source, destAfter = dest;
+        applyPlan (FxMove::across (occupancyOf (source, maxSlots), 0,
+                                   occupancyOf (dest, maxSlots), 1),
+                   sourceAfter, destAfter, "across");
+
+        const Ids wantDest { 0, 9, 1, 2, 3, 0, 0, 0 };
+        check (destAfter == wantDest,
+               "a drop on another insert's occupied slot did not push the occupant down");
+        check (sourceAfter == Ids { 0, 0, 0, 0, 0, 0, 0, 0 },
+               "the source rack did not simply lose the plugin");
+    }
+
+    // Upward only when there is no room below at all, which no manual reaches
+    // and which is the alternative to refusing a drop into a rack that plainly
+    // has a slot free in it.
+    {
+        const Ids source { 9, 0, 0, 0, 0, 0, 0, 0 };
+        const Ids dest   { 0, 1, 2, 3, 4, 5, 6, 7 };
+        Ids sourceAfter = source, destAfter = dest;
+        applyPlan (FxMove::across (occupancyOf (source, maxSlots), 0,
+                                   occupancyOf (dest, maxSlots), 2),
+                   sourceAfter, destAfter, "across, full below");
+
+        const Ids wantDest { 1, 2, 9, 3, 4, 5, 6, 7 };
+        check (destAfter == wantDest,
+               "a drop with no room below did not slide the run up into the only gap");
+    }
 }
 
 } // namespace
