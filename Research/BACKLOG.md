@@ -513,18 +513,32 @@ quotes are in the pull request; the decisions they settle are here.
 
 ### What was decided where the references do not reach
 
-- **Room is made by shifting the shortest run of occupied slots into the
-  nearest free slot, and for a move within one insert the slot being vacated
-  counts as free.** Cubase's sentence is a single step downward and is silent
-  about the direction when the drag goes down the rack, about a cascade that
-  meets a second occupied slot, and about a rack with no room below. Shifting
-  toward the slot the plugin is leaving agrees with Cubase for every upward
-  drag, agrees with the five list shaped hosts for both directions, can never
-  fail within an insert, and moves the fewest plugins, which matters here for a
-  reason it does not matter in Cubase: every plugin that changes slot is a
-  lane that has to be remapped, so the minimum disturbance rule is also the
-  minimum remapping rule. A tie between a free slot above and below goes
-  downward, which is the documented direction.
+- **Room is made by sliding the run of occupied slots between the destination
+  and the first free slot in the direction of the slot being vacated.** Cubase's
+  sentence is a single step downward, and it is silent about which way to push
+  when the drag goes down the rack, about a cascade that meets a second occupied
+  slot, and about a rack with no room below at all, which an eight slot rack
+  meets far sooner than its sixteen.
+
+  Sliding toward the slot the plugin is leaving agrees with Cubase for every
+  upward drag, agrees with the five list shaped studios for both directions, and
+  can never fail inside one rack, because that slot is itself the room.
+
+  **It is also the only one of the candidate rules that makes a downward drag
+  do anything.** The first version of the header looked for the nearest free
+  slot in either direction instead, with ties going downward, on the argument
+  that moving the fewest plugins means remapping the fewest automation lanes.
+  Dropping A, in slot 1, onto slot 2 where B sat then pushed B down to slot 3
+  and left A at 2, so the rack came out as A then B: A was in the slot it was
+  dropped on, every count and conservation property held, and the order, which
+  is the entire point of the gesture, had not changed. The test's there and back
+  sweep failed on 377 racks and is the only thing that said so. Recorded because
+  the wrong rule is the one that sounds more careful.
+
+  A move between racks has no vacated slot in the destination to aim at, so
+  there the run slides downward, which is Steinberg's documented direction, and
+  upward only when the rack has room but none of it below.
+
 - **A move to another insert is refused when the destination rack is full**,
   rather than displacing a plugin out of it. Nothing documents the full rack
   case, and displacing would destroy an instance and its automation on a mouse
