@@ -24,22 +24,201 @@ can get wrong announces itself: a resampler that is slightly wrong does not
 error and does not crackle, it just puts grit on every sample in the session at
 a level nobody can place.
 
-### Picked up again on 2026-12-15
+### Picked up and finished on 2026-12-15
 
 The night of 2026-12-12 was cut off after opening the draft and got no further
 than this note, so nothing below it had been done. Resumed from the same branch.
 
-Baseline: `ClipResamplerTest` builds and passes with the `Tests/run.sh`
-sanitizer flags in 1.3 seconds, and the two figures the header quotes for the
-overshoot reproduce exactly: worst case gain 2.9534, which is the 9.4 dB the
-header states, and a full scale square wave at 1.2816, which is its 2.15 dB.
+### Nothing in the shipped read is wrong
 
-Both engine call sites read: `renderAudioClips` for playback, which
-`renderOffline` calls over the same snapshot so a bounce cannot disagree, and
-`renderPreview` for the browser audition.
+Said first and plainly, because a clean audit is a result and this one is
+mostly clean. Forty five deliberate breakages, compiled with the `Tests/run.sh`
+sanitizer flags, found no fault in what the studio actually plays. Every figure
+the header quotes was re-measured and every one of them reproduces, including
+the two it is most exposed on: the worst case read gain is 2.9534, which is the
+9.4 dB above full scale the header states, and a full scale square wave reads
+1.2816, which is its 2.15 dB. The probe's raw per phase figure reproduces to the
+decimal: -132.8 dB.
 
-Still to do: mutation test with the sanitizers, check the rest of the measured
-figures, and decide on the survivors.
+Both engine call sites were read. `renderAudioClips` serves playback and
+`renderOffline` calls that same function over the same snapshot, so a bounce
+cannot disagree with what was heard, which is the rule in `CLAUDE.md` that this
+header's own comment says it is keeping. `renderPreview` serves the browser
+audition.
+
+### What was wrong was the test, in two places, and a comment, in two more
+
+**The per phase normalisation was not being checked at all.** The existing
+check runs on the shipped kernel, and on the shipped kernel it cannot see the
+normalisation: the raw table's worst per phase sum is already 2.88e-07 out as
+stored in float, which is -130.8 dB, so a threshold loose enough not to be a
+test of float rounding passes the unnormalised table too. Three separate
+breakages proved it rather than it being inferred: removing `normalisePerPhase`
+entirely, indexing its scale by the crossing rather than the phase, and taking
+the phase sum over one tap too many all survived the whole suite.
+
+The header is not wrong about this and says the same thing in as many words:
+against a 120 dB target the step is "a nicety that costs nothing at build time
+rather than the necessity it was in the oversampler". That is true of the kernel
+as shipped and it is not true of the code, which takes three parameters and is
+asked for other designs by the probe. The property is now asserted on six short,
+weakly attenuated designs whose raw per phase sums are wrong by up to 15 per
+cent, where the three breakages move the answer by six orders of magnitude,
+and through an actual read as well as through `phaseSum`, because `phaseSum` is
+a second expression of the same arithmetic and a read is what the studio does.
+
+**The cutoff fraction was unchecked, and it is the parameter whose whole job is
+to keep a measurement honest.** Nothing in the studio passes anything but 1, so
+deleting `cutoffFraction` from the sinc's argument changed nothing the suite
+measures and survived. What it would have changed is
+`Tests/ClipResampleProbe.cpp`, which exists so the header's table of backed off
+cutoffs can be re-run, and which would then have printed one kernel three times
+under three different headings rather than failing. A probe whose parameter has
+stopped working does not fail, it agrees with itself. It is measured by
+transform now and the two kernels are 139 dB apart at the probe frequency.
+
+**The paragraph on `maxTrackedStep` had drifted twice.** It said `followTempo`
+sets the stretch from a tempo ratio "with no clamp at that site at all";
+`retuneTempoFollowers` clamps it to [0.1, 10] now, as do both other sites that
+set a stretch. And it said clamping the stretch to four "is a change in
+`Project.h`, which an open pull request holds". **There is no such pull
+request**, and this night went looking for it through every open one. That is
+the worse of the two, because a comment pointing at work somebody else is
+supposedly doing is how a known gap stops being anybody's, so the correction
+says so rather than quietly deleting the sentence.
+
+Correcting both moves the figure. The claim was that the engine can ask for a
+step past the tracked limit "by about a factor of three". The stretch clamp
+alone allows 43.5, a 192 kHz file at ten times speed in a 44.1 kHz session,
+which is eleven times the step the cutoff follows. And the path that actually
+matters is the warp slope, which `WarpMap.h` clamps below and not above at all
+five sites that compute it, so a **warped clip's step has no bound at all**.
+Both are pinned in the test now, with the 10 the first depends on written down
+beside the assertion that uses it, since `Project.h` needs JUCE and cannot be
+reached from a test.
+
+No clamp is proposed here. It would make a clip played fast sound different
+rather than alias, which is a decision about the product and not about this
+kernel.
+
+### Mutation testing
+
+`Research/clip-resampler-mutations.py`, 45 breakages, compiled with address and
+undefined behaviour sanitizers and `-D_GLIBCXX_ASSERTIONS` exactly as
+`Tests/run.sh` has them. That last flag matters more here than usual: the header
+says the range guard inside `read` is caught through `_GLIBCXX_ASSERTIONS`
+rather than through any measurement, and it is right, so a harness without it
+would have reported the single most load bearing line in the file as untested.
+
+Before the two new checks: **35 caught of 45**. After: **38 of 45**, with all
+seven survivors proven rather than argued.
+
+| # | mutation | result |
+|---|---|---|
+| 0 | I0 summed with k! instead of (k!)^2 | caught |
+| 1 | the series argument z^2/2 rather than z^2/4 | caught |
+| 2 | convergence tested absolutely rather than relatively | **survived**, proven no-op |
+| 3 | beta's 0.1102 written as 0.1120 | caught |
+| 4 | beta's 8.7 written as 7.8 | caught |
+| 5 | the window's 1 - (n/(M/2))^2 written as 1 - n/(M/2) | caught |
+| 6 | I0(beta) sqrt(...) instead of I0(beta sqrt(...)) | caught |
+| 7 | the window's half width taken as count rather than count - 1 | **survived**, proven below the floor |
+| 8 | no window at all, a bare truncated sinc | caught |
+| 9 | the 6.28: 14.36 swapped for 2.285 | caught |
+| 10 | 7.95 written as 8.0 | **survived**, no-op the header already names |
+| 11 | the exact zero at a whole sample evaluated instead | caught |
+| 12 | the centre tap written as zero | caught |
+| 13 | the cutoff fraction dropped from the sinc | **survived**, gap, closed |
+| 14 | no per phase normalisation at all | **survived**, gap, closed |
+| 15 | normalised by the mirror phase | **survived**, proven no-op |
+| 16 | the scale indexed by the crossing rather than the phase | **survived**, gap, closed |
+| 17 | the phase sum taken over one tap too many | **survived**, proven no-op |
+| 18 | the difference table stored backwards | caught |
+| 19 | the last difference left uncleared | caught |
+| 20 | the step inverted, device over source | caught |
+| 21 | the clip's stretch left out of the step | caught |
+| 22 | the warped step divides by the source rate | caught |
+| 23 | the kernel scaled by the step rather than its reciprocal | caught |
+| 24 | the kernel never stretched at all | caught |
+| 25 | maxTrackedStep ignored | caught |
+| 26 | the unity gain amplitude factor left off | caught |
+| 27 | halfTapsForStep truncated rather than rounded up | caught |
+| 28 | the same truncation inside read | caught |
+| 29 | the read window run over -half..half-1 | caught |
+| 30 | the read window stopping one tap early | caught |
+| 31 | the absolute distance dropped, so the left wing indexes backwards | caught |
+| 32 | the fractional offset ignored | caught |
+| 33 | the table range guard deleted | caught, by the sanitizers |
+| 34 | the guard written >= count rather than >= count - 1 | **survived**, proven no-op |
+| 35 | the between entry fraction taken backwards | caught |
+| 36 | the nearest table entry used, no interpolation | caught |
+| 37 | centre - i rather than centre + i | caught |
+| 38 | the end of the buffer tested with > rather than >= | caught |
+| 39 | position truncated towards zero rather than floored | **survived**, no-op the header rates at -144.5 dB |
+| 40 | the two channels crossed over | caught |
+| 41 | the right channel summed from the left source | caught |
+| 42 | the half width cut to 24 crossings | caught |
+| 43 | 128 table entries per crossing rather than 512 | caught |
+| 44 | the kernel designed to 60 dB rather than 120 | caught |
+
+**The four survivors that are proven no-ops, with the measurement rather than
+the argument.** Each was reasoned through first and then measured, because on
+this project an argument about a no-op is exactly the kind of sentence that
+turns out to be wrong.
+
+- **2**, the absolute convergence criterion, is the *stricter* one at this beta.
+  I0(12.26526) is 24430.4, so an absolute threshold sums more terms. The two
+  forms return bit identical doubles and the table is identical in all 24577
+  entries.
+- **15**, normalising by the mirror phase, is the mirror symmetry the header's
+  own comment says the one scale per entry depends on. Phase p and phase L - p
+  use the identical set of entries, so dividing by either is the same division.
+  The table is identical in all 24577 entries.
+- **17**, the phase sum over `-crossings..crossings`, is a no-op *because of the
+  bounds guard beside it*. The extra term is entry `crossings*L + phase`, which
+  exceeds `count - 1` for every phase above zero and is rejected, and at phase
+  zero it is `taps[24576]`, which sits on a whole crossing and is an exact zero.
+  The table is identical in all 24577 entries.
+- **34**, the guard written `>= count`, is safe for a different reason from the
+  guard itself and the two are worth separating. `>= count` still bounds every
+  subscript, since `taps` and `differences` both hold `count` entries. What
+  newly passes is `entry == count - 1` alone, whose tap is an exact zero on a
+  whole crossing and whose difference is the one the constructor clears, so the
+  contribution is exactly nothing. Identical output on all 400000 randomised
+  reads, including whole number positions and steps. Note what that does **not**
+  say: deleting the guard is caught, loudly, by the sanitized suite.
+
+**Survivor 7 is a real mistake that cannot be seen here, and it is worth
+knowing why.** Taking the window's half width as `count` rather than `count - 1`
+is the classic Kaiser M against M-1. The shipped form is the correct one: the
+right wing's outermost entry sits at exactly the half width. It is invisible
+because that outermost entry is on a whole crossing, where the sinc is written
+as an exact zero, so the window's value at its own edge multiplies nothing.
+Measured: the worst tap moves by 5.80e-07, which is -124.7 dB against the centre
+tap and below the -121.6 dB stopband the design achieves; the stopband itself
+moves from -121.63 to -121.62 dB, and the worst per phase sum from 6.11e-08 to
+6.39e-08. Recorded so nobody hunts for the test that should have caught it.
+
+### One figure that differs from the header's, and the header is right
+
+The header says the raw table's per phase DC gain "is already correct to
+-132.8 dB". Measured through `phaseSum` it is -130.8 dB, two decibels worse. The
+difference is the float cast: the probe measures the unnormalised table in
+double, before it is stored, and `phaseSum` reads the stored floats. Both are
+honest and the probe reproduces its own figure exactly. The one that matters for
+what a test can see is the float figure, which is why the new check quotes that
+one.
+
+### A smaller note, not acted on
+
+`renderPreview` computes its step by hand as `data->sampleRate / sampleRate`
+rather than through `ClipResampler::stepFor`. It is arithmetically the same, and
+the result is correct today. It is noted because it is the exact shape the
+header's own comment on `stepFor` warns about: the expression lives in the
+engine, where nothing can reach it, and an audit has already caught that
+expression inverted in `AudioEngine.cpp` with the whole suite green. One line,
+one call site, and it touches a file an open pull request may hold, so it is
+left for whoever is next in that file rather than taken here.
 
 ## 2026-12-11: the noise shaping on the 16 bit export, which no night has read
 
