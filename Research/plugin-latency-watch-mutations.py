@@ -280,6 +280,21 @@ MUTATIONS = [
         if (! outstanding)
             return Action::nothing;"""),
 
+    ("the layout multiplies the insert by the wrong dimension",
+     "two plugins come to share one figure, so a change in one is compared against the other",
+     """        return (std::size_t) insert * (std::size_t) fxSlots + (std::size_t) slot;""",
+     """        return (std::size_t) insert * (std::size_t) inserts + (std::size_t) slot;"""),
+
+    ("the channels start one entry early",
+     "the last effect slot and the first instrument channel share a figure",
+     """        return (std::size_t) inserts * (std::size_t) fxSlots + (std::size_t) index;""",
+     """        return (std::size_t) inserts * (std::size_t) fxSlots - 1 + (std::size_t) index;"""),
+
+    ("the record is sized without the channels",
+     "every instrument channel writes past the end of the record",
+     """    constexpr std::size_t size() const noexcept { return channel (channels); }""",
+     """    constexpr std::size_t size() const noexcept { return channel (0); }"""),
+
     ("a null reading consumes the report",
      "an unreadable reading falls through to the comparison, consuming a report nothing compared",
      """        if (reported == nullptr && count != 0)

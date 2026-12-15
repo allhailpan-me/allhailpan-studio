@@ -511,7 +511,7 @@ the pull request. The findings that decided the design:
   recurse. Furthermore every call to setActive() results in another call to
   restartComponent." JUCE's VST3 client does not deactivate either: it calls
   `setLatencySamples (processor->getLatencySamples())` on a live plugin
-  (`juce_VST3PluginFormatImpl.h:3528`). This studio re-queries and does not
+  (`juce_VST3PluginFormatImpl.h:3552`). This studio re-queries and does not
   reactivate, which is a deliberate departure from the written standard, for
   the reason above, and the comment says so with the commit hash in it so that
   a future reader does not read it as an oversight and fix it.

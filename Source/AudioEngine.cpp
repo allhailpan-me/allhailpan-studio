@@ -16,8 +16,8 @@ AudioEngine::AudioEngine()
 
     // Sized once, here, because the deferred handler compares against this
     // with the graph lock held and nothing may allocate there.
-    latencyWatch.prepare (latencyWatchSize());
-    latencyReportScratch.assign (latencyWatchSize(), 0);
+    latencyWatch.prepare (latencyLayout.size());
+    latencyReportScratch.assign (latencyLayout.size(), 0);
 
     // Started here rather than in the watcher's own constructor so that it is
     // one visible line on the message thread, which is where a timer has to be
@@ -70,9 +70,11 @@ AudioEngine::~AudioEngine()
     deviceManager.closeAudioDevice();
     forEachPlugin ([this] (juce::AudioPluginInstance& p)
     {
-        // Detached after the device is closed, not before: a listener list is
-        // not safe to modify while the audio thread may be calling into it,
-        // and a plugin is allowed to report from its own audio callback.
+        // Detached after the device is closed rather than before. JUCE guards
+        // its own listener list with a lock either way, so this is belt and
+        // braces rather than a requirement, and an audit said so: the ordering
+        // is kept because a plugin is allowed to report from its own audio
+        // callback and there is nothing to gain from doing it the other way.
         //
         // Not done in audioDeviceStopped, which runs the same release over the
         // same plugins: that is a device going away, the plugins stay loaded,
@@ -504,7 +506,7 @@ void AudioEngine::updateLatency()
             // Recording a bypassed slot as zero would make switching the
             // bypass back off look like a latency change, which clears every
             // delay line in the mixer a second time for nothing.
-            latencyWatch.record (fxWatchIndex (i, k), reported);
+            latencyWatch.record (latencyLayout.fx (i, k), reported);
 
             if (! controls[(size_t) i].bypass[(size_t) k].load())
                 sum += reported;
@@ -574,7 +576,7 @@ void AudioEngine::updateLatency()
         auto& channel = setup.channels[(size_t) c];
 
         channel.latency    = reportedLatency (source.plugin.get());
-        latencyWatch.record (channelWatchIndex (c), channel.latency);
+        latencyWatch.record (latencyLayout.channel (c), channel.latency);
         channel.insert     = source.insert.load();
         channel.splitBuses = source.splitBuses.load();
 
@@ -703,20 +705,34 @@ bool AudioEngine::serviceLatencyReports()
 {
     // Message thread only, and the watch's outstanding flag is written from
     // nowhere else, so this read needs no lock. The flag being clear is the
-    // common case by a long way: this function is reached on every report, and
-    // most reports are not about latency at all.
+    // common case by a long way, because this is reached on every tick of the
+    // timer whether or not anything has reported. Reports that are not about
+    // latency never get this far: audioProcessorChanged drops those itself.
     if (! latencyWatch.isOutstanding())
         return false;
 
-    const PluginLatency::State state { isRecordingAudio(), offlineActive.load() };
+    // MIDI as well as audio, which an audit asked for: applyFxMove refuses a
+    // move during either and cites the same paragraph of RecordAlign.h to say
+    // why, so the two had better agree about what a take is. See State.
+    const PluginLatency::State state { isRecordingAudio() || isRecordingMidi(),
+                                       offlineActive.load() };
 
     // Asked here as well as inside decide(), and the reason is the lock rather
-    // than the logic: graphLock is a spin lock and renderOffline holds it for
-    // the whole of a bounce. Spinning the message thread for the length of an
-    // export would freeze the window and burn a core. renderOffline sets
-    // offlineActive and then sleeps 60 ms before it takes the lock, so a
-    // render that starts in the window between this check and the acquisition
-    // below finds the lock held by a recompute that is already finishing.
+    // than the logic: graphLock is held by renderOffline for the whole of a
+    // bounce, so a thread that waits on it waits for the export. The message
+    // thread doing that is a frozen window for minutes. It is not a burnt core,
+    // which this comment used to claim: juce::SpinLock::enter spins twenty
+    // times and then yields in a loop.
+    //
+    // This guard narrows the exposure and does not close it, which is worth
+    // stating plainly because an audit caught the earlier version of this
+    // comment claiming a proof. renderOffline stores offlineActive and then
+    // sleeps 60 ms before taking the lock, so losing the race needs this
+    // thread descheduled between the load below and the acquisition for longer
+    // than that, which is a long preemption and not an impossible one. Every
+    // other setter in this file that recomputes the graph has the same
+    // exposure and has always had it; the difference here is that this one
+    // arrives on a timer rather than on a click, so it is written down.
     if (state.mustWait())
         return true;
 
@@ -725,19 +741,33 @@ bool AudioEngine::serviceLatencyReports()
     // Read under the lock, so the figures compared are the figures
     // updateLatency would read, and so nothing can record over the record
     // between the comparison and the recompute. The scratch is sized in the
-    // constructor: nothing in here allocates while the lock is held.
+    // constructor, so the gather itself cannot allocate.
+    //
+    // The recompute below can, and saying otherwise here would be the most
+    // expensive kind of wrong comment, because this is the note somebody reads
+    // before adding anything else to this critical section.
+    // LatencyDelay::prepare reallocates its ring whenever the widest delay in
+    // the graph grows, and a plugin raising its reported latency is exactly
+    // the input that makes it grow: a limiter switching on 4096 samples of
+    // lookahead reallocates every align in the mixer, a few megabytes of
+    // allocator traffic, with this lock held while the audio thread is trying
+    // it. That is not new and it is not this change's to fix: CLAUDE.md
+    // already accepts it for every control that recomputes the graph, as "a
+    // chance of a dropped block every time somebody clicks a bypass button".
+    // It is, though, the reason the comparison below is a requirement rather
+    // than a saving.
     for (int i = 0; i < kNumInserts; ++i)
         for (int k = 0; k < kNumFxSlots; ++k)
-            latencyReportScratch[fxWatchIndex (i, k)]
+            latencyReportScratch[latencyLayout.fx (i, k)]
                 = reportedLatency (insertSlots[(size_t) i].fx[(size_t) k].plugin.get());
 
     for (int c = 0; c < kNumChannels; ++c)
-        latencyReportScratch[channelWatchIndex (c)]
+        latencyReportScratch[latencyLayout.channel (c)]
             = reportedLatency (channelSlots[(size_t) c].plugin.get());
 
     const auto action = latencyWatch.decide (latencyReportScratch.data(),
-                                            latencyReportScratch.size(),
-                                            state);
+                                             latencyReportScratch.size(),
+                                             state);
 
     // updateLatency records what it reads back into the watch, so the figures
     // compared above become the figures held, without a second pass.

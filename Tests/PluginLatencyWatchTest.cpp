@@ -726,6 +726,64 @@ int main()
         check (waits      > 0, "the sweep never deferred anything");
     }
 
+    // ---- the layout, which is where two plugins could come to share a figure -
+    //
+    // An index into a list is the easiest way to invite the fault
+    // Synth/ModMatrix.h exists to prevent, and this one is read for every
+    // plugin in the studio. A collision would not look like anything: two
+    // plugins would share one recorded figure, so one of them could change its
+    // latency and be compared against the other's, and the comparison would
+    // say nothing had moved. The property is checked rather than the formula.
+    {
+        using PluginLatency::Layout;
+
+        // The dimensions the studio actually runs: 17 inserts of 8 slots, then
+        // 16 instrument channels.
+        constexpr Layout real { 17, 8, 16 };
+        static_assert (real.size() == 152, "the record has to cover every plugin exactly");
+        static_assert (real.fx (0, 0) == 0, "the first slot of the master is the first entry");
+        static_assert (real.fx (16, 7) == 135, "the last slot of the last insert is the last fx entry");
+        static_assert (real.channel (0) == 136, "the channels start where the slots end");
+        static_assert (real.channel (15) == 151, "the last channel is the last entry");
+
+        for (int inserts = 1; inserts <= 20; ++inserts)
+            for (int slots = 1; slots <= 10; ++slots)
+                for (int channels = 0; channels <= 18; ++channels)
+                {
+                    const Layout l { inserts, slots, channels };
+                    std::vector<int> hits (l.size(), 0);
+
+                    bool outOfRange = false;
+
+                    for (int i = 0; i < inserts; ++i)
+                        for (int k = 0; k < slots; ++k)
+                        {
+                            const auto at = l.fx (i, k);
+                            if (at >= l.size()) { outOfRange = true; continue; }
+                            ++hits[at];
+                        }
+
+                    for (int c = 0; c < channels; ++c)
+                    {
+                        const auto at = l.channel (c);
+                        if (at >= l.size()) { outOfRange = true; continue; }
+                        ++hits[at];
+                    }
+
+                    check (! outOfRange, "a plugin landed outside the record");
+
+                    // Every entry hit exactly once is both halves at once: no
+                    // two plugins share a figure, and no entry is wasted, so
+                    // the record is exactly the size of what it has to hold.
+                    bool everyEntryOnce = true;
+                    for (int h : hits)
+                        if (h != 1)
+                            everyEntryOnce = false;
+
+                    check (everyEntryOnce, "the layout does not cover the record exactly once");
+                }
+    }
+
     if (failures > 0)
     {
         std::printf ("PluginLatencyWatchTest: %d failure(s)\n", failures);

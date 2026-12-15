@@ -1952,22 +1952,13 @@ private:
         return p != nullptr ? std::max (0, p->getLatencySamples()) : 0;
     }
 
-    /** Where each plugin's figure sits in the watch: the effect slots first,
-        rack by rack, then the instrument channels. */
-    static constexpr std::size_t fxWatchIndex (int insert, int slot) noexcept
-    {
-        return (std::size_t) insert * (std::size_t) kNumFxSlots + (std::size_t) slot;
-    }
-
-    static constexpr std::size_t channelWatchIndex (int channel) noexcept
-    {
-        return (std::size_t) kNumInserts * (std::size_t) kNumFxSlots + (std::size_t) channel;
-    }
-
-    static constexpr std::size_t latencyWatchSize() noexcept
-    {
-        return channelWatchIndex (kNumChannels);
-    }
+    // Where each plugin's figure sits in the record. The arithmetic is in
+    // PluginLatencyWatch.h, where a test reaches it at every size: an index
+    // collision would make two plugins share one figure, which looks like
+    // nothing and misreports a latency for as long as the studio is open. An
+    // audit asked for it to be moved here from this file, where nothing could
+    // run it.
+    static constexpr PluginLatency::Layout latencyLayout { kNumInserts, kNumFxSlots, kNumChannels };
 
     /** Message thread. True while a report is outstanding and could not be
         acted on yet. */
@@ -1976,20 +1967,28 @@ private:
     // Why a timer rather than the AsyncUpdater JUCE's own documentation
     // prescribes for this callback.
     //
-    // The notification can arrive on the audio thread, and
-    // AsyncUpdater::triggerAsyncUpdate posts a message to the system queue.
-    // It does not allocate, the message object is made once and a second
-    // trigger while one is pending does nothing at all, but posting takes the
-    // message queue's lock. The first rule in CLAUDE.md is that the audio
-    // thread must not allocate, lock or log, and it is not qualified with
-    // "unless the framework suggests otherwise".
+    // The first reason is the weaker one and an audit cut it down to size, so
+    // it is stated at its real strength rather than at the strength that
+    // sounds better. JUCE's listener documentation says the notification can
+    // arrive on the audio thread, and triggerAsyncUpdate posts to the message
+    // queue, which takes that queue's lock, and CLAUDE.md's first rule is that
+    // the audio thread must not allocate, lock or log. But for VST3,
+    // kLatencyChanged already goes through JUCE's own ComponentRestarter,
+    // which marshals to the message thread itself, so by the time this studio
+    // is called the hop has happened and the post was made inside JUCE either
+    // way. The formats where it can genuinely arrive off the message thread
+    // are AudioUnit, which PluginManager registers on macOS, and any plugin
+    // that calls restartComponent from the wrong thread, which Ardour's 423a921
+    // exists because of. So the defensive handler is worth having and is not
+    // what pays for the timer.
     //
-    // So the audio thread's whole share of this is one atomic store, which
-    // cannot block anybody, and the message thread comes to collect it. That
-    // also leaves one mechanism rather than two: the same timer that collects
-    // a report is the one that comes back for a report deferred by a take or a
-    // bounce, which otherwise needed a timer of its own anyway, because a take
-    // finishing is not an event this object hears about.
+    // The second reason is the one that actually decides it: a report deferred
+    // by a take or a bounce has to be collected later, and a take finishing is
+    // not an event this object hears about. That needs a timer whatever the
+    // notification path looks like. Having one mechanism rather than two is
+    // worth more than a quarter of a second of latency on a control nobody is
+    // timing, and it leaves the audio thread's whole share of this as one
+    // atomic store, which cannot block anybody.
 
     struct LatencyWatcher : public juce::AudioProcessorListener,
                             private juce::Timer
@@ -2008,9 +2007,11 @@ private:
 
         AudioEngine& engine;
 
-        // The hop. Stored on whatever thread the plugin notified from, read on
-        // the message thread, which is the only thread that ever touches the
-        // watch itself.
+        // The hop. Stored on whatever thread the plugin notified from, and
+        // read on the message thread, which is the only thread that reports to
+        // the watch or decides anything with it. The figures inside the watch
+        // are a separate matter and are protected by the graph lock; the note
+        // on `outstanding` in PluginLatencyWatch.h has both halves.
         std::atomic<bool> reported { false };
 
         // A quarter of a second from a plugin's switch to the compensation
@@ -2028,8 +2029,8 @@ private:
     std::vector<int> latencyReportScratch;
 
     // Declared last on purpose. Members are destroyed in reverse order, so
-    // this one's destructor stops the timer and cancels the pending update
-    // before anything they would have reached has gone.
+    // this one's destructor stops the timer before anything the timer would
+    // have reached has gone.
     LatencyWatcher latencyWatcher { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioEngine)

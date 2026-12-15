@@ -58,6 +58,38 @@
 namespace PluginLatency
 {
 
+/** Where each plugin's figure sits in the record.
+
+    The arithmetic is here rather than beside the engine's own slots because an
+    index into a list is the easiest way to invite the fault `Synth/ModMatrix.h`
+    exists to prevent: two plugins sharing one figure would look like nothing at
+    all, and would misreport a latency for as long as the studio was open.
+    Here a test reaches it at every size. In the engine's header nothing could.
+
+    The dimensions are passed in rather than included, because the file that
+    declares them carries JUCE and this one deliberately does not.
+*/
+struct Layout
+{
+    int inserts  = 0;
+    int fxSlots  = 0;
+    int channels = 0;
+
+    /** The effect slots first, rack by rack, then the instrument channels. */
+    constexpr std::size_t fx (int insert, int slot) const noexcept
+    {
+        return (std::size_t) insert * (std::size_t) fxSlots + (std::size_t) slot;
+    }
+
+    constexpr std::size_t channel (int index) const noexcept
+    {
+        return (std::size_t) inserts * (std::size_t) fxSlots + (std::size_t) index;
+    }
+
+    /** One past the last index, which is what the record is sized to. */
+    constexpr std::size_t size() const noexcept { return channel (channels); }
+};
+
 /** Why acting on a report has to wait.
 
     Both of these are conditions the studio is in for a stretch of time, and in
@@ -65,13 +97,20 @@ namespace PluginLatency
 */
 struct State
 {
-    /** A take is being captured. Ardour skips its latency recompute while
-        recording for the same reason, and names it: the recompute moves the
-        capture offset. This studio reached that independently, in
-        `RecordAlign.h`, which latches its figure once when recording starts
-        the way Ardour refuses an alignment change while a `DiskWriter` runs. A
-        figure that moved partway through a capture would put a join in the
-        middle of a performance. */
+    /** A take is being captured, of any kind. Ardour skips its latency
+        recompute while recording for the same reason, and names it: the
+        recompute moves the capture offset. This studio reached that
+        independently, in `RecordAlign.h`, which latches its figure once when
+        recording starts the way Ardour refuses an alignment change while a
+        `DiskWriter` runs. A figure that moved partway through a capture would
+        put a join in the middle of a performance.
+
+        Audio and MIDI both, which is a correction an audit forced. A MIDI
+        take's timing comes from the transport rather than from the delay
+        lines, so nobody could show harm, but `applyFxMove` refuses a move
+        during either and cites this same paragraph to say why. Two places
+        making one argument had better reach one answer, and the cost of the
+        wider reading is a recompute arriving a few seconds later. */
     bool takeInProgress = false;
 
     /** A bounce is running. `AudioEngine::renderOffline` holds the graph lock
@@ -235,11 +274,21 @@ private:
 
     std::vector<int> latencies;
 
-    // Not atomic, and not a lock either. The engine owns the thread discipline
-    // around this: a report arriving on any thread sets an atomic of its own
-    // and wakes the message thread, and only the message thread ever touches
-    // this object. Putting the atomic in here would imply this type is safe to
-    // share, which it is not, and would hide the hop that makes it safe.
+    // Not atomic, and not a lock either, because this object does not carry
+    // its own thread safety and its two halves are not protected the same way.
+    //
+    // `outstanding` is touched only by the message thread, which is the only
+    // thread that reports or decides, so it needs nothing. `latencies` is
+    // written by whichever thread is recomputing the graph, which is the
+    // message thread for every control and the export thread twice per bounce,
+    // and the graph lock is what makes that safe: every `record` and the only
+    // read of them happen with that lock held.
+    //
+    // Said in both halves on purpose. "Only one thread ever touches this" is
+    // shorter and false, and an audit found it here in that shorter form. The
+    // first person to believe it reads a figure out of `recorded` for a
+    // diagnostic display without the lock and gets a torn read with no
+    // symptom, which is the whole family of fault this header is about.
     bool outstanding = false;
 };
 
