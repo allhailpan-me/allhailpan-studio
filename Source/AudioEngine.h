@@ -2,6 +2,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <cstdint>
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <array>
@@ -28,6 +29,7 @@
 #include "HoldPedal.h"
 #include "Tuner.h"
 #include "ClipResampler.h"
+#include "PluginLatencyWatch.h"
 #include "SpectrumAnalyser.h"
 
 // ---------------------------------------------------------------------------
@@ -1917,6 +1919,118 @@ private:
     // Read on the message thread when a take starts, so the alignment is
     // latched for the whole of that take rather than changing under it.
     std::atomic<double> recordTrimMs { 0.0 };
+
+
+    //==========================================================================
+    // A plugin that changes its own latency while it is loaded.
+    //
+    // Switching on oversampling in an equaliser, raising a lookahead, entering
+    // a linear phase mode, or loading a preset that does any of those: all of
+    // them are ordinary mixing actions and all of them can move the figure the
+    // compensation was built from. VST3 defines the notification for it,
+    // kLatencyChanged, and sanctions the consequence in getLatencySamples's own
+    // comment: a runtime change "could lead to audio playback interruption
+    // because the host has to recompute its internal mixer delay
+    // compensation".
+    //
+    // Without this the studio never found out, because updateLatency only runs
+    // when the studio itself changed something. The insert then held its audio
+    // back by an amount the graph did not know about and that track played
+    // late against every other track until something unrelated recomputed the
+    // graph by accident. The decisions are in PluginLatencyWatch.h, which has
+    // no JUCE and is tested; what is left here is the three things that need
+    // JUCE: receiving the notification, hopping to the message thread, and
+    // reading what the plugins report.
+
+    /** What a plugin reports, clamped.
+
+        One function, used by both updateLatency and the comparison, so the two
+        cannot drift apart. If they ever disagreed, every report would look
+        like a change, and every change clears every delay line in the mixer. */
+    static int reportedLatency (const juce::AudioPluginInstance* p) noexcept
+    {
+        return p != nullptr ? std::max (0, p->getLatencySamples()) : 0;
+    }
+
+    /** Where each plugin's figure sits in the watch: the effect slots first,
+        rack by rack, then the instrument channels. */
+    static constexpr std::size_t fxWatchIndex (int insert, int slot) noexcept
+    {
+        return (std::size_t) insert * (std::size_t) kNumFxSlots + (std::size_t) slot;
+    }
+
+    static constexpr std::size_t channelWatchIndex (int channel) noexcept
+    {
+        return (std::size_t) kNumInserts * (std::size_t) kNumFxSlots + (std::size_t) channel;
+    }
+
+    static constexpr std::size_t latencyWatchSize() noexcept
+    {
+        return channelWatchIndex (kNumChannels);
+    }
+
+    /** Message thread. True while a report is outstanding and could not be
+        acted on yet. */
+    bool serviceLatencyReports();
+
+    // Why a timer rather than the AsyncUpdater JUCE's own documentation
+    // prescribes for this callback.
+    //
+    // The notification can arrive on the audio thread, and
+    // AsyncUpdater::triggerAsyncUpdate posts a message to the system queue.
+    // It does not allocate, the message object is made once and a second
+    // trigger while one is pending does nothing at all, but posting takes the
+    // message queue's lock. The first rule in CLAUDE.md is that the audio
+    // thread must not allocate, lock or log, and it is not qualified with
+    // "unless the framework suggests otherwise".
+    //
+    // So the audio thread's whole share of this is one atomic store, which
+    // cannot block anybody, and the message thread comes to collect it. That
+    // also leaves one mechanism rather than two: the same timer that collects
+    // a report is the one that comes back for a report deferred by a take or a
+    // bounce, which otherwise needed a timer of its own anyway, because a take
+    // finishing is not an event this object hears about.
+
+    struct LatencyWatcher : public juce::AudioProcessorListener,
+                            private juce::Timer
+    {
+        explicit LatencyWatcher (AudioEngine& e) : engine (e) {}
+
+        ~LatencyWatcher() override { stopTimer(); }
+
+        /** Starts listening. Message thread, once, from the engine. */
+        void begin() { startTimer (intervalMs); }
+
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override;
+
+        void timerCallback() override;
+
+        AudioEngine& engine;
+
+        // The hop. Stored on whatever thread the plugin notified from, read on
+        // the message thread, which is the only thread that ever touches the
+        // watch itself.
+        std::atomic<bool> reported { false };
+
+        // A quarter of a second from a plugin's switch to the compensation
+        // following it. Nobody can hear the difference between that and
+        // instant: what they did was flip an oversampling control, and the
+        // alternative on offer is staying misaligned until something unrelated
+        // recomputes the graph.
+        static constexpr int intervalMs = 250;
+    };
+
+    PluginLatency::Watch latencyWatch;
+
+    // Sized once in the constructor, because the comparison happens with the
+    // graph lock held and the audio thread only ever tries that lock.
+    std::vector<int> latencyReportScratch;
+
+    // Declared last on purpose. Members are destroyed in reverse order, so
+    // this one's destructor stops the timer and cancels the pending update
+    // before anything they would have reached has gone.
+    LatencyWatcher latencyWatcher { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioEngine)
 };

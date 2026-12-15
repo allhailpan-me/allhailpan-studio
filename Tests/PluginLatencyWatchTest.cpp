@@ -510,13 +510,20 @@ int main()
         check (m.watch.decide (longer, 5, State()) == Action::recompute,
                "a count above size() is a difference, not a prefix to compare");
 
-        // A null reading cannot be compared with anything. The header answers
-        // nothing and consumes the report, which is written down here because
-        // it is a decision and not an accident.
+        // A null reading over a studio that does have places for a plugin to
+        // sit cannot be compared with anything, so the report survives it. A
+        // report consumed on the strength of a comparison that did not happen
+        // is the forgetting fault in miniature, and it is the one thing every
+        // other path in the header is careful about.
         m.watch.report();
         const Action a = m.watch.decide (nullptr, m.truth.size(), State());
-        check (a == Action::nothing, "a null reading orders nothing");
-        check (! m.watch.isOutstanding(), "a null reading consumes the report");
+        check (a == Action::wait, "a reading that could not be taken orders a wait");
+        check (m.watch.isOutstanding(), "a null reading does not consume the report");
+
+        // Then a real reading settles it, which is what proves the wait above
+        // was a deferral and not a leak.
+        check (m.watch.decide (m.truth.data(), m.truth.size(), State()) == Action::nothing,
+               "the report survives an unreadable reading and is then resolved");
     }
 
     // ---- deferred and not forgotten -----------------------------------------

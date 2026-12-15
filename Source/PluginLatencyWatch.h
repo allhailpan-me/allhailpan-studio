@@ -166,6 +166,20 @@ public:
         if (state.mustWait())
             return Action::wait;
 
+        // A reading that could not be taken is a reason to come back, not a
+        // reason to stop. Everything else in here is careful that a report is
+        // only ever consumed after it has been compared against something, and
+        // falling through to the comparison below on a null pointer would
+        // consume one on the strength of a comparison that did not happen,
+        // which is the forgetting fault in miniature.
+        //
+        // Guarded on the count as well, because a studio with no places for a
+        // plugin to sit legitimately has nothing to compare: an empty vector's
+        // data() may be null, and that is genuinely nothing rather than
+        // something unreadable.
+        if (reported == nullptr && count != 0)
+            return Action::wait;
+
         // Cleared BEFORE the caller recomputes, not after.
         //
         // A plugin can report again while the recompute is running, and that

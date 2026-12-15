@@ -280,6 +280,13 @@ MUTATIONS = [
         if (! outstanding)
             return Action::nothing;"""),
 
+    ("a null reading consumes the report",
+     "an unreadable reading falls through to the comparison, consuming a report nothing compared",
+     """        if (reported == nullptr && count != 0)
+            return Action::wait;""",
+     """        if (false)
+            return Action::wait;"""),
+
     ("a null reading is a difference",
      "nothing to compare treated as everything having changed, so an unreadable reading recomputes",
      """        if (reported == nullptr)
