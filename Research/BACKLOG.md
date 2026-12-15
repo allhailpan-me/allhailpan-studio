@@ -584,6 +584,20 @@ Merged as #116 at 10:46Z with all four CI jobs green on the commit that
 shipped: `tests`, `windows-latest`, `ubuntu-latest` and `macos-latest`. The
 local sanitized suite is 65 of 65 programs.
 
+Green on `main` rather than on an ancestor of it, which was checked rather
+than assumed: the squash commit `b3c1dc2` has a byte identical tree to
+`f146cdf`, `d4a127b`, so the green run above is a green run on exactly what is
+on `main`. The prose commit after it differs only in `RELEASE_NOTES.md` and
+this file, neither of which any platform build compiles or `Tests/run.sh`
+reads, which is the same argument the v0.13.0 entry makes.
+
+**One process slip, recorded so the next run does not repeat it.** That prose
+commit went out without `[skip ci]`, which the two prose commits before it both
+carry, so it queued a full three platform build for two Markdown files and left
+two redundant runs sitting on `main` behind the merge. Nothing is wrong with
+the tree; the convention is just there to not spend twenty minutes of runner
+time on prose, and the commit carrying this paragraph uses it.
+
 **No release tonight, and the reason is the span rather than the change.**
 `git rev-list --count v0.13.0..HEAD` is six, over four days, and v0.13.0 went
 out on 2026-12-11. Two of those six are things the owner would notice, the
