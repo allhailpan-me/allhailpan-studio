@@ -24,9 +24,22 @@ can get wrong announces itself: a resampler that is slightly wrong does not
 error and does not crackle, it just puts grit on every sample in the session at
 a level nobody can place.
 
-Still to do: read the header and its test, mutation test with the sanitizers,
-check that the measured figures in the comments still reproduce, and audit the
-two places in `AudioEngine` that read through it.
+### Picked up again on 2026-12-15
+
+The night of 2026-12-12 was cut off after opening the draft and got no further
+than this note, so nothing below it had been done. Resumed from the same branch.
+
+Baseline: `ClipResamplerTest` builds and passes with the `Tests/run.sh`
+sanitizer flags in 1.3 seconds, and the two figures the header quotes for the
+overshoot reproduce exactly: worst case gain 2.9534, which is the 9.4 dB the
+header states, and a full scale square wave at 1.2816, which is its 2.15 dB.
+
+Both engine call sites read: `renderAudioClips` for playback, which
+`renderOffline` calls over the same snapshot so a bounce cannot disagree, and
+`renderPreview` for the browser audition.
+
+Still to do: mutation test with the sanitizers, check the rest of the measured
+figures, and decide on the survivors.
 
 ## 2026-12-11: the noise shaping on the 16 bit export, which no night has read
 
