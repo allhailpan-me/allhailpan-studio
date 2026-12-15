@@ -422,6 +422,187 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-15: a plugin that changes its own latency, which nothing here was listening for
+
+### What was looked at
+
+Ten pull requests are open, all of them the hardening lane's, and between them
+they hold `Project.h`, `MainComponent.cpp`, `PlaylistComponent.cpp`,
+`PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`, `LatencyGraph.h`,
+`Envelope.h`, `Punch.h`, `NoteSelection.h`, `TruePeak.h`, `LoudnessMeter.h`,
+`Spectrogram.h`, `Fx/Svf.h` and `Fx/BellMatch.h`, with #115 opened against
+`ClipResampler.h`. `Project.h` and `MainComponent.cpp` held is the same
+constraint the 12-12 entry worked under, and it rules out every candidate that
+adds stored state or a menu item.
+
+| Candidate | Verdict |
+|---|---|
+| **A plugin that changes its own reported latency while it is loaded** | **Chosen.** Nothing in `Source` subscribes to a latency change notification, so the compensation goes stale and stays stale. See below. |
+| A compressor, which the effects suite does not have at all | **Rejected on the lane rule rather than on merit, and it is the biggest single gap in the studio.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66, so `Source/Fx` is not clear. It wants its own night, from the published ratio and knee definitions, the moment that directory is free. |
+| Loudness normalisation on export | **Deferred, seventh night, on the same hold.** `ExportJob` takes its depth and dither as constructor arguments at `MainComponent.cpp:3204`. |
+| A per strip delay to time align two microphones | **Deferred, seventh night.** Still `LatencyGraph.h`, still held by #72. |
+| A subgroup, an insert feeding another insert | **Deferred.** The routing is stored state, which is `Project.h`. |
+| A per send panner | **Deferred.** `SendTap.h` is free, a send's state is not. |
+| Typing an exact decibel value into a fader, which every studio allows | **Listed rather than rejected, and it is free on files.** Every slider in `MixerComponent.h` is `NoTextBox`, so a level can only be dragged, and `FaderLaw.h` already has the position to decibel mapping a text box would need to invert. It loses tonight on consequence: it is a convenience, and tonight's is a correctness fault that cannot announce itself. |
+| Export to FLAC or MP3 | **Rejected for tonight.** `ExportJob` writes WAV only and this is a real gap for somebody sending a mix to somebody else, but the format choice is raised in the export dialog, which is `MainComponent.cpp`. MP3 also wants a third party encoder, which the lane rules out. |
+
+### What was chosen, and why
+
+**A plugin can change its own latency while it is loaded, and this studio never
+finds out.** `AudioEngine::updateLatency` reads `getLatencySamples()` at
+`AudioEngine.cpp:453`, and it is called only when somebody loads, removes,
+replaces or bypasses a plugin, moves a channel, changes a send or splits a
+channel's buses. Nothing in `Source` implements `AudioProcessorListener` for
+this: `grep -rn audioProcessorChanged Source/` finds two handlers in
+`MainComponent.h`, `ParamRecorder` and `EditWatcher`, and both have an empty
+body for it.
+
+So the sequence that breaks it is ordinary use. Switch on oversampling in an
+equaliser, turn up the lookahead on a limiter, put a linear phase filter into
+linear phase mode, change a preset on a plugin that happens to report a
+different latency, and that insert now holds its audio back by a number of
+samples the compensation does not know about. The graph is still computed from
+the old figure, so that track plays late against every other track, and it
+stays late until somebody happens to bypass something, which recomputes it by
+accident.
+
+**That is the exact fault class `CLAUDE.md` names as the one least able to
+announce that it is wrong.** Nothing errors, nothing crackles, nothing on
+screen changes: tracks just sit a few milliseconds apart, and the number of
+milliseconds depends on which plugin setting was touched, which is maddening to
+diagnose from a bug report. It is also the fault the Latency section of that
+file was written about, and the one remaining way into it that the file does
+not cover, because every path it does enumerate is a path the studio itself
+takes.
+
+**It matters to this owner specifically.** A guitar and a vocal through two
+inserts, with any modern equaliser or limiter on either, is the whole setup,
+and the oversampling switch on such a plugin is a thing somebody reaches for
+while mixing rather than a corner case.
+
+### Where the behaviour came from
+
+Researched by the `dsp-researcher` agent from the SDK headers and from a
+shipping host's source, not from memory. The full report with the quotes is in
+the pull request. The findings that decided the design:
+
+- **VST3 defines the notification and sanctions the interruption.**
+  `kLatencyChanged = 1 << 3` in `pluginterfaces/vst/ivsteditcontroller.h`, and
+  `IAudioProcessor::getLatencySamples`'s own comment says that if the latency
+  changes during use "the plug-in has to inform the host by using
+  IComponentHandler::restartComponent (kLatencyChanged), this could lead to
+  audio playback interruption because the host has to recompute its internal
+  mixer delay compensation". So a glitch at the moment of the change is in the
+  standard rather than a defect, and a host that recomputes is doing the
+  specified thing. The portal's hosting FAQ lists `kLatencyChanged` among the
+  four flags it "highly recommends" a host implement; not implementing it is
+  conforming, and is what this studio has today by accident rather than by
+  choice.
+
+- **The specification's remedy is not the one the industry uses, and following
+  the specification here would be a mistake.** `kLatencyChanged`'s own comment
+  says "The host has to deactivate and reactivate the plug-in, then afterwards
+  the host could ask for the current latency". Ardour implemented exactly that
+  and reverted it six weeks ago, in `b358f40`, 18 November 2026: "This follows
+  JUCE lead, and not the official VST3 standard which requires re-activating
+  the plugin when its latency changes. As it turns out, many plugins, incl. all
+  rust programmed nih_plug cause crashes, since they, incorrectly call
+  restartComponent from a custom thread (not the GUI message thread), and
+  recurse. Furthermore every call to setActive() results in another call to
+  restartComponent." JUCE's VST3 client does not deactivate either: it calls
+  `setLatencySamples (processor->getLatencySamples())` on a live plugin
+  (`juce_VST3PluginFormatImpl.h:3528`). This studio re-queries and does not
+  reactivate, which is a deliberate departure from the written standard, for
+  the reason above, and the comment says so with the commit hash in it so that
+  a future reader does not read it as an oversight and fix it.
+
+- **The notification may arrive on the audio thread.** JUCE's own header is
+  explicit, `juce_AudioProcessorListener.h:152`: "IMPORTANT NOTE: This will be
+  called synchronously, and many audio processors will call it during their
+  audio callback. This means that not only has your handler code got to be
+  completely thread-safe, but it's also got to be VERY fast, and avoid
+  blocking. If you need to handle this event on your message thread, use this
+  callback to trigger an AsyncUpdater." Ardour hit this in practice and fixed
+  it in `423a921`: BlendEQ calls `restartComponent (kLatencyChanged)` from
+  inside its own `process`, which deadlocked Ardour's process lock. So the
+  handler here stores and defers, and takes no lock at all.
+
+- **The flag lies in both directions, and the one that matters is the false
+  positive.** `AudioProcessor::updateHostDisplay()` defaults to
+  `ChangeDetails::getDefaultFlags()`, which sets `latencyChanged = true`
+  unconditionally, so any plugin that calls it after a preset load or a
+  parameter rescan claims a latency change that did not happen. The flag is a
+  reason to go and look, never an assertion that the value moved.
+
+- **Hosts coalesce and defer rather than recomputing inline.** JUCE coalesces
+  at the VST3 layer by OR-ing flags into an atomic and hopping to the message
+  thread (`ComponentRestarter`, `juce_VST3Common.h:1624`, commented "Ensures
+  that a 'restart' call only ever happens on the main thread"). Ardour
+  coalesces again at the session layer: `Session::queue_latency_recompute`
+  increments a counter and wakes a background thread, which drains it with
+  `fetch_and (0)` and sleeps a millisecond if more arrive while it works.
+
+- **Ardour skips the recompute entirely while recording**, and the stated
+  reason is that it moves the capture offset. This studio reached the same
+  conclusion independently: `RecordAlign.h` latches its figure once when
+  recording starts, the way Ardour refuses an alignment change while a
+  `DiskWriter` is running, because a figure that moved partway through a
+  capture would put a join in the middle of a performance. That is the
+  strongest corroboration in the report, and the deferral it implies is built
+  rather than noted.
+
+- **Apple's position is the opposite of Steinberg's**, and is recorded here so
+  that nobody reconciles them later: `AUAudioUnit.latency` says "a latency that
+  varies with parameter settings, including bypass, is generally not useful to
+  hosts... If an algorithm has a variable latency, it should be adjusted
+  upwards to some fixed latency within the audio unit." VST3 governs here,
+  because this studio hosts VST3.
+
+### The finding that changed the design, which was in this codebase rather than in the research
+
+**Every recompute clears every delay line, so comparing before recomputing is a
+correctness requirement and not an optimisation.** `LatencyDelay::prepare`
+calls `reset()` unconditionally, on every call, whether or not it resized
+anything, and `updateLatency` calls `prepare` on every channel align, every bus
+align, every insert align and every send align each time it runs. `reset()`
+clears the ring and zeroes the write position, so a recompute punches a hole of
+up to the delay's length in every compensated path in the mixer.
+
+That is tolerable today because `updateLatency` only runs when the user has
+just done something that interrupts the audio anyway. It is not tolerable
+behind a notification that a plugin can raise whenever it likes, and raises
+spuriously: a plugin calling bare `updateHostDisplay()` once a preset change
+would otherwise drop a block out of the whole mix for no reason at all.
+
+So the watch keeps the latency figure it last fed into the graph, per slot, and
+a report that does not move any of those figures does nothing whatsoever. The
+comparison is what makes it safe to listen at all.
+
+### What is deliberately not built, named rather than left to be found
+
+- **The delay change is not de-clicked.** Ardour's `DelayLine` fades out over
+  128 samples, inserts silence and fades in when the delay grows, and
+  crossfades over 128 when it shrinks (`libs/ardour/delayline.cc`,
+  `#define FADE_LEN (128)`). This studio clears the line instead, which is what
+  it already did for every other recompute, and what VST3's own comment says to
+  expect. Not built tonight because it belongs in `LatencyDelay.h` as its own
+  change with its own measurement of what "no click" means, and because
+  shipping the notification without it still turns a silent misalignment into
+  an audible one at the moment the user caused it, which is the right way
+  round. **Named as the next thing in this corner.** The 128 is Ardour's choice
+  and not a standard, so whoever builds it should say that in the comment
+  rather than implying a source.
+- **Nothing polls.** Ardour does not trust the notification alone: it re-reads
+  on `activate()` because plugins exist that change latency without notifying
+  (`b8b232c`), and `PluginInsert::connect_and_run` compares the latency at the
+  end of every process block. A poll is strictly more robust and it is a read
+  of a plugin's state from the audio thread, which this studio does not do. The
+  notification plus the existing recompute on load, replace and bypass covers
+  every plugin that conforms, and a plugin that changes latency silently is
+  left to the next change in this corner rather than papered over with a poll
+  nobody tested.
+- **No reactivation**, for the reason above.
+
 ## 2026-12-12: reordering an effect, and the automation that addresses it by slot number
 
 ### What was looked at
