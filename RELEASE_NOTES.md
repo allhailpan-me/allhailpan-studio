@@ -2,6 +2,39 @@ Your meters hold the loudest level they saw on a line across the bar, and a red 
 
 ## Since v0.13.0
 
+**If a plugin changes how much it delays your audio, the studio notices now and
+puts the track back in line.**
+
+Plenty of plugins change their own delay while they are loaded. Switch on
+oversampling in an EQ, turn the lookahead up on a limiter, put a filter into
+linear phase, or load a preset that does any of those, and that plugin starts
+holding your audio back by a few more milliseconds than it was.
+
+The studio only ever checked that figure when you loaded, removed or bypassed
+something. So if you changed an oversampling switch while mixing, that track
+went out of line with every other track and stayed there, and nothing told you.
+No error, no crackle, nothing on screen: your guitar just sat a few
+milliseconds behind your vocal, by an amount that depended on which plugin
+setting you had touched. The only way it ever came right was by accident, the
+next time you happened to bypass something.
+
+**You should not have to know that, so now you do not.** The plugin says its
+delay has changed, the studio re-reads it and lines everything up again within
+a quarter of a second. There is nothing to switch on and nothing to set.
+
+Two things worth knowing about how it behaves. **It does not do it while you
+are recording**, because the position a take gets written down at is worked out
+once when you press record, and moving it halfway through would put a join in
+the middle of your performance: anything a plugin reports during a take is
+picked up as soon as you stop. **And it does not do it in the middle of a
+bounce** either, for the same reason, so an export is never half lined up one
+way and half the other.
+
+You may hear a very short break at the moment you flip such a switch, on the
+tracks that are being lined up. That is the realignment happening, it is what
+the plugin standard itself says to expect, and it is a better deal than the
+silence you used to get, which was the mix quietly going out of time instead.
+
 **You can move an effect to another slot now, and it takes its settings, its
 window and anything automating it with it.**
 

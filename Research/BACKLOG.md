@@ -578,6 +578,87 @@ So the watch keeps the latency figure it last fed into the graph, per slot, and
 a report that does not move any of those figures does nothing whatsoever. The
 comparison is what makes it safe to listen at all.
 
+### What it merged as, and why no release follows
+
+Merged as #116 at 10:46Z with all four CI jobs green on the commit that
+shipped: `tests`, `windows-latest`, `ubuntu-latest` and `macos-latest`. The
+local sanitized suite is 65 of 65 programs.
+
+**No release tonight, and the reason is the span rather than the change.**
+`git rev-list --count v0.13.0..HEAD` is six, over four days, and v0.13.0 went
+out on 2026-12-11. Two of those six are things the owner would notice, the
+effect move on the 12th and this one. That is not the shape of span the
+standing question at the top of this file is about: that question exists
+because work was sitting unreleased for weeks, and it was answered four days
+ago by cutting v0.13.0. The release note is written and merged, so whoever
+does cut the next one finds it waiting rather than having to reconstruct it.
+
+### The audit, which found no fault in the code and four in what the code said
+
+Worth recording because the pattern is now three for three in this corner of
+the engine. The `auditor` agent could not break the watch logic, the index
+mapping, the listener lifetime, the memory ordering or the agreement between
+the gather and `updateLatency`. What it found was four comments claiming more
+than the code delivered, which is exactly what `CLAUDE.md` says has shipped
+from here twice before.
+
+The worst was load bearing. The note above the recompute said "nothing in here
+allocates while the lock is held". The gather genuinely cannot, and the scratch
+is sized in the constructor, but `updateLatency` is called eleven lines down
+and `LatencyDelay::prepare` reallocates its ring whenever the widest delay in
+the graph grows. A plugin raising its reported latency is precisely the input
+that makes it grow, so **the feature's own motivating case is the allocating
+one**: a limiter switching on 4096 samples of lookahead reallocates every align
+in the mixer with the graph lock held. The allocation is not new and this
+change does not make it worse, and `CLAUDE.md` already accepts it as "a chance
+of a dropped block every time somebody clicks a bypass button". The fault was
+that the one note somebody reads before adding anything else to that critical
+section said the expensive part was not there.
+
+The second was the same shape. Both the watch and the engine said only the
+message thread ever touches the watch. The export thread writes all 152 entries
+twice per bounce, through `updateLatency`, and what makes that safe is the
+graph lock rather than confinement. The true invariant is two sentences and is
+now written as two, because the shorter one invites exactly the fault the
+header is about: somebody reads a figure out for a diagnostic display without
+the lock and gets a torn read with no symptom.
+
+The third claimed a proof it does not have. Losing the race against
+`renderOffline` needs this thread descheduled for longer than that function's
+own 60 ms sleep, which is unlikely and not impossible, so the guard narrows the
+exposure without closing it. It also said a waiting message thread burns a
+core, and `juce::SpinLock::enter` yields after twenty spins.
+
+Two behaviour changes came out of it. **A take now means a MIDI take as well as
+an audio one.** Nobody could show harm, because a MIDI take's timing comes from
+the transport rather than from the delay lines, but `applyFxMove` refuses a
+move during either and cites the same paragraph of `RecordAlign.h` to say why.
+Two places making one argument should reach one answer. **And the index
+arithmetic moved into `PluginLatencyWatch.h`**, where the test reaches it at
+every size from 1 to 20 inserts: it was sitting in a header no test can compile,
+and a collision there would make two plugins share one figure, so one could
+change its latency and be compared against the other's. That is the fault
+`Synth/ModMatrix.h` exists to prevent, and it had been left in the one place
+nothing could check it.
+
+The research's own citation of `juce_VST3PluginFormatImpl.h:3528` was also
+wrong by 24 lines and is corrected above. Everything else quoted from JUCE,
+VST3 and Ardour was verified against the real headers and repositories.
+
+### Mutation testing
+
+39 mutations, 39 caught, no survivors, every broken copy compiled with the
+sanitizers exactly as `Tests/run.sh` has them. Six die as a heap overflow or a
+checked subscript rather than as a wrong number, which is the harness strength
+point `CLAUDE.md` makes: a plain `-O2` harness would have called those
+survivors.
+
+Three of the 39, the layout faults, fail to build because the `static_assert`s
+refuse them before the program runs. **That was checked rather than assumed to
+be a catch**: the mutated header was compiled against a copy of the test with
+only the `static_assert`s removed, and the randomised layout sweep reports 5970
+failures on its own. The assertions are not carrying them.
+
 ### What is deliberately not built, named rather than left to be found
 
 - **The delay change is not de-clicked.** Ardour's `DelayLine` fades out over
