@@ -281,13 +281,39 @@ MUTATIONS = [
 # recorded so a later night does not go looking for a test that should exist.
 EXPECTED_SURVIVORS = {
     "bessel absolute stop":
-        "the absolute criterion is the stricter one at this beta, because I0(12.27) is "
-        "about 1.5e4, so it sums more terms and reaches the same double",
+        "the absolute criterion is the STRICTER one at this beta, because I0(12.26526) is "
+        "24430.4, so it sums more terms and reaches the same double. Measured: the two "
+        "forms return bit identical values and the table is identical in all 24577 entries",
 
     "normalise by the mirror phase":
         "phase p and phase L - p use the identical set of entries and therefore have "
         "the identical sum, which is the mirror symmetry the header's own comment says "
-        "the one scale per entry depends on. Dividing by either is the same division",
+        "the one scale per entry depends on. Dividing by either is the same division. "
+        "Measured: the table is identical in all 24577 entries",
+
+    "window half width off by one":
+        "the classic Kaiser M against M-1, and a real mistake, but one that cannot be seen "
+        "here. The outermost entry sits on a whole crossing, where the sinc is written as an "
+        "exact zero, so the window's value at its own edge multiplies nothing. Measured: the "
+        "worst tap moves by 5.80e-07, which is -124.7 dB against the centre tap and below the "
+        "-121.6 dB stopband the design achieves; the stopband moves from -121.63 to -121.62 dB "
+        "and the worst per phase sum from 6.11e-08 to 6.39e-08. The shipped count - 1 is the "
+        "correct one: the right wing's outermost entry is at exactly the half width",
+
+    "normalise asymmetric range":
+        "a provable no-op, and the proof is the bounds guard beside it. The extra term is "
+        "entry crossings*L + phase, which exceeds count - 1 for every phase above zero and is "
+        "rejected, and at phase zero it is taps[24576], which sits on a whole crossing and is "
+        "therefore an exact zero. Measured: the table is identical in all 24577 entries",
+
+    "table range guard off by one":
+        "safe for a different reason from the guard itself, and worth separating. Writing "
+        ">= count still bounds every subscript, because taps and differences both have count "
+        "entries; what newly passes is entry == count - 1 alone, whose tap is an exact zero "
+        "on a whole crossing and whose difference is the one the constructor clears. So the "
+        "contribution is exactly nothing. Measured: identical output on all 400000 randomised "
+        "reads including whole number positions and steps. Note what this does NOT say: "
+        "DELETING the guard is caught, loudly, by the sanitized suite (mutation 33)",
 
     "kaiser numerator":
         "kaiserTaps chooses nothing in this header, and the header says the 7.95 against "

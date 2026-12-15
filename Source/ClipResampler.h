@@ -515,20 +515,37 @@ struct Kernel
         four times fast already costs four times the taps.
 
         Beyond this the cutoff stops coming down, so the read aliases. **The
-        engine can ask for more than this, by about a factor of three**, and an
-        audit established that rather than it being assumed otherwise: a clip's
-        stretch is clamped to [0.1, 10] in `Project.h`, so `rate` reaches 10,
-        and `followTempo` sets it from a tempo ratio with no clamp at that site
-        at all, which puts the step at 8 for a 96 kHz file at four times speed
-        and around 12 for a tempo matched one. A warp segment's slope is
-        clamped below and not above and can do the same.
+        engine can ask for more than this, and by far more than a factor of
+        three**, which is what an earlier draft of this comment said. Two
+        separate paths get there and they have different bounds, so they are
+        given separately rather than averaged into one number:
+
+        - A clip's stretch is clamped to [0.1, 10] in `Project.h`, and as of
+          this reading it is clamped at all three sites that set it,
+          `retuneWarpRatio`, `clearWarp` and `retuneTempoFollowers`. So `rate`
+          reaches 10 and no further, and the step is at most ten times the rate
+          ratio: **43.5 for a 192 kHz file in a 44.1 kHz session, which is
+          eleven times this limit.** `ClipResamplerTest` pins that figure
+          through `stepFor` so it moves if either clamp does.
+        - A warp segment's slope is clamped below and not above, in
+          `WarpMap.h`, where every one of the five sites that computes it writes
+          `std::max (1.0e-12, ...)` and nothing writes an upper bound. So a
+          warped clip's step **has no bound at all**, and that is the path worth
+          remembering.
 
         So this is where the protection stops and not where the engine stops,
-        and a clip at eight times speed aliases at full level. It is still an
-        improvement on what it replaced, which aliased at every step, and
-        clamping the stretch to four is a change in `Project.h`, which an open
-        pull request holds. Recorded here rather than described as a limit the
-        studio observes. */
+        and a clip played many times fast aliases at full level. It is still an
+        improvement on what it replaced, which aliased at every step. Recorded
+        here rather than described as a limit the studio observes.
+
+        An earlier draft of this paragraph also said that clamping the stretch
+        to four "is a change in `Project.h`, which an open pull request holds".
+        There is no such pull request, and a hardening night went looking for
+        it. Said plainly rather than deleted, because a comment that points at
+        work somebody else is supposedly doing is how a known gap stops being
+        anybody's. Nothing here proposes that clamp: it would make a clip
+        played fast sound different rather than alias, which is a decision about
+        the product and not about this kernel. */
     static constexpr double maxTrackedStep = 4.0;
 
     int    crossings = 0;

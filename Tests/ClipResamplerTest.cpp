@@ -1041,6 +1041,45 @@ int main()
         check (beyond == 1.0 / ClipResampler::Kernel::maxTrackedStep,
                "past the tracked step the scale is clamped rather than continuing, which is "
                "the documented limit");
+
+        // How far past it the engine can actually ask, which the header states
+        // and which nothing used to reproduce. A hardening night found that
+        // paragraph claiming a factor of about three and naming an open pull
+        // request that does not exist, so the figure is pinned here instead of
+        // being asserted in prose.
+        //
+        // The stretch is clamped to [0.1, 10] in `Project.h`. That clamp cannot
+        // be reached from a test, because `Project.h` needs JUCE, so the 10 is
+        // written down here as the figure this assertion depends on: if it
+        // moves there and not here, this check is the thing that is wrong, and
+        // the two are named together so that is findable.
+        const double stretchClamp = 10.0;
+
+        // The worst rate ratio the studio can be handed: its highest supported
+        // file rate against its lowest session rate.
+        const double worstStep = ClipResampler::stepFor (stretchClamp, 192000.0, 44100.0);
+
+        check (std::abs (worstStep - 43.5374) < 1.0e-3,
+               "a 192 kHz file at the stretch clamp in a 44.1 kHz session steps 43.54 source "
+               "samples per output sample, got " + std::to_string (worstStep));
+
+        check (worstStep > 10.0 * ClipResampler::Kernel::maxTrackedStep,
+               "that is more than ten times the step the kernel's cutoff follows, so the "
+               "header's 'factor of three' was understated rather than conservative");
+
+        // A warped clip has no bound at all, because `WarpMap.h` clamps a
+        // segment's slope below and not above. Demonstrated rather than
+        // asserted in prose: the step rises without limit with the slope, so
+        // there is no figure to pin, which is the point.
+        const double slow = ClipResampler::stepForWarpSlope (1.0, 0.001, 48000.0);
+        const double fast = ClipResampler::stepForWarpSlope (1000.0, 0.001, 48000.0);
+
+        check (fast > 100.0 * ClipResampler::Kernel::maxTrackedStep && fast > 100.0 * slow,
+               "a warp segment's slope has no upper clamp, so a warped step is unbounded, "
+               "got " + std::to_string (fast));
+
+        std::printf ("  the engine's reach past the tracked step: %.2f at the stretch clamp, "
+                     "unbounded through a warp slope\n", worstStep);
     }
 
     // -----------------------------------------------------------------------
