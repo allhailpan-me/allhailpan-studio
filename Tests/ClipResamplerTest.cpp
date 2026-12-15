@@ -310,6 +310,115 @@ int main()
     }
 
     // -----------------------------------------------------------------------
+    // The per phase normalisation, measured where it is load bearing instead
+    // of where it is not.
+    //
+    // The check above runs on the shipped kernel, and on the shipped kernel it
+    // cannot see this normalisation at all. Measured, the raw table's worst per
+    // phase sum is already 2.88e-07 out before anything is normalised, which is
+    // -130.8 dB, so a threshold loose enough not to be a test of float rounding
+    // passes the unnormalised table too. Three separate deliberate breakages
+    // confirmed it: removing `normalisePerPhase` entirely, indexing its scale
+    // by the crossing rather than the phase, and taking the phase sum over one
+    // tap too many all survived the whole suite.
+    //
+    // The header already says why, in as many words: against a 120 dB target
+    // this is "a nicety that costs nothing at build time rather than the
+    // necessity it was in the oversampler". That is true of the kernel as
+    // shipped and it is not true of the code, which has three parameters and is
+    // asked for other designs by the probe. So the property is asserted where
+    // the arithmetic is actually doing something: a short, weakly attenuated
+    // kernel, whose raw per phase sums are wrong by up to 15 per cent.
+    //
+    // This is the general shape CLAUDE.md keeps recording. A check placed at
+    // the one configuration where the quantity it measures is already correct
+    // is not a check, and the shipped configuration is exactly where a margin
+    // is most likely to be carrying it.
+    // -----------------------------------------------------------------------
+    {
+        struct Design { int crossings, perCrossing; double attenuationDb; double rawError; };
+
+        // `rawError` is what the unnormalised table measures on each of these,
+        // so the thresholds below are known to be separating the two rather
+        // than assumed to be.
+        double worstAnywhere = 0.0, worstRawQuoted = 0.0;
+
+        const Design designs[] = {
+            {  2, 512, 21.0,  1.5e-1 },
+            {  4, 512, 21.0,  7.8e-2 },
+            {  8, 512, 21.0,  4.0e-2 },
+            {  4, 512, 40.0,  9.6e-3 },
+            {  8, 512, 60.0,  5.9e-4 },
+            {  2, 128, 30.0,  5.2e-2 },
+        };
+
+        for (const auto& design : designs)
+        {
+            const ClipResampler::Kernel k (design.crossings, design.perCrossing,
+                                           design.attenuationDb);
+            const int L = k.entriesPerCrossing;
+            const std::string what = std::to_string (design.crossings) + " crossings at "
+                                   + std::to_string ((int) design.attenuationDb) + " dB";
+
+            double worstSum = 0.0;
+
+            for (int phase = 0; phase <= L; ++phase)
+                worstSum = std::max (worstSum, std::abs (k.phaseSum (phase) - 1.0));
+
+            check (worstSum < 1.0e-5,
+                   "every phase of a kernel of " + what + " sums to one, worst error "
+                       + std::to_string (worstSum));
+
+            // The reason the threshold above means anything: the same design
+            // unnormalised is wrong by this much, which is at least three
+            // orders of magnitude worse. If this ever fails, the figures in
+            // this table were measured on a different kernel from the one
+            // being built and the check above has stopped separating anything.
+            check (design.rawError > 1.0e-3 * 100.0 * worstSum,
+                   "the unnormalised figure for " + what + " is far enough above the "
+                       "normalised one for the threshold to be separating them");
+
+            // And the mirror symmetry, at these designs too. It is what makes
+            // one scale per table entry a legitimate scale per phase, and at a
+            // short kernel a wrong lattice index moves the answer rather than
+            // hiding under the float floor.
+            for (int phase = 1; phase < L; ++phase)
+                check (k.phaseSum (phase) == k.phaseSum (L - phase),
+                       "phase " + std::to_string (phase) + " and phase "
+                           + std::to_string (L - phase) + " of " + what
+                           + " sum identically");
+
+            // Through an actual read rather than only through the kernel's own
+            // accessor, because `phaseSum` is a second expression of the same
+            // arithmetic and a read is the thing the studio does. A steady
+            // signal has to come back steady at every fractional position, not
+            // only at the ones that land on a table entry.
+            Rng rng (0x5bf03635ull + (std::uint64_t) design.crossings);
+            const int frames = 400;
+            std::vector<float> flat ((std::size_t) frames, 1.0f);
+            double worstRead = 0.0;
+
+            for (int trial = 0; trial < 500; ++trial)
+            {
+                const double position = rng.between (150.0, 250.0);
+                const auto frame = ClipResampler::read (k, flat.data(), flat.data(),
+                                                       frames, position, 1.0);
+                worstRead = std::max (worstRead, std::abs ((double) frame.left - 1.0));
+            }
+
+            check (worstRead < 1.0e-5,
+                   "a steady signal read through a kernel of " + what
+                       + " comes back steady, worst error " + std::to_string (worstRead));
+
+            worstAnywhere  = std::max (worstAnywhere, std::max (worstSum, worstRead));
+            worstRawQuoted = std::max (worstRawQuoted, design.rawError);
+        }
+
+        std::printf ("  per phase normalisation where it bites: worst %.3e normalised, "
+                     "against %.3e unnormalised\n", worstAnywhere, worstRawQuoted);
+    }
+
+    // -----------------------------------------------------------------------
     // The Kaiser window against its own specification, by transform.
     //
     // The tabulated kernel is the prototype lowpass sampled at L times the
@@ -408,6 +517,108 @@ int main()
                "the radians per sample and cycles per sample forms of the length formula "
                "agree once the units are converted, so the constant in use is the right one "
                "for its argument");
+    }
+
+    // -----------------------------------------------------------------------
+    // The cutoff fraction actually moves the cutoff.
+    //
+    // Nothing in the studio passes anything but 1, and the header says so: the
+    // parameter exists for one reason, which is that the table of figures under
+    // "Why the cutoff is not backed off below Nyquist" should be re-runnable,
+    // because "an earlier draft of this header quoted three figures from a
+    // measurement that nothing in the repository could reproduce".
+    //
+    // That makes the parameter itself worth a check even though the product
+    // never uses it. Deleting `cutoffFraction` from the sinc's argument
+    // survived the whole suite: the shipped kernel is unaffected, so every
+    // measurement here passed, and the only thing that would have changed is
+    // that `Tests/ClipResampleProbe.cpp` would quietly have printed the full
+    // cutoff kernel three times over under three different headings. A probe
+    // whose parameter has stopped working does not fail, it agrees with itself,
+    // which is the exact failure the parameter was added to prevent.
+    //
+    // Measured by transform in the same oversampled domain as the window check
+    // above. At a cutoff fraction of a half the passband edge moves to half of
+    // where it was, so a frequency that is comfortably inside the full cutoff
+    // kernel's passband has to be deep inside the halved one's stopband. The
+    // separation is the whole dynamic range of the design rather than a few
+    // decibels, so there is nothing marginal about it.
+    // -----------------------------------------------------------------------
+    {
+        const int size = 1 << 17;
+
+        const auto responseAt = [size] (const ClipResampler::Kernel& k, double frequency)
+        {
+            std::vector<float> impulse ((std::size_t) size, 0.0f);
+
+            for (int j = 0; j < k.entryCount(); ++j)
+            {
+                impulse[(std::size_t) j] = k.taps[(std::size_t) j];
+
+                if (j > 0)
+                    impulse[(std::size_t) (size - j)] = k.taps[(std::size_t) j];
+            }
+
+            RealFFT fft;
+            fft.setSize (size);
+
+            std::vector<std::complex<double>> bins ((std::size_t) (size / 2 + 1));
+            fft.forward (impulse.data(), bins.data());
+
+            const int bin = (int) std::lround (frequency * (double) size);
+            return 20.0 * std::log10 (std::abs (bins[(std::size_t) bin])
+                                        / std::abs (bins[0]) + 1.0e-300);
+        };
+
+        const ClipResampler::Kernel full (ClipResampler::Kernel::defaultCrossings,
+                                          ClipResampler::Kernel::defaultEntriesPerCrossing,
+                                          ClipResampler::Kernel::defaultAttenuationDb, 1.0);
+        const ClipResampler::Kernel halved (ClipResampler::Kernel::defaultCrossings,
+                                            ClipResampler::Kernel::defaultEntriesPerCrossing,
+                                            ClipResampler::Kernel::defaultAttenuationDb, 0.5);
+
+        // Between the halved kernel's stopband edge and the full one's
+        // passband edge. The transition width is the designed one divided by
+        // the table density, as in the window check above.
+        const double L = (double) ClipResampler::Kernel::defaultEntriesPerCrossing;
+        const double transition = (ClipResampler::Kernel::defaultAttenuationDb - 7.95)
+                                / (14.36 * (double) (2 * ClipResampler::Kernel::defaultCrossings));
+        const double probe = 0.8 * 0.5 / L;
+
+        check (probe > 0.5 * 0.5 / L + 0.5 * transition / L,
+               "the probe frequency is past the halved kernel's stopband edge");
+        check (probe < 0.5 / L - 0.5 * transition / L,
+               "the probe frequency is inside the full kernel's passband");
+
+        const double atFull   = responseAt (full, probe);
+        const double atHalved = responseAt (halved, probe);
+
+        check (std::abs (atFull) < 0.01,
+               "the full cutoff kernel passes the probe frequency, measured "
+                   + std::to_string (atFull) + " dB");
+
+        check (atHalved <= -ClipResampler::Kernel::defaultAttenuationDb,
+               "a cutoff fraction of a half puts the probe frequency in the stopband, "
+               "measured " + std::to_string (atHalved) + " dB");
+
+        // And the one thing a backed off cutoff must give up, said out loud so
+        // that the special case it turns off is understood rather than
+        // rediscovered: the zeros of the sinc are no longer at whole samples,
+        // so phase zero is no longer an impulse and a read on a sample boundary
+        // is no longer bit exact. That is why the exact zero in the constructor
+        // is guarded on the cutoff being one.
+        bool anyNonZero = false;
+
+        for (int crossing = 1; crossing <= halved.crossings; ++crossing)
+            if (halved.taps[(std::size_t) (crossing * (int) L)] != 0.0f)
+                anyNonZero = true;
+
+        check (anyNonZero,
+               "a backed off cutoff does not have its zeros at whole samples, so the "
+               "exact zero in the constructor is rightly guarded on the cutoff being one");
+
+        std::printf ("  cutoff fraction: at %.3g of the oversampled rate, full %.4f dB, halved %.2f dB\n",
+                     probe, atFull, atHalved);
     }
 
     // -----------------------------------------------------------------------
@@ -830,6 +1041,45 @@ int main()
         check (beyond == 1.0 / ClipResampler::Kernel::maxTrackedStep,
                "past the tracked step the scale is clamped rather than continuing, which is "
                "the documented limit");
+
+        // How far past it the engine can actually ask, which the header states
+        // and which nothing used to reproduce. A hardening night found that
+        // paragraph claiming a factor of about three and naming an open pull
+        // request that does not exist, so the figure is pinned here instead of
+        // being asserted in prose.
+        //
+        // The stretch is clamped to [0.1, 10] in `Project.h`. That clamp cannot
+        // be reached from a test, because `Project.h` needs JUCE, so the 10 is
+        // written down here as the figure this assertion depends on: if it
+        // moves there and not here, this check is the thing that is wrong, and
+        // the two are named together so that is findable.
+        const double stretchClamp = 10.0;
+
+        // The worst rate ratio the studio can be handed: its highest supported
+        // file rate against its lowest session rate.
+        const double worstStep = ClipResampler::stepFor (stretchClamp, 192000.0, 44100.0);
+
+        check (std::abs (worstStep - 43.5374) < 1.0e-3,
+               "a 192 kHz file at the stretch clamp in a 44.1 kHz session steps 43.54 source "
+               "samples per output sample, got " + std::to_string (worstStep));
+
+        check (worstStep > 10.0 * ClipResampler::Kernel::maxTrackedStep,
+               "that is more than ten times the step the kernel's cutoff follows, so the "
+               "header's 'factor of three' was understated rather than conservative");
+
+        // A warped clip has no bound at all, because `WarpMap.h` clamps a
+        // segment's slope below and not above. Demonstrated rather than
+        // asserted in prose: the step rises without limit with the slope, so
+        // there is no figure to pin, which is the point.
+        const double slow = ClipResampler::stepForWarpSlope (1.0, 0.001, 48000.0);
+        const double fast = ClipResampler::stepForWarpSlope (1000.0, 0.001, 48000.0);
+
+        check (fast > 100.0 * ClipResampler::Kernel::maxTrackedStep && fast > 100.0 * slow,
+               "a warp segment's slope has no upper clamp, so a warped step is unbounded, "
+               "got " + std::to_string (fast));
+
+        std::printf ("  the engine's reach past the tracked step: %.2f at the stretch clamp, "
+                     "unbounded through a warp slope\n", worstStep);
     }
 
     // -----------------------------------------------------------------------
