@@ -2,6 +2,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <cstdint>
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <array>
@@ -28,6 +29,7 @@
 #include "HoldPedal.h"
 #include "Tuner.h"
 #include "ClipResampler.h"
+#include "PluginLatencyWatch.h"
 #include "SpectrumAnalyser.h"
 
 // ---------------------------------------------------------------------------
@@ -1917,6 +1919,119 @@ private:
     // Read on the message thread when a take starts, so the alignment is
     // latched for the whole of that take rather than changing under it.
     std::atomic<double> recordTrimMs { 0.0 };
+
+
+    //==========================================================================
+    // A plugin that changes its own latency while it is loaded.
+    //
+    // Switching on oversampling in an equaliser, raising a lookahead, entering
+    // a linear phase mode, or loading a preset that does any of those: all of
+    // them are ordinary mixing actions and all of them can move the figure the
+    // compensation was built from. VST3 defines the notification for it,
+    // kLatencyChanged, and sanctions the consequence in getLatencySamples's own
+    // comment: a runtime change "could lead to audio playback interruption
+    // because the host has to recompute its internal mixer delay
+    // compensation".
+    //
+    // Without this the studio never found out, because updateLatency only runs
+    // when the studio itself changed something. The insert then held its audio
+    // back by an amount the graph did not know about and that track played
+    // late against every other track until something unrelated recomputed the
+    // graph by accident. The decisions are in PluginLatencyWatch.h, which has
+    // no JUCE and is tested; what is left here is the three things that need
+    // JUCE: receiving the notification, hopping to the message thread, and
+    // reading what the plugins report.
+
+    /** What a plugin reports, clamped.
+
+        One function, used by both updateLatency and the comparison, so the two
+        cannot drift apart. If they ever disagreed, every report would look
+        like a change, and every change clears every delay line in the mixer. */
+    static int reportedLatency (const juce::AudioPluginInstance* p) noexcept
+    {
+        return p != nullptr ? std::max (0, p->getLatencySamples()) : 0;
+    }
+
+    // Where each plugin's figure sits in the record. The arithmetic is in
+    // PluginLatencyWatch.h, where a test reaches it at every size: an index
+    // collision would make two plugins share one figure, which looks like
+    // nothing and misreports a latency for as long as the studio is open. An
+    // audit asked for it to be moved here from this file, where nothing could
+    // run it.
+    static constexpr PluginLatency::Layout latencyLayout { kNumInserts, kNumFxSlots, kNumChannels };
+
+    /** Message thread. True while a report is outstanding and could not be
+        acted on yet. */
+    bool serviceLatencyReports();
+
+    // Why a timer rather than the AsyncUpdater JUCE's own documentation
+    // prescribes for this callback.
+    //
+    // The first reason is the weaker one and an audit cut it down to size, so
+    // it is stated at its real strength rather than at the strength that
+    // sounds better. JUCE's listener documentation says the notification can
+    // arrive on the audio thread, and triggerAsyncUpdate posts to the message
+    // queue, which takes that queue's lock, and CLAUDE.md's first rule is that
+    // the audio thread must not allocate, lock or log. But for VST3,
+    // kLatencyChanged already goes through JUCE's own ComponentRestarter,
+    // which marshals to the message thread itself, so by the time this studio
+    // is called the hop has happened and the post was made inside JUCE either
+    // way. The formats where it can genuinely arrive off the message thread
+    // are AudioUnit, which PluginManager registers on macOS, and any plugin
+    // that calls restartComponent from the wrong thread, which Ardour's 423a921
+    // exists because of. So the defensive handler is worth having and is not
+    // what pays for the timer.
+    //
+    // The second reason is the one that actually decides it: a report deferred
+    // by a take or a bounce has to be collected later, and a take finishing is
+    // not an event this object hears about. That needs a timer whatever the
+    // notification path looks like. Having one mechanism rather than two is
+    // worth more than a quarter of a second of latency on a control nobody is
+    // timing, and it leaves the audio thread's whole share of this as one
+    // atomic store, which cannot block anybody.
+
+    struct LatencyWatcher : public juce::AudioProcessorListener,
+                            private juce::Timer
+    {
+        explicit LatencyWatcher (AudioEngine& e) : engine (e) {}
+
+        ~LatencyWatcher() override { stopTimer(); }
+
+        /** Starts listening. Message thread, once, from the engine. */
+        void begin() { startTimer (intervalMs); }
+
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override;
+
+        void timerCallback() override;
+
+        AudioEngine& engine;
+
+        // The hop. Stored on whatever thread the plugin notified from, and
+        // read on the message thread, which is the only thread that reports to
+        // the watch or decides anything with it. The figures inside the watch
+        // are a separate matter and are protected by the graph lock; the note
+        // on `outstanding` in PluginLatencyWatch.h has both halves.
+        std::atomic<bool> reported { false };
+
+        // A quarter of a second from a plugin's switch to the compensation
+        // following it. Nobody can hear the difference between that and
+        // instant: what they did was flip an oversampling control, and the
+        // alternative on offer is staying misaligned until something unrelated
+        // recomputes the graph.
+        static constexpr int intervalMs = 250;
+    };
+
+    PluginLatency::Watch latencyWatch;
+
+    // Sized once in the constructor, because the comparison happens with the
+    // graph lock held and the audio thread only ever tries that lock.
+    std::vector<int> latencyReportScratch;
+
+    // Declared last on purpose. Members are destroyed in reverse order, so
+    // this one's destructor stops the timer before anything the timer would
+    // have reached has gone.
+    LatencyWatcher latencyWatcher { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioEngine)
 };
