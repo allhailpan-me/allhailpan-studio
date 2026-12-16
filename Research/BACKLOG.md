@@ -1,5 +1,41 @@
 # Research backlog
 
+## Standing question: deferred on 2026-12-16, with the span named and the condition stated
+
+**v0.14.0 is due and is not cut tonight.** The last tag is **v0.13.0**, cut on
+2026-12-11, and `main` has reached **eleven** commits past it, counted with
+`git rev-list --count v0.13.0..HEAD` rather than from what this session
+remembered merging, which is the discipline the 12-08 entry added.
+
+**Three of the eleven are things the owner would notice**, and two of them are
+the mixer:
+
+- `fad9101`, moving and reordering an effect in a rack.
+- `b3c1dc2`, noticing a plugin that changes its own latency.
+- `ca8996a` tonight, a send's level in decibels on the fader's law, with a
+  readout that takes a typed figure and a ceiling of +10 dB.
+
+The rest are two hardening pull requests and six commits of prose.
+
+**Why it is deferred rather than cut.** The condition the 12-09 and 12-11
+entries both set is all three platforms green on the tree that would ship, and
+at the time of writing `main` at `ca8996a` has `tests` green with
+`windows-latest`, `ubuntu-latest` and `macos-latest` still in progress. The
+branch that became it was green on `tests`, Windows and Linux, on the identical
+tree, and its macOS job had not reported when the merge went in. So the
+evidence for two platforms exists and the evidence for the third does not yet,
+and this entry is not going to claim the shape of a green run it has not seen.
+That is the whole of the reason: there is nothing in tonight's change that
+argues against shipping it.
+
+**The condition for the next run, stated so it is not a judgement call.**
+Cut v0.14.0 when a run on `main` at `ca8996a` or later is green on all four
+jobs, which can be read off the run rather than inferred. The 12-09 entry
+deferred twice before saying plainly that the next run should not treat it as
+optional, and this is the second deferral of this span.
+
+---
+
 ## Standing question: answered on 2026-12-11 by cutting v0.13.0, as the 12-09 entry said it had to be
 
 **v0.13.0 is going out.** The last tag is **v0.12.0**, cut on 2026-12-08 from
