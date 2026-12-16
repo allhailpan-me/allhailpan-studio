@@ -31,10 +31,91 @@ the second is the real one.
   ever saved at the next one along. The patch still loads. It still plays. It
   is simply wired to something else.
 
+### The target changed, and the reason is in this log
+
+`Fx/Unit.h` was this run's first pick, under the brief's first heading: it is
+the only header in `Source` with no JUCE and no test. It was then put back,
+because **six previous nights have already picked it up and put it down**, each
+recording the same reason: nothing in the tree includes it, `Fx/Plugin.h` does
+not exist, and so nothing in it can be heard. The entries are at 2026-12-12,
+2026-12-11, 2026-12-10, 2026-12-09, 2026-12-03, 2026-11-25 and 2026-10-14.
+Re-picking it would have been a seventh night re-deciding a decision six nights
+had already made and written down.
+
+One observation to add to the three an earlier night left for whoever wires the
+first effect through it, because it is a fourth of the same kind and it was
+found while reading:
+
+- **`toIndex` looks like it clamps and does not, at the top.** The clamp is
+  applied to the `int` after the conversion, so for any value above about
+  2.147e9, and for an infinity, the float to int conversion is undefined, the
+  compiler emits a saturating instruction that yields `INT_MIN`, and the clamp
+  then reads that as below zero and returns **0, the first entry, rather than
+  the last**. Measured: with a runtime value, `toIndex (1e30f, 3)`, `toIndex
+  (3e9f, 3)` and `toIndex (INFINITY, 3)` all return 0 where the top of the list
+  is 2. A NaN also returns 0, which is the fallback the file wants anyway, so
+  that half is harmless. `PanOneParams.h` carries the identical function and is
+  live, but every call site there funnels through a JUCE parameter's range or
+  through `jlimit (0, size - 1, ...)` on an int, so it is not reachable in the
+  instrument today.
+- And the sanitizers cannot see it. GCC does not include `float-cast-overflow`
+  in `-fsanitize=undefined`, so `Tests/run.sh`'s flags pass it silently.
+  Compiling the same probe with `-fsanitize=float-cast-overflow` added reports
+  it at `Fx/Unit.h:93`.
+
+The target became **`Source/PanLaw.h`**, which has never been audited here and
+is not mentioned anywhere in this log. It is JUCE free, it is arithmetic, and
+it decides where every sound in the mixer sits in the stereo field, on every
+insert, in playback and in the bounce alike.
+
+## 2026-12-16: the pan law, which places every sound in the mixer
+
+### What is being looked at
+
+`Source/PanLaw.h`, 322 lines, and `Tests/PanLawTest.cpp`, 558 of them. Never
+audited here. Unchanged since the day it was imported.
+
+It is picked for the consequence of being wrong. The header says it itself, and
+it is right: a pan law that is off by a decibel does not error, does not
+crackle and does not look wrong on a meter. It just means a mix balanced in
+this studio is not balanced anywhere else, and that a mono guitar loses level
+every time it is moved off centre. It is also reached from both halves of the
+one pairing CLAUDE.md says to check every time the signal flow moves: the
+device callback latches the law once per block and `renderOffline` latches it
+once per render.
+
+### The engine wiring, read first
+
+Both paths funnel through one function, `AudioEngine::insertTargets`, which is
+the only caller of `PanLaw::gains`. Playback reads `panLaw` once above the
+insert loop (`AudioEngine.cpp:2752`) and passes it to `processInsert` for
+inserts 1 to 15 and then for insert 0. The render reads it once before the
+loop (`:5092`) and passes it to `latchGainRamps` and to the same two
+`processInsert` calls. So a bounce is mixed under one law and it is the same
+law playback used. Nothing to report.
+
+CLAUDE.md's claim that **insert 0 is always a balance control** is enforced in
+two places and both are the right two: the menu refuses the item for index 0
+(`MixerComponent.h:1837`, guarded by `safe->index > 0`) and the loader forces
+it whatever the file says (`ProjectIO.cpp:1249`, `i == 0 ? defaultMode : ...`),
+with the reasoning written above it. `panMode` is saved (`:764`), restored
+(`:1249`) and reset in `clearAll` (`:517`), which is three of the four things
+CLAUDE.md says new state needs.
+
+### Mutation testing: 40 breakages, 32 caught, 4 proven no-ops, 4 real gaps
+
+`Research/pan-law-mutations.py`, compiled with the sanitizers exactly as
+`Tests/run.sh` has them, and the unmutated header checked to pass first.
+
+Nothing in the shipped arithmetic is wrong. Every one of the four survivors is
+a gap in the test rather than a fault in the code, and each is a place where
+the test's own expectation is derived from the thing it is testing.
+
 ### Still to do
 
-Everything. This note is the first commit on the branch so the work is not
-held unpushed.
+- Close the four gaps in `Tests/PanLawTest.cpp`.
+- Correct the one comment that misdescribes the code.
+- Re-run the harness and record the final score.
 
 
 ---
