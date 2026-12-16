@@ -48,7 +48,11 @@ FLAGS = [
     "-fno-sanitize-recover=undefined", "-D_GLIBCXX_ASSERTIONS", "-pthread",
 ]
 
-TESTS = ["SendLevelTest.cpp"]
+# Both, because the fault an audit found here was two passing test programs
+# contradicting each other about the same question: whether a send can exceed
+# unity. Every mutation is run against both so neither can drift again, and the
+# report says which one noticed.
+TESTS = ["SendLevelTest.cpp", "SendTapTest.cpp"]
 
 # (short name, what it breaks, header, text to find, text to put there)
 MUTATIONS = [
@@ -214,6 +218,35 @@ MUTATIONS = [
      'SendLevel.h',
      '        if (endOfNumber == begin)\n            return std::nullopt;',
      '        if (false)\n            return std::nullopt;'),
+
+    # ---- the bound the rest of the mixer holds the level to ---------------
+    # In SendTap.h rather than SendLevel.h, and that is the point: this is the
+    # fault that shipped in the first draft of this change and that no test in
+    # the repository would have caught, because the two files' tests each
+    # asserted their own half.
+    ('the level bound is back at unity',
+     'the top quarter of the travel is a mute, on playback and in a bounce',
+     'SendTap.h',
+     '        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))',
+     '        if (! (sendLevel >= 0.0 && sendLevel <= 1.0))'),
+
+    ('the level bound is the ceiling as a double',
+     'a send at the very top of its travel is silenced, because a float stores it just above',
+     'SendTap.h',
+     '        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))',
+     '        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::maxGain()))'),
+
+    ('the stored ceiling drifts from the law',
+     'the bound and the law disagree by a hair, which is silence at the top of the travel',
+     'SendLevel.h',
+     '    inline constexpr double storedCeiling = 3.1622776985168457;',
+     '    inline constexpr double storedCeiling = 3.1622776601683795;'),
+
+    ('the level bound is dropped',
+     'a file holding an unreadable level reaches the bus instead of being refused',
+     'SendTap.h',
+     '        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))\n            return 0.0;',
+     '        if (! (sendLevel >= 0.0))\n            return 0.0;'),
 
     # ---- the typed figure reaching the travel -----------------------------
     ('a typed figure is read as a gain',

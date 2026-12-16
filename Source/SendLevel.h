@@ -108,6 +108,12 @@
     gain under the new ceiling as well, so there is no migration here at all
     and no counterpart to `FaderLaw`'s legacy section.
 
+    Forwards is worth one sentence too, because nothing else says it: a project
+    saved by this build with a send above unity, opened by a build from before
+    this change, comes back with that send at unity. The level is in the file
+    and it is that build's clamp that takes it, so nothing is lost from the
+    file, and the owner of a project is the newer build either way.
+
     ## What a send's readout is a readout of
 
     The send trim, not the level arriving at the destination. On a post fader
@@ -151,6 +157,24 @@ namespace SendLevel
     {
         return FaderLaw::positionToGain (FaderLaw::maxPosition);
     }
+
+    /** The ceiling as the engine stores it, which is a float.
+
+        Written as a literal and pinned by the test rather than computed,
+        because the audio thread compares against it on every send of every
+        block and `maxGain()` is a `pow`. The test asserts it is exactly
+        `(double) (float) maxGain()`, so the figure cannot drift from the law.
+
+        **Why a float ceiling and not the ceiling.** An insert's send level is a
+        `std::atomic<float>`, and the nearest float to the ceiling sits just
+        above it: 3.1622776985168457 against 3.1622776601683795. So a send
+        pushed to the top of its travel is stored as a number larger than the
+        ceiling, and anything downstream comparing it against the ceiling as a
+        double refuses it. That is the fault this constant exists to prevent,
+        and it would have been silence at the one position on the control that
+        is easiest to reach.
+    */
+    inline constexpr double storedCeiling = 3.1622776985168457;
 
     /** Where unity sits on a send's travel, from the law rather than from the
         constant beside it.
@@ -211,6 +235,16 @@ namespace SendLevel
         and a send goes through both widgets. One decimal also matches the
         decibel figure this studio's strips already print under every fader,
         and there is no sense in one mixer printing a level two ways.
+
+        That last sentence is not yet entirely true and the gap is named rather
+        than left to be found: the strip's own fader readout prints its figure
+        with a plain `%.1f` and no negative zero guard, so a fader a few
+        hundredths under unity still prints `-0.0` where a send prints `0.0`.
+        An audit pointed out that this header cites a consistency the mixer
+        does not have. It is left for the night that gives the fader, the pan
+        and the trim a typed readout of their own, which is where that printing
+        should come through here as well, rather than fixed in passing in a
+        change about sends.
 
         No sign on a boost, for the same reason: Ardour prints none, and the
         shape of what somebody is reading is a fader scale rather than an
@@ -285,21 +319,43 @@ namespace SendLevel
         with its unit on it. "6k" is a typo, and reading it as 6 would set a
         send to a number nobody asked for, which is worse than refusing it and
         leaving the control where it was.
+
+        **What `strtod` reads that this does not ask it to**, because an audit
+        found this claim stated more broadly than it was true. `strtod` accepts
+        hexadecimal, so "0x10" would have been 16 dB and then the ceiling, and
+        that is refused here by hand: a number in a mixer is decimal, and the
+        one thing a stray "x" can be is a typo. It also accepts an exponent, so
+        "1e2" is a hundred decibels and clamps to the ceiling, and the spelled
+        out "infinity" reads as the infinity "inf" already does. Those two are
+        left alone: both are a figure somebody could mean, and the clamp is
+        where an unreasonable figure is dealt with.
+
+        **Space is allowed around the figure and in front of the unit, and
+        nowhere else.** "-6 dB" is how anybody writes it; "+ 6" is a typo, and
+        an earlier version stripped every space in the string, which read it as
+        6.
     */
     inline std::optional<double> parseDb (const std::string& text)
     {
-        std::string s;
-        s.reserve (text.size());
+        std::size_t first = 0, last = text.size();
 
-        for (char c : text)
-        {
+        while (first < last && (text[first] == ' ' || text[first] == '\t'))
+            ++first;
+
+        while (last > first && (text[last - 1] == ' ' || text[last - 1] == '\t'))
+            --last;
+
+        std::string s = text.substr (first, last - first);
+
+        for (char& c : s)
             if (c == ',')
-                s.push_back ('.');
-            else if (! (c == ' ' || c == '\t'))
-                s.push_back (c);
-        }
+                c = '.';
 
         if (s.empty())
+            return std::nullopt;
+
+        // Hexadecimal, which strtod would read and nobody types into a mixer.
+        if (s.find ('x') != std::string::npos || s.find ('X') != std::string::npos)
             return std::nullopt;
 
         const char* begin = s.c_str();
@@ -309,8 +365,18 @@ namespace SendLevel
         if (endOfNumber == begin)
             return std::nullopt;
 
-        // What is left over, which may only be the unit.
+        // What is left over, which may only be the unit, with the space
+        // somebody would put in front of it. The space is allowed here and not
+        // inside the figure, which is the difference between "-6 dB", the
+        // ordinary way to write it, and "+ 6", which is a typo.
         std::string tail (endOfNumber);
+
+        std::size_t unitStart = 0;
+
+        while (unitStart < tail.size() && (tail[unitStart] == ' ' || tail[unitStart] == '\t'))
+            ++unitStart;
+
+        tail = tail.substr (unitStart);
 
         for (char& c : tail)
             if (c >= 'A' && c <= 'Z')

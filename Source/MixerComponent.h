@@ -506,6 +506,13 @@ public:
             // dragging whatever law is under it, while a figure that can be
             // read and typed is exact at any width. The track is the part that
             // gives way.
+            //
+            // What "ordinary width" means, since an audit asked: the track is
+            // the rack's width less 222, and the rack is a quarter of the
+            // window clamped to 240 .. 320, so 70 pixels of track wants a rack
+            // of 292 and therefore a window of about 1190. Between roughly
+            // 1000 and 1190 the track is 30 to 69 pixels, and the readout is
+            // the whole of how a level is set down there.
             auto row = rack.removeFromTop (26);
             sendDest[k]->setBounds (row.removeFromLeft (104).reduced (0, 2));
             row.removeFromLeft (6);
@@ -558,8 +565,11 @@ private:
         Only the text conversion is here. The law, the ceiling, the default and
         the two edges of the readout are in `SendLevel.h`, where they can be
         tested without JUCE, which is where a reader should go for why a level
-        that rounds to zero prints `0.0` rather than `-0.0` and why `-inf` is
-        the one figure the readout prints that does not come back.
+        that rounds to zero prints `0.0` rather than `-0.0`, and for the one
+        figure the readout prints that does not come back, which is `-90.0` at
+        the very bottom of the continuous travel and not `-inf`. `-inf` round
+        trips exactly. An audit found this sentence saying the opposite, which
+        would have sent the next reader to fix a parser that is right.
     */
     struct SendLevelSlider  : public juce::Slider
     {

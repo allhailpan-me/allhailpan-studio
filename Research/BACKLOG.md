@@ -601,6 +601,103 @@ So:
   user actually reads on a fader shows, and because this studio's strip readout
   is already one decimal.
 
+### What the audit found, and the one that was shipping-breaking
+
+Mutation testing came back 27 of 27 caught with no survivors, which is the
+number that should have been suspicious rather than reassuring: every one of
+those mutations was inside `SendLevel.h`, and `SendLevelTest` tests
+`SendLevel.h` and nothing else.
+
+**The `auditor` agent, which did not write any of this, found that the whole
+above unity half of the change was a mute.** `SendTap::levelTarget` is what
+every send's ramp target goes through, on playback and in a bounce, and it
+opened with
+
+```cpp
+if (! (sendLevel >= 0.0 && sendLevel <= 1.0))
+    return 0.0;
+```
+
+so every level above unity was read as a number the function could not make
+sense of and returned as silence. Walked through with the real headers:
+position 0.76 reads 0.4 dB, stores 1.047, and arrives at the bus as 0.0.
+Position 1.00 reads 10.0 dB and arrives as 0.0. The readout went on printing
+the figure, nothing errored, nothing clicked, and the destination's meter read
+nothing. Saved and reopened, the project is still silent.
+
+It is the exact case the header, this entry, the pull request and the new
+tooltip were all written around: a post fader send on a track pulled 10 dB down
+has lost 10 dB of reverb, and pushing the send up to put it back would have
+removed the reverb entirely.
+
+**The shape of it is this project's own, and worse than the fault.** Two test
+programs in this repository asserted opposite answers to the same question and
+both passed. `SendTapTest` asserted that "a level above unity reads as silence,
+not as unity" and `SendLevelTest` asserted that "a send can no longer be pushed
+above unity, which was the fault". Nobody reconciled them, because each file
+tested its own header and the question lived between them.
+
+Two further things in it worth keeping:
+
+- **A float ceiling is not the ceiling.** The fix's first form compared against
+  `SendLevel::maxGain()`, and an insert's send level is an
+  `std::atomic<float>`: the nearest float to the ceiling is 3.1622776985168457
+  against the ceiling's 3.1622776601683795, so a send pushed to the very top of
+  its travel stores as a number larger than the ceiling and would have been
+  refused and silenced at the one position the control makes easiest to reach.
+  The bound is `SendLevel::storedCeiling` now, a literal pinned to
+  `(double) (float) maxGain()` by an exact check, and it is a literal because
+  the audio thread compares against it and `maxGain()` is a `pow`.
+- **The slider having no step made it worse.** A readout of `0.0` covers dB in
+  [-0.05, 0.05], and the upper half of that window is a gain above one, so
+  dragging until the readout said `0.0` was close to a coin flip between unity
+  and silence. Only the double click, which lands on exactly 0.75 where the law
+  gives exactly 1.0, was reliably audible.
+
+The solo closure's `sendCarriesAudio` tests `level > 0.0f`, which the audit
+flagged as a secondary symptom: it believed a send above unity was live while
+it carried nothing. With the level passing through it is consistent again and
+needs no change, which is worth recording so a later reader does not go looking
+for a fix that should not exist.
+
+**Four prose faults, three of them in this file or the pull request.** This
+project counts a wrong figure in a comment as a fault, so they are listed:
+
+- The pull request body still carried the "about nine pixels" claim this entry
+  had already corrected. Recomputed independently by the audit: 25.6 pixels of
+  90, not nine.
+- `MixerComponent.h`'s comment said `-inf` was the one figure the readout
+  prints that does not come back. It is the one that does, exactly. The figure
+  that does not is `-90.0`, and `SendLevel.h` says so at length a few lines
+  away, so the comment pointed a reader at a header that contradicted it.
+- The layout comment's "a mixer at any ordinary width leaves 70 or more of
+  track" holds only above a window of about 1190 pixels, which it did not say.
+  Between roughly 1000 and 1190 the track is 30 to 69.
+- `SendLevel.h` argued for normalising a printed `-0.0` partly on there being
+  "no sense in one mixer printing a level two ways", and the strip's own fader
+  readout prints `-0.0` with a plain `%.1f`. The header names the gap now and
+  leaves it to the night that gives the fader a typed readout, rather than
+  reaching into the fader's printing from a change about sends.
+
+**And the parser accepted three forms the header claimed it refused**, because
+`strtod` reads more than the header accounted for: `0x10` as hexadecimal, and
+`+ 6` with a space inside the figure, both now refused by hand, while `1e2` and
+`infinity` are left alone as figures somebody could mean and pinned as such.
+
+The audit also checked, and confirmed, the things it was asked to doubt: the
+two conversion call sites in the mixer are the right way round and round trip
+bit exactly through a `float`; nothing was added to the audio thread; no new
+state reaches the project file; playback and export share `routeSends` and
+`latchGainRamps`; and every other reader and writer of `sendLevel` was
+enumerated, with `SendTap.h` the only one that assumed 0 to 1.
+
+The regression check is in `SendLevelTest` rather than in `SendTapTest`,
+deliberately: it asserts that a level the engine's clamp allows survives
+`SendTap::levelTarget`, at both ends and through a float, so the file that
+knows what the control can reach is the file that checks the rest of the mixer
+accepts it. `send-level-mutations.py` runs both test programs against every
+mutation now, for the same reason.
+
 ## 2026-12-15: a plugin that changes its own latency, which nothing here was listening for
 
 ### What was looked at

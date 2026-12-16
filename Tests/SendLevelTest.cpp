@@ -53,6 +53,7 @@
 // ---------------------------------------------------------------------------
 
 #include "SendLevel.h"
+#include "SendTap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -177,6 +178,48 @@ int main()
         // The old control stopped here, and no documented product does.
         check (maxGain() > 1.0,
                "a send can no longer be pushed above unity, which was the fault");
+
+        // AND THE CEILING SURVIVES THE REST OF THE MIXER, which is the check
+        // this file did not have and an audit found the absence of. Asserting
+        // that the law offers +10 dB says nothing about whether a bus ever
+        // receives it: SendTap::levelTarget is what every send's ramp target
+        // goes through, on playback and on export, and it read anything above
+        // unity as a number it could not make sense of and returned silence.
+        // So the whole top quarter of the new travel was a mute, the readout
+        // went on printing 6.0, and two passing test programs contradicted
+        // each other about the same question.
+        //
+        // Both ends and the middle, and through a float, because that is how
+        // the engine stores it and the nearest float to the ceiling sits above
+        // the ceiling.
+        for (double gain : { 1.0, 1.0 + 1.0e-12, 1.5, 2.0, maxGain() })
+        {
+            const double stored = (double) (float) clampGain (gain);
+
+            checkExact (SendTap::levelTarget (SendTap::Tap::postFader, stored, 1.0), stored,
+                        "a level the engine's clamp allows is refused by the send's own level"
+                        " target at " + std::to_string (gain));
+            checkExact (SendTap::levelTarget (SendTap::Tap::preFader, stored, 1.0), stored,
+                        "a pre fader send refuses a level the engine's clamp allows at "
+                            + std::to_string (gain));
+        }
+
+        // The constant that bound is written as, pinned to the law so the two
+        // cannot drift. This is the second half of the same fault: compared
+        // against the ceiling as a double, a send at the very top of its
+        // travel is refused and silenced.
+        checkExact (storedCeiling, (double) (float) maxGain(),
+                    "the stored ceiling is not the ceiling as the engine stores it");
+        check (storedCeiling >= maxGain(),
+               "the stored ceiling is below the ceiling, so the top of the travel is refusable");
+        checkExact (SendTap::levelTarget (SendTap::Tap::postFader, storedCeiling, 1.0), storedCeiling,
+                    "the stored ceiling itself is refused by the send's own level target");
+
+        // And what is still refused, so the bound moved rather than vanished.
+        checkExact (SendTap::levelTarget (SendTap::Tap::postFader, storedCeiling * 1.01, 1.0), 0.0,
+                    "a level above the ceiling is no longer refused");
+        checkExact (SendTap::levelTarget (SendTap::Tap::postFader, 1.0e9, 1.0), 0.0,
+                    "a level a file should not hold is no longer refused");
         std::printf ("  the ceiling is %.4f, which is %.2f dB, against the old clamp of 1.0\n",
                      maxGain(), dbOfGain (maxGain()));
     }
@@ -415,7 +458,18 @@ int main()
         // back to silence, by FaderLaw's own decision, so it cannot round trip
         // and saying so is better than quietly widening a tolerance until it
         // passes.
-        const double lowestRoundTripping = FaderLaw::dbToPosition (FaderLaw::floorDb + 0.05);
+        // A few doubles above the boundary rather than at it: the position that
+        // prints the lowest figure above the floor prints "-90.0" itself, so
+        // the boundary is the first position that does NOT, which is one or
+        // two ulps higher. An audit found the old line one ulp inside the
+        // failing region, where 200000 draws over a range of 1 could never
+        // land.
+        double lowestRoundTripping = FaderLaw::dbToPosition (FaderLaw::floorDb + 0.05);
+
+        while (SendLevel::formatPosition (SendLevel::parsePosition (
+                   SendLevel::formatPosition (lowestRoundTripping)).value_or (0.0))
+                 != SendLevel::formatPosition (lowestRoundTripping))
+            lowestRoundTripping = std::nextafter (lowestRoundTripping, 1.0);
 
         for (int i = 0; i < 200000; ++i)
         {
@@ -551,6 +605,15 @@ int main()
         refused ("6k",        "a figure with a typo after it");
         refused ("6 dB extra","a figure with words after it");
         refused ("nan",       "a value that is not a number");
+        refused ("0x10",      "hexadecimal, which strtod reads and nobody types");
+        refused ("+ 6",       "a space inside the figure");
+        refused ("- 6",       "a space after the sign");
+
+        // Left alone deliberately, and pinned so that stays a decision. Both
+        // are a figure somebody could mean, and the clamp is where an
+        // unreasonable figure is dealt with.
+        parsedIs ("1e2",      FaderLaw::ceilingDb, "an exponent, clamped");
+        parsedIs ("infinity", FaderLaw::ceilingDb, "an infinity spelled out");
 
         // The reason "6k" is refused rather than read as 6: a parser that
         // takes the leading figure of a typo sets a send to something nobody
