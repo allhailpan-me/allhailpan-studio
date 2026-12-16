@@ -331,21 +331,23 @@ namespace SendLevel
         where an unreasonable figure is dealt with.
 
         **Space is allowed around the figure and in front of the unit, and
-        nowhere else.** "-6 dB" is how anybody writes it; "+ 6" is a typo, and
-        an earlier version stripped every space in the string, which read it as
-        6.
+        nowhere else.** "-6 dB" is how anybody writes it, and so is "  -6 dB ";
+        "+ 6" is a typo, and an earlier version stripped every space in the
+        string, which read it as 6.
     */
     inline std::optional<double> parseDb (const std::string& text)
     {
-        std::size_t first = 0, last = text.size();
+        // The end only. Leading space needs no trimming, because `strtod` skips
+        // it itself, and a line that does nothing is a line somebody later
+        // trusts: this function already shipped one such guard and an audit
+        // found it. The end does need it, so that "-6 dB " with a space after
+        // the unit is the figure it looks like rather than a refusal.
+        std::size_t last = text.size();
 
-        while (first < last && (text[first] == ' ' || text[first] == '\t'))
-            ++first;
-
-        while (last > first && (text[last - 1] == ' ' || text[last - 1] == '\t'))
+        while (last > 0 && (text[last - 1] == ' ' || text[last - 1] == '\t'))
             --last;
 
-        std::string s = text.substr (first, last - first);
+        std::string s = text.substr (0, last);
 
         for (char& c : s)
             if (c == ',')

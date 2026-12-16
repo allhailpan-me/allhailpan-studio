@@ -464,11 +464,16 @@ int main()
         // two ulps higher. An audit found the old line one ulp inside the
         // failing region, where 200000 draws over a range of 1 could never
         // land.
+        //
+        // Four doubles, a fixed step and no loop. The first version walked up
+        // with nextafter until the round trip held, which is a loop whose
+        // bound is the code under test: one mutation of the readout made it
+        // never hold, and the harness sat on a fifteen minute timeout instead
+        // of reporting in seconds. A test must not ask the thing it is testing
+        // how long to run.
         double lowestRoundTripping = FaderLaw::dbToPosition (FaderLaw::floorDb + 0.05);
 
-        while (SendLevel::formatPosition (SendLevel::parsePosition (
-                   SendLevel::formatPosition (lowestRoundTripping)).value_or (0.0))
-                 != SendLevel::formatPosition (lowestRoundTripping))
+        for (int i = 0; i < 4; ++i)
             lowestRoundTripping = std::nextafter (lowestRoundTripping, 1.0);
 
         for (int i = 0; i < 200000; ++i)
@@ -580,6 +585,8 @@ int main()
         parsedIs ("-6 db",   -6.0, "the unit in lower case");
         parsedIs ("-6 DB",   -6.0, "the unit in upper case");
         parsedIs ("  -6  ",  -6.0, "surrounding space");
+        parsedIs ("  -6 dB ", -6.0, "space at both ends and in front of the unit");
+        parsedIs ("-6 dB\t",  -6.0, "a tab after the unit");
 
         // A comma is a decimal point to half of Europe, and Ardour parses in
         // the user's locale. This header has none, so it takes either.

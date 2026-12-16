@@ -198,14 +198,26 @@ MUTATIONS = [
     ('a comma is not a decimal point',
      'a figure typed correctly for half of Europe is refused',
      'SendLevel.h',
-     "            if (c == ',')\n                s.push_back ('.');",
-     "            if (false)\n                s.push_back ('.');"),
+     "            if (c == ',')\n                c = '.';",
+     "            if (false)\n                c = '.';"),
 
-    ('spaces are not stripped',
-     'a figure with the unit after a space is refused',
+    ('the end of the text is not trimmed',
+     'a figure with a space after the unit is refused',
      'SendLevel.h',
-     "            else if (! (c == ' ' || c == '\\t'))\n                s.push_back (c);",
-     "            else\n                s.push_back (c);"),
+     "        while (last > 0 && (text[last - 1] == ' ' || text[last - 1] == '\\t'))\n            --last;",
+     "        while (false)\n            --last;"),
+
+    ('the space in front of the unit is not allowed',
+     'the ordinary way to write a figure with its unit is refused',
+     'SendLevel.h',
+     "        while (unitStart < tail.size() && (tail[unitStart] == ' ' || tail[unitStart] == '\\t'))\n            ++unitStart;",
+     "        while (false)\n            ++unitStart;"),
+
+    ('hexadecimal is accepted',
+     'a stray x makes strtod read a figure nobody typed',
+     'SendLevel.h',
+     "        if (s.find ('x') != std::string::npos || s.find ('X') != std::string::npos)\n            return std::nullopt;",
+     "        if (false)\n            return std::nullopt;"),
 
     ('a value that is not a number is taken as one',
      'typing nan sets a send to something nothing downstream can clamp',
@@ -307,7 +319,7 @@ def run_one(index):
 
             try:
                 ran = subprocess.run([binary], capture_output=True, text=True,
-                                     timeout=900, env=env)
+                                     timeout=240, env=env)
             except subprocess.TimeoutExpired:
                 noticed.append(test.replace("Test.cpp", "") + " did not finish")
                 continue
