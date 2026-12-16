@@ -22,6 +22,17 @@
 //     is checked through a float round trip because that is how the engine
 //     applies it.
 //
+// One rule runs through all of them, added after a mutation run found four
+// breakages this file did not notice: **where a check needs to know what a law
+// should do, the answer is written down here and not asked of the header.**
+// `publishedCentreGain` already did that for the centre gains;
+// `publishedCompensated` now does it for which laws are compensated, and the
+// default law is checked against the derivation the header gives for it rather
+// than against its name. Asking the header produces a file full of checks that
+// the header agrees with itself, and four separate one line breakages walked
+// through it: dropping -4.5 dB compensated from the compensated laws, and
+// moving `defaultLaw` to any of the other six.
+//
 //   ./Tests/run.sh
 // ---------------------------------------------------------------------------
 
@@ -99,6 +110,46 @@ static double publishedCentreGain (PanLaw::Law law)
     return 1.0;
 }
 
+// Which laws are compensated, written out here rather than asked of the header.
+//
+// This list is deliberately a second copy of one the header already has, for
+// the same reason `publishedCentreGain` is a second copy of the centre gains:
+// everything below needs to know whether a law is compensated in order to say
+// what it expects, and asking `isCompensated` turns every one of those checks
+// into "the header behaves the way the header just said it would".
+//
+// It is not a hypothetical. Dropping `Law::minus4point5Compensated` from
+// `isCompensated`'s list passed every check in this file before this function
+// existed: the centre gain check took the uncompensated branch and agreed, the
+// extremes check lowered its own expectation to 1.0 and agreed, the sweep
+// comparison stopped dividing and agreed, and the mode switch check took the
+// "an uncompensated law is quieter at centre" branch and agreed. The -4.5 dB
+// compensated law would have silently been the plain -4.5 dB law: 4.5 dB down
+// at centre, under a name that says it is not, and a 4.5 dB step the moment an
+// insert sitting centred was switched from balance to pan.
+//
+// Written as a switch with every enumerator spelled out, so that an eighth law
+// is a compiler warning here rather than a law that quietly reads as
+// uncompensated.
+static bool publishedCompensated (PanLaw::Law law)
+{
+    switch (law)
+    {
+        case PanLaw::Law::minus3Compensated:
+        case PanLaw::Law::minus4point5Compensated:
+        case PanLaw::Law::minus6Compensated:
+            return true;
+
+        case PanLaw::Law::zero:
+        case PanLaw::Law::minus3:
+        case PanLaw::Law::minus4point5:
+        case PanLaw::Law::minus6:
+            return false;
+    }
+
+    return false;
+}
+
 
 // The published curve itself, written the way the sources write it rather than
 // the way the header computes it: `cos (theta)` for the side the source is
@@ -144,7 +195,7 @@ static PanLaw::Gains publishedGains (PanLaw::Law law, double position)
             break;
     }
 
-    if (PanLaw::isCompensated (law))
+    if (publishedCompensated (law))
     {
         const double centre = publishedCentreGain (law);
         g.left  /= centre;
@@ -205,6 +256,16 @@ int main()
         check (lawFromStored (stored) == defaultLaw,
                "a stored law of " + std::to_string (stored) + " should fall back to the default");
 
+    // `lawAt`'s own fallback, pinned separately from the range check in front
+    // of it. There are two guards on the same question and each has to hold on
+    // its own: with only the outer one tested, widening it from `>= numLaws`
+    // to `> numLaws` survived the whole file, because `lawAt` quietly caught
+    // the one index that got through. That is belt and braces working as
+    // intended, and it is only worth anything while both braces are pinned.
+    for (int index : { -1000, -1, numLaws, numLaws + 1, 9999 })
+        check (lawAt (index) == defaultLaw,
+               "law index " + std::to_string (index) + " should fall back to the default");
+
     check (modeFromStored (modeToStored (Mode::balance)) == Mode::balance, "balance mode round trip");
     check (modeFromStored (modeToStored (Mode::pan)) == Mode::pan, "pan mode round trip");
 
@@ -214,11 +275,89 @@ int main()
 
     check (defaultMode == Mode::balance, "the default mode must stay balance or saved mixes move");
 
+    // ---- the default law, and the reason the header gives for it ----------
+    //
+    // Not a bare equality against the name. The header derives the default
+    // rather than choosing it: -3 dB compensated is "the only one of the seven
+    // that is both flat in power across the sweep, so moving a track does not
+    // change how loud it is, and unity at centre, so switching an insert from
+    // balance to pan while it sits centred changes nothing at all and
+    // therefore cannot click. Every other option gives up one of those two."
+    //
+    // So the derivation is what is asserted: both properties are measured over
+    // every law, exactly one law has to satisfy both, and that law has to be
+    // the default. Nothing checked this before, and changing `defaultLaw` to
+    // any other law survived every check in this file, because the only two
+    // places the default appeared were a balance mode sweep, where the law is
+    // ignored, and a fallback compared against the default itself.
+    //
+    // What it would have cost: `defaultLaw` is what an insert switched to pan
+    // mode is mixed under, and what `ProjectIO.cpp:1186` gives a project whose
+    // file carries no law at all. On the uncompensated -3 dB law a mono track
+    // switched to pan drops 3.01 dB at centre; on the compensated -6 dB law it
+    // keeps its centre level and then changes level across the sweep, which is
+    // the one thing the mono panner exists to stop.
+    std::printf ("the default law is the one the header's reasoning picks\n");
+
+    {
+        int qualifying = 0;
+        Law onlyOne = defaultLaw;
+
+        for (int i = 0; i < numLaws; ++i)
+        {
+            const auto law = lawAt (i);
+            const auto centre = gains (Mode::pan, law, 0.0);
+            const double centrePower = centre.left * centre.left + centre.right * centre.right;
+
+            double ripple = 0.0;
+
+            for (int step = 0; step <= 4000; ++step)
+            {
+                const double q = -1.0 + 2.0 * (double) step / 4000.0;
+                const auto   g = gains (Mode::pan, law, q);
+                const double power = g.left * g.left + g.right * g.right;
+
+                ripple = std::max (ripple, std::abs (power / centrePower - 1.0));
+            }
+
+            // A thousandth of a decibel in power, which is far below anything
+            // audible and far above the 4.4e-16 the constant power laws
+            // actually measure, so the two groups cannot be confused.
+            const bool flatInPower  = ripple < 1.0e-4;
+            const bool unityAtCentre = std::abs (centreGainDb (Mode::pan, law)) < 1.0e-12;
+
+            if (flatInPower && unityAtCentre)
+            {
+                ++qualifying;
+                onlyOne = law;
+            }
+        }
+
+        check (qualifying == 1,
+               "the header says exactly one law is both flat in power and unity at "
+               "centre, and " + std::to_string (qualifying) + " are");
+        check (onlyOne == defaultLaw,
+               std::string ("the law that is both flat in power and unity at centre is ")
+                   + lawName (onlyOne) + ", but the default is " + lawName (defaultLaw));
+    }
+
     // What makes compensation harmless in balance mode: the flat curve is
     // already unity at centre, so dividing by its centre gain changes nothing.
     // Asserted so that the redundant looking mode test in `gains` can be read
     // as redundant on purpose rather than removed as dead.
     checkExact (centreGain (Curve::flat), 1.0, "the flat curve should be unity at centre");
+
+    // ---- which laws are compensated --------------------------------------
+    //
+    // Asserted on its own and before anything that depends on it, because
+    // everything below asks what a law should do and the answer turns on this.
+    std::printf ("the header agrees with the sources about which laws are compensated\n");
+
+    for (auto law : laws)
+        check (isCompensated (law) == publishedCompensated (law),
+               std::string ("the header has ") + lawName (law) + " as "
+                   + (isCompensated (law) ? "compensated" : "uncompensated")
+                   + " and the sources have it the other way");
 
     // ---- the number in each law's name -----------------------------------
     std::printf ("each law's centre gain is the figure it is named by\n");
@@ -228,7 +367,7 @@ int main()
         const double expected = publishedCentreGain (law);
         const auto   g        = gains (Mode::pan, law, 0.0);
 
-        if (isCompensated (law))
+        if (publishedCompensated (law))
         {
             // Compensated means unity at centre, and exactly unity: the curve
             // is divided by its own centre value, so this is one value over
@@ -252,12 +391,52 @@ int main()
     checkClose (centreGainDb (Mode::pan, Law::minus4point5), -4.5154, 1.0e-4, "the -4.5 dB law at centre");
     checkClose (centreGainDb (Mode::pan, Law::minus6),      -6.0206, 1.0e-4,  "the -6 dB law at centre");
 
+    // ---- which two curves the compromise is a compromise between ----------
+    //
+    // The -4.5 dB curve is the square root of the product of the LINEAR and
+    // constant power curves. `sideGain`'s own comment says so and is right; the
+    // `Curve` enum's comment above it says "the square root of the product of
+    // the other two", and read against the order the enumerators are listed in
+    // that names `flat` and `constantPower`, which is a different curve.
+    //
+    // Both readings are therefore available to somebody checking the formula
+    // against the comment, and only a measurement separates them: they differ
+    // by 0.246 at worst, which is 2.4 dB. Asserted here so the file cannot be
+    // read two ways again.
+    std::printf ("the -4.5 dB curve is the root of linear times constant power\n");
+
+    {
+        double againstLinear = 0.0;
+        double againstFlat   = 0.0;
+
+        for (int step = 0; step <= 10000; ++step)
+        {
+            const double t = (double) step / 10000.0;
+            const double got = sideGain (Curve::compromise, t);
+
+            againstLinear = std::max (againstLinear,
+                                      std::abs (got - std::sqrt (sideGain (Curve::linear, t)
+                                                               * sideGain (Curve::constantPower, t))));
+            againstFlat   = std::max (againstFlat,
+                                      std::abs (got - std::sqrt (sideGain (Curve::flat, t)
+                                                               * sideGain (Curve::constantPower, t))));
+        }
+
+        // Exact, because it is the same two factors multiplied in the same
+        // order: the point of the check is which two, not how closely.
+        checkExact (againstLinear, 0.0,
+                    "the compromise curve is not the root of linear times constant power");
+        check (againstFlat > 0.2,
+               "the compromise curve has become the root of flat times constant power, "
+               "which is what the Curve comment can be read as saying");
+    }
+
     // ---- the extremes ----------------------------------------------------
     std::printf ("the extremes\n");
 
     for (auto law : laws)
     {
-        const double endpoint = isCompensated (law) ? 1.0 / publishedCentreGain (law) : 1.0;
+        const double endpoint = publishedCompensated (law) ? 1.0 / publishedCentreGain (law) : 1.0;
 
         const auto hardLeft  = gains (Mode::pan, law, -1.0);
         const auto hardRight = gains (Mode::pan, law,  1.0);
@@ -273,8 +452,19 @@ int main()
     // amount the law is named for.
     checkClose (20.0 * std::log10 (gains (Mode::pan, Law::minus3Compensated, 1.0).right),
                 3.0103, 1.0e-4, "a -3 dB compensated law should raise the extreme by 3 dB");
+    checkClose (20.0 * std::log10 (gains (Mode::pan, Law::minus4point5Compensated, 1.0).right),
+                4.5154, 1.0e-4, "a -4.5 dB compensated law should raise the extreme by 4.5 dB");
     checkClose (20.0 * std::log10 (gains (Mode::pan, Law::minus6Compensated, 1.0).right),
                 6.0206, 1.0e-4, "a -6 dB compensated law should raise the extreme by 6 dB");
+
+    // And the three that are not compensated reach unity at the extreme and no
+    // further, which is the other half of what the two halves of a law's name
+    // mean. Named one at a time rather than looped, so that the figures above
+    // and these cannot both be derived from the same answer.
+    for (auto law : { Law::zero, Law::minus3, Law::minus4point5, Law::minus6 })
+        checkClose (gains (Mode::pan, law, 1.0).right, 1.0, 1.0e-12,
+                    std::string ("an uncompensated law should reach unity at the extreme: ")
+                        + lawName (law));
 
     // ---- the curve itself, not just its properties -----------------------
     std::printf ("every law matches its published curve across the sweep\n");
@@ -312,7 +502,7 @@ int main()
     {
         for (auto law : laws)
         {
-            const double endpoint = mode == Mode::pan && isCompensated (law)
+            const double endpoint = mode == Mode::pan && publishedCompensated (law)
                                         ? 1.0 / publishedCentreGain (law) : 1.0;
 
             for (int n = 0; n < 20000; ++n)
@@ -500,7 +690,7 @@ int main()
         const auto asBalance = gains (Mode::balance, law, 0.0);
         const auto asPan     = gains (Mode::pan, law, 0.0);
 
-        if (isCompensated (law) || law == Law::zero)
+        if (publishedCompensated (law) || law == Law::zero)
         {
             checkExact (asPan.left,  asBalance.left,  std::string ("switching mode at centre should be silent under ") + lawName (law));
             checkExact (asPan.right, asBalance.right, std::string ("switching mode at centre should be silent under ") + lawName (law));
@@ -548,6 +738,25 @@ int main()
     // ---- the names ---------------------------------------------------------
     for (auto law : laws)
         check (name (law) != nullptr && name (law)[0] != '\0', "a law with no name");
+
+    // Both modes too, and that they are not the same string. These are what
+    // the mixer's own context menu is built from, so two modes reading the same
+    // would be a menu with no way to tell which item does what.
+    for (auto mode : { Mode::balance, Mode::pan })
+        check (name (mode) != nullptr && name (mode)[0] != '\0', "a mode with no name");
+
+    check (std::string (name (Mode::balance)) != std::string (name (Mode::pan)),
+           "both pan modes have the same name");
+
+    // And each one names its own mode. Checking a string for a word in it is
+    // thin, and it is here because the alternative is thinner: with only the
+    // two above, swapping the two strings passed, and a menu offering the two
+    // items under each other's names sends somebody who wants a mono source
+    // placed to the control that does not place it.
+    check (std::string (name (Mode::balance)).find ("Balance") != std::string::npos,
+           "the balance mode's name does not say balance");
+    check (std::string (name (Mode::pan)).find ("Pan") != std::string::npos,
+           "the pan mode's name does not say pan");
 
     if (failures == 0)
         std::printf ("PanLawTest: all checks passed\n");

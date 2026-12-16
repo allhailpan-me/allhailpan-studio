@@ -321,15 +321,67 @@ MUTATIONS = [
      'PanLaw.h',
      'inline constexpr Mode defaultMode = Mode::balance;',
      'inline constexpr Mode defaultMode = Mode::pan;'),
+
+    ('the default law is the compensated -4.5 dB law',
+     'the third form of the same fault, to show the check is on the property and not on one name',
+     'PanLaw.h',
+     'inline constexpr Law defaultLaw = Law::minus3Compensated;',
+     'inline constexpr Law defaultLaw = Law::minus4point5Compensated;'),
+
+    # ---- the second of the two guards on a stored index ------------------
+    ('lawAt falls back to the 0 dB law',
+     'the inner half of the belt and braces on a stored index',
+     'PanLaw.h',
+     '            default: break;\n'
+     '        }\n'
+     '\n'
+     '        return defaultLaw;',
+     '            default: break;\n'
+     '        }\n'
+     '\n'
+     '        return Law::zero;'),
+
+    # ---- the comment that could be read two ways, made real --------------
+    ('the compromise is the root of flat times constant power',
+     'the reading of the Curve comment that the comment used to allow',
+     'PanLaw.h',
+     'case Curve::compromise:    return std::sqrt (t * std::sin (t * halfPi));',
+     'case Curve::compromise:    return std::sqrt (std::min (1.0, 2.0 * t) * std::sin (t * halfPi));'),
+
+    # ---- the names the mixer menu is built from --------------------------
+    ('the two mode names are swapped',
+     'the menu offers the two items under each other names',
+     'PanLaw.h',
+     'return mode == Mode::balance ? "Balance (stereo source)" : "Pan (mono source)";',
+     'return mode == Mode::balance ? "Pan (mono source)" : "Balance (stereo source)";'),
+
+    ('both modes have the same name',
+     'the menu has two items that read the same',
+     'PanLaw.h',
+     'return mode == Mode::balance ? "Balance (stereo source)" : "Pan (mono source)";',
+     'return "Balance (stereo source)";'),
 ]
 
 # Survivors this file has measured and judged to be genuine no-ops rather than
 # gaps. Each one is a change that cannot alter any output, proved by the
 # reasoning beside it rather than asserted.
+#
+# Two were on this list on the first run and have deliberately been taken off,
+# because the test was strengthened to catch them rather than because they
+# turned out to change an output:
+#
+#   'the 0 dB law is treated as compensated' changes no gain, since the flat
+#   curve is already unity at centre and the compensation divides by one. It is
+#   still a false statement about which laws are compensated, and the test now
+#   checks that list against one written out in the test rather than only
+#   checking its effects.
+#
+#   'the two mode names are swapped' leaves two distinct non-empty strings, and
+#   which mode each belongs to looked like a fact about the mixer's menu rather
+#   than about this header. It is not: the strings carry the words "Balance" and
+#   "Pan", so the association can be pinned here, and a menu offering the two
+#   items under each other's names is a real fault.
 EXPECTED_SURVIVORS = {
-    'the 0 dB law is treated as compensated':
-        'the flat curve is unity at centre, so the compensation divides by one. '
-        'Measured: every gain under Law::zero is bit for bit unchanged.',
     'the NaN guard runs after the clamp':
         'std::clamp returns its input when neither comparison is true, and both '
         'comparisons against a NaN are false, so the clamp passes the NaN '
@@ -341,6 +393,13 @@ EXPECTED_SURVIVORS = {
     'the centre figure is read off the right side':
         'centreGainDb asks for the gains at position 0, where towardsLeft and '
         'towardsRight are both exactly 0.5, so the two sides are the same double.',
+    'the stored range check is off by one':
+        'lawFromStored is the outer of two guards on the same question. Widening '
+        'it lets a stored 7 through to lawAt, whose own default branch returns '
+        'the same defaultLaw the guard would have returned, so the answer is '
+        'unchanged for every input. Both guards are now pinned separately, so '
+        'this stays a no-op only while the inner one holds: mutation 41 removes '
+        'the inner one and is caught.',
 }
 
 

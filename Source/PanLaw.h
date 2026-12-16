@@ -105,7 +105,13 @@ namespace PanLaw
     {
         flat,            /**< full level on both sides at centre, which is Logic's 0 dB law */
         constantPower,   /**< sine and cosine: total power flat at every position */
-        compromise,      /**< the square root of the product of the other two */
+        compromise,      /**< the square root of the product of the linear and
+                              constant power curves, which are the two below and
+                              above it rather than the two listed before it:
+                              `sqrt (flat * constantPower)` is a real curve too
+                              and is 2.4 dB away from this one at worst, so the
+                              two it is a product of are named rather than
+                              counted. `PanLawTest.cpp` measures which. */
         linear           /**< straight line: total amplitude flat, so a mono fold keeps level */
     };
 
