@@ -2,6 +2,41 @@ Your meters hold the loudest level they saw on a line across the bar, and a red 
 
 ## Since v0.13.0
 
+**Your sends have a proper level control at last: it reads in decibels, you can
+type a figure into it, and it goes above unity.**
+
+A send's amount used to be a bare slider with no number anywhere near it, and
+the scale underneath it was wrong in a way you could feel without being able to
+name. Half the travel covered the top 6 dB, and everything below -40 dB was
+squeezed into the last one per cent of it, so a quiet wash of plate on a drum
+bus sat a pixel off the bottom and a small nudge changed it by a lot. Worse, it
+stopped at 0 dB. If you had pulled a guitar fader down ten decibels, its reverb
+came down with it and there was no way to put it back.
+
+Now it travels on the same scale as your faders, 0 dB three quarters of the way
+along and up to +10 at the top, with the figure printed beside it. **Click the
+number and type what you want**, so you can put a vocal reverb at exactly -18
+and match the other vocal to it, and **double click the slider for exactly 0
+dB**, which is what every other studio does with that gesture. The reading is
+the send's own level, not what arrives at the reverb: on a post fader send your
+strip's fader is still in front of it.
+
+Nothing in your projects moves. Every send you have already set opens at exactly
+the level you left it, drawn in a different place along the slider, and a send
+you have not pointed anywhere still starts silent so choosing a destination
+never dumps a full level copy into it.
+
+One honest note about how this was found and fixed, because it is the kind of
+thing worth knowing about the studio you are using. The first version of this
+change let you push a send to +10 and then silenced it: something further down
+the mixer still believed a send could never be louder than the track it came
+from, so the top quarter of the new control was a mute, with the number on
+screen still reading 6.0. It was caught by a review before it went anywhere
+near you, and the reason it could happen at all is that two of the studio's own
+tests disagreed with each other about that question and both passed. They do not
+any more.
+
+
 **If a plugin changes how much it delays your audio, the studio notices now and
 puts the track back in line.**
 
