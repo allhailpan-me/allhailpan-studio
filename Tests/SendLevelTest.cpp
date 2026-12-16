@@ -305,6 +305,57 @@ int main()
         checkExact (SendLevel::clampGain (0.0), 0.0, "a stored silence does not survive");
         checkExact (SendLevel::clampGain (1.0), 1.0, "a stored unity does not survive");
 
+        // The round trip the mixer itself performs, which is the one piece of
+        // this change that no test can reach directly: the strip reads a stored
+        // gain, shows it as a position, and pushes the position back as a gain
+        // when anything on the row changes. So a strip merely being selected
+        // must not move a send. The wiring needs JUCE and is not compiled here,
+        // but the arithmetic under it is this, and it is asserted over the
+        // whole range including above unity.
+        // Drawn from the floor upward, because below the floor the trip is not
+        // the identity and that is a decision rather than an error. It is
+        // pinned on its own just below.
+        const double floorGain = std::pow (10.0, FaderLaw::floorDb / 20.0);
+        std::uniform_real_distribution<double> gainDraw (floorGain, SendLevel::maxGain());
+        double worstTrip = 0.0;
+
+        for (int i = 0; i < 200000; ++i)
+        {
+            const double stored = gainDraw (rng);
+            const double afterTrip = SendLevel::positionToGain (SendLevel::gainToPosition (stored));
+
+            worstTrip = std::max (worstTrip, std::abs (afterTrip - stored) / stored);
+        }
+
+        check (worstTrip < 1.0e-12,
+               "a send's level does not survive being shown and pushed back: worst relative error "
+                   + std::to_string (worstTrip));
+
+        // And what happens under the floor, pinned with its reason. A stored
+        // gain below -90 dB has no position on the travel, so showing it and
+        // pushing it back turns it into exact silence: FaderLaw decides that
+        // deliberately, because the alternative is a control that reads as
+        // silent and is not.
+        //
+        // Nothing any version of this studio could write is affected. The
+        // control this replaces had a step of 0.001 on a 0 to 1 amplitude, so
+        // the quietest level it could store that was not zero was -60 dB,
+        // thirty decibels above the floor, and the new control cannot leave the
+        // travel at all. A file hand edited to hold -120 dB on a send is the
+        // only way to meet this, and -120 dB on a send is off.
+        checkExact (SendLevel::positionToGain (SendLevel::gainToPosition (floorGain / 2.0)), 0.0,
+                    "a stored level below the law's floor no longer becomes silence,"
+                    " so this exception has gone and the draw above can start at zero");
+        check (SendLevel::gainToPosition (0.001) > 0.0,
+               "the quietest level the control this replaces could store does not survive at all");
+
+        checkExact (SendLevel::positionToGain (SendLevel::gainToPosition (0.0)), 0.0,
+                    "a silent send does not survive being shown and pushed back");
+        checkExact (SendLevel::positionToGain (SendLevel::gainToPosition (SendLevel::maxGain())),
+                    SendLevel::maxGain(),
+                    "a send at the ceiling does not survive being shown and pushed back");
+        std::printf ("  the worst relative error over a show and push back is %.3g\n", worstTrip);
+
         // What those old values read as now, pinned, so that the release note
         // and this test cannot drift apart.
         checkText (SendLevel::formatPosition (SendLevel::gainToPosition (1.0)), "0.0",

@@ -243,13 +243,15 @@ namespace SendLevel
         if (! (positionToGain (position) > 0.0))
             return "-inf";
 
-        const double db = FaderLaw::positionToDb (position);
-
         char buffer[32] = {};
-        std::snprintf (buffer, sizeof (buffer), "%.1f", db == 0.0 ? 0.0 : db);
+        std::snprintf (buffer, sizeof (buffer), "%.1f", FaderLaw::positionToDb (position));
 
-        // The negative zero the rounding itself produces, which the guard above
-        // cannot see because it tests the value and not the printed digits.
+        // Tested on the printed digits rather than on the value, which is the
+        // only place it can be tested: the decibel figure itself is never a
+        // negative zero, because every branch of the law computes it as a
+        // subtraction and a subtraction of two equal numbers rounds to a
+        // positive zero. A guard on the value would be dead code, and the
+        // first version of this function carried one.
         if (std::string (buffer) == "-0.0")
             return "0.0";
 
