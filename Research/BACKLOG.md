@@ -28,6 +28,13 @@ and this entry is not going to claim the shape of a green run it has not seen.
 That is the whole of the reason: there is nothing in tonight's change that
 argues against shipping it.
 
+**Updated before the run ended**, so the next session has the evidence rather
+than this paragraph's first draft: `main` at `ca8996a` finished `tests`,
+`windows-latest` and `ubuntu-latest` green, with `macos-latest` still in
+progress. So the merged tree itself is proved to compile on two platforms and
+to pass the suite, which is the merge bar, and the only thing outstanding for a
+release is the macOS job on that same commit.
+
 **The condition for the next run, stated so it is not a judgement call.**
 Cut v0.14.0 when a run on `main` at `ca8996a` or later is green on all four
 jobs, which can be read off the run rather than inferred. The 12-09 entry
