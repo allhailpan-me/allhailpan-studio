@@ -2,6 +2,7 @@
 #include "AudioDefaults.h"
 #include "LatencyGraph.h"
 #include "SoloGraph.h"
+#include "SendLevel.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -790,7 +791,20 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
     const int to = (destination > insertIndex && destination < kNumInserts) ? destination : 0;
 
     controls[(size_t) insertIndex].sendTo[(size_t) sendIndex].store (to);
-    controls[(size_t) insertIndex].sendLevel[(size_t) sendIndex].store (juce::jlimit (0.0f, 1.0f, level));
+
+    // The ceiling is the fader's ceiling, read out of the law rather than
+    // written here. It used to be unity, which no documented product has: a
+    // post fader send on a track pulled 10 dB down had lost 10 dB of reverb
+    // with nothing able to put it back. Ardour stops a send at its own
+    // max-gain, +6 dB as shipped, and Studio One documents +10; this studio's
+    // fader tops out at +10, and a mixer with one gain law is the point.
+    //
+    // Clamped here rather than trusted from the caller because the project
+    // loader comes through this function too, so a file holding a figure this
+    // build cannot reach is held at the ceiling instead of reaching the audio
+    // thread.
+    controls[(size_t) insertIndex].sendLevel[(size_t) sendIndex]
+        .store ((float) SendLevel::clampGain ((double) level));
 
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateLatency();
