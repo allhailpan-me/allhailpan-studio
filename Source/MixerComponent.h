@@ -2,6 +2,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "AudioEngine.h"
 #include "AhpLookAndFeel.h"
+#include "SendLevel.h"
 #include <map>
 #include <set>
 
@@ -88,11 +89,49 @@ public:
             dest->onChange = [this, k] { pushSend (k); };
             addAndMakeVisible (dest);
 
-            auto* amount = sendAmount.add (new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::NoTextBox));
-            amount->setRange (0.0, 1.0, 0.001);
-            amount->setWantsKeyboardFocus (false);
+            // THE LEVEL, which is a position on the fader's own travel and is
+            // read and typed in decibels. It was a raw linear amplitude on a
+            // linear slider with no readout at all: half that travel went on
+            // the top 6 dB, one per cent of it on everything below -40, and it
+            // stopped at unity. SendLevel.h carries the law, the ceiling, the
+            // references it comes from and the two edges of the readout.
+            auto* amount = sendAmount.add (new SendLevelSlider());
+            amount->setRange (FaderLaw::minPosition, FaderLaw::maxPosition, 0.0);
+
+            // No step. A typed figure should be the figure, and a 0.001 step
+            // would quietly round -6.3 dB to -6.28 while the readout went on
+            // printing -6.3, which is this project's own named fault: a number
+            // that is present, plausible and wrong. Dragging is pixel bound
+            // either way, so nothing is lost.
+            amount->setDoubleClickReturnValue (true, SendLevel::unityPosition());
             amount->setColour (juce::Slider::trackColourId, Ahp::bone);
             amount->setColour (juce::Slider::backgroundColourId, Ahp::panel3);
+            amount->setColour (juce::Slider::textBoxTextColourId, Ahp::bone);
+            amount->setColour (juce::Slider::textBoxOutlineColourId, Ahp::panel3);
+            amount->setColour (juce::Slider::textBoxBackgroundColourId, Ahp::panel2);
+            amount->setColour (juce::Slider::textBoxHighlightColourId, Ahp::panel3);
+
+            // The readout is a text box rather than a label, so the figure can
+            // be typed as well as read. Every reference allows that and this
+            // mixer allows it nowhere else yet: the fader, the pan and the trim
+            // are still drag only, and they are the next night in this corner.
+            amount->setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+
+            amount->setTooltip (
+                "How much of this insert is fed to the destination, in decibels.\n"
+                "Type a figure, or double click for 0 dB. Up to +10 dB, which is"
+                " what the fader does, so a send off a quiet track can still"
+                " drive a reverb.\n"
+                "This is the send's own level, not what arrives at the"
+                " destination: on a post fader send the strip's fader is in"
+                " front of it.");
+
+            // Keyboard focus stays off the slider itself, as it was, so arrow
+            // keys in the mixer do not nudge a send. The text box takes focus
+            // when it is clicked and gives it back on Enter or Escape, which is
+            // JUCE's own behaviour and is what every reference's value field
+            // does.
+            amount->setWantsKeyboardFocus (false);
             amount->onValueChange = [this, k] { pushSend (k); };
             addAndMakeVisible (amount);
 
@@ -300,7 +339,11 @@ public:
             dest->setSelectedId (valid ? current + 1 : 1, juce::dontSendNotification);
             dest->setEnabled (selected > 0 && selected + 1 < kNumInserts);
 
-            sendAmount[k]->setValue (ctl.sendLevel[(size_t) k].load(), juce::dontSendNotification);
+            // The stored level is a gain coefficient and always has been, so
+            // this is the only place it becomes a position. Nothing in the
+            // project file changed when the control did.
+            sendAmount[k]->setValue (SendLevel::gainToPosition ((double) ctl.sendLevel[(size_t) k].load()),
+                                     juce::dontSendNotification);
             sendAmount[k]->setEnabled (valid);
 
             const auto tap = engine.getSendTap (selected, k);
@@ -387,7 +430,8 @@ public:
         const int id = sendDest[k]->getSelectedId();
         const int to = id > 1 ? id - 1 : 0;
 
-        engine.setSend (selected, k, to, (float) sendAmount[k]->getValue());
+        engine.setSend (selected, k, to,
+                        (float) SendLevel::positionToGain (sendAmount[k]->getValue()));
 
         // Both controls, not just the amount. Wiring a destination is what
         // brings a send into existence, and it is also the moment somebody
@@ -448,10 +492,31 @@ public:
         rack.removeFromTop (2);
         for (int k = 0; k < kNumSends; ++k)
         {
+            // The row's budget, which is tight and is worth writing down
+            // because the readout had to come out of it. The rack is 240 to 320
+            // wide and loses 24 to its own inset, so this row has 216 at its
+            // narrowest. The destination and the tap each gave up 14 and 4
+            // pixels, and the rest of the readout comes out of the slider's
+            // track: 216 leaves 60 for the level, which is a 42 pixel readout
+            // and 18 of track, and a mixer at any ordinary width leaves 70 or
+            // more of track.
+            //
+            // That trade is deliberate. The track was already only 42 pixels
+            // here at the narrowest, which is useless for setting a level by
+            // dragging whatever law is under it, while a figure that can be
+            // read and typed is exact at any width. The track is the part that
+            // gives way.
+            //
+            // What "ordinary width" means, since an audit asked: the track is
+            // the rack's width less 222, and the rack is a quarter of the
+            // window clamped to 240 .. 320, so 70 pixels of track wants a rack
+            // of 292 and therefore a window of about 1190. Between roughly
+            // 1000 and 1190 the track is 30 to 69 pixels, and the readout is
+            // the whole of how a level is set down there.
             auto row = rack.removeFromTop (26);
-            sendDest[k]->setBounds (row.removeFromLeft (118).reduced (0, 2));
+            sendDest[k]->setBounds (row.removeFromLeft (104).reduced (0, 2));
             row.removeFromLeft (6);
-            sendTap[k]->setBounds (row.removeFromRight (44).reduced (0, 3));
+            sendTap[k]->setBounds (row.removeFromRight (40).reduced (0, 3));
             row.removeFromRight (6);
             sendAmount[k]->setBounds (row);
             rack.removeFromTop (4);
@@ -494,6 +559,44 @@ public:
     }
 
 private:
+    /** A send's level control: a position on the fader's travel, shown and
+        typed in decibels.
+
+        Only the text conversion is here. The law, the ceiling, the default and
+        the two edges of the readout are in `SendLevel.h`, where they can be
+        tested without JUCE, which is where a reader should go for why a level
+        that rounds to zero prints `0.0` rather than `-0.0`, and for the one
+        figure the readout prints that does not come back, which is `-90.0` at
+        the very bottom of the continuous travel and not `-inf`. `-inf` round
+        trips exactly. An audit found this sentence saying the opposite, which
+        would have sent the next reader to fix a parser that is right.
+    */
+    struct SendLevelSlider  : public juce::Slider
+    {
+        SendLevelSlider()
+            : juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight)
+        {
+        }
+
+        juce::String getTextFromValue (double value) override
+        {
+            return juce::String (SendLevel::formatPosition (value));
+        }
+
+        double getValueFromText (const juce::String& text) override
+        {
+            // Anything that is not a figure leaves the control where it was,
+            // which is what a mistyped entry has to do: there is no way for a
+            // JUCE slider to refuse an edit, so the current value is how this
+            // says no. Returning something else would set a send to a number
+            // nobody asked for, and it had a perfectly good one already.
+            if (const auto position = SendLevel::parsePosition (text.toStdString()))
+                return *position;
+
+            return getValue();
+        }
+    };
+
     class Strip : public juce::Component
     {
     public:
@@ -2570,7 +2673,7 @@ private:
     juce::OwnedArray<SlotButton> slots;
     juce::OwnedArray<juce::TextButton> powers;
     juce::OwnedArray<juce::ComboBox>   sendDest;
-    juce::OwnedArray<juce::Slider>     sendAmount;
+    juce::OwnedArray<SendLevelSlider>  sendAmount;
     juce::OwnedArray<juce::TextButton> sendTap;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixerComponent)

@@ -36,6 +36,7 @@
 // ---------------------------------------------------------------------------
 
 #include "SendTap.h"
+#include "SendLevel.h"
 
 #include <climits>
 #include <cmath>
@@ -113,6 +114,45 @@ const double readable[] =
 };
 
 // ---------------------------------------------------------------------------
+// A LEVEL AND A CUT NO LONGER HAVE THE SAME BOUNDS, and the two lists above
+// are the cut's.
+//
+// A send's level travels to +10 dB, as the fader does, so everything from
+// unity up to `SendLevel::storedCeiling` is an ordinary level that has to pass
+// straight through. A cut is a mute or a solo gain: it has no travel above
+// unity to reach, so its bound is still 0 to 1 and the lists above are
+// unchanged.
+//
+// The two lists below are therefore the level's, and the difference between
+// them and the cut's is the whole of what an audit found here. This file
+// asserted that a level above unity reads as silence while SendLevelTest
+// asserted that a send can exceed unity, and both passed: the top quarter of
+// the new control's travel was being read as a number that means nothing and
+// silenced, on playback and in a bounce, with the readout still printing the
+// figure.
+//
+// `storedCeiling` rather than `maxGain()` throughout, because a level is
+// stored as a float and the nearest float to the ceiling sits above it.
+const double unreadableLevel[] =
+{
+    std::numeric_limits<double>::quiet_NaN(),
+    -std::numeric_limits<double>::quiet_NaN(),
+    std::numeric_limits<double>::infinity(),
+    -std::numeric_limits<double>::infinity(),
+    -1.0, -0.5, -1.0e-300, -1.0e30,
+    3.2, 4.0, 1.0e9
+};
+
+const double readableLevel[] =
+{
+    0.0, -0.0, 1.0e-300, 1.0e-6, 0.125, 0.25, 0.5, 0.7071067811865476,
+    0.9999999, 1.0,
+    1.0 + 1.0e-12, 1.0000001, 1.5, 2.0,
+    (double) (float) SendLevel::maxGain(),
+    SendLevel::storedCeiling
+};
+
+// ---------------------------------------------------------------------------
 // What a pre fader send's target has to be, modelled rather than restated.
 //
 // The engine's post fader send is copied out of a buffer the cut has already
@@ -132,15 +172,20 @@ double asIfTheCutHadBeenInTheBuffer (double bufferGain, double sendLevel)
 // ---------------------------------------------------------------------------
 double clampingLevelTarget (SendTap::Tap tap, double sendLevel, double cut)
 {
+    const auto clampLevel = [] (double v)
+    {
+        return v < 0.0 ? 0.0 : (v > SendLevel::storedCeiling ? SendLevel::storedCeiling : v);
+    };
+
     const auto clamp = [] (double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); };
 
-    return tap == SendTap::Tap::preFader ? clamp (sendLevel) * clamp (cut)
-                                         : clamp (sendLevel);
+    return tap == SendTap::Tap::preFader ? clampLevel (sendLevel) * clamp (cut)
+                                         : clampLevel (sendLevel);
 }
 
 double unityFallbackLevelTarget (SendTap::Tap tap, double sendLevel, double cut)
 {
-    if (! (sendLevel >= 0.0 && sendLevel <= 1.0))
+    if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))
         return 0.0;
 
     if (tap != SendTap::Tap::preFader)
@@ -151,7 +196,7 @@ double unityFallbackLevelTarget (SendTap::Tap tap, double sendLevel, double cut)
 
 double cutTwiceLevelTarget (SendTap::Tap, double sendLevel, double cut)
 {
-    if (! (sendLevel >= 0.0 && sendLevel <= 1.0))
+    if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))
         return 0.0;
 
     if (! (cut >= 0.0 && cut <= 1.0))
@@ -181,12 +226,12 @@ int silenceViolations (LevelTarget f)
 
     for (auto tap : bothTaps)
     {
-        for (double level : unreadable)
+        for (double level : unreadableLevel)
             for (double cut : unreadable)
                 if (! (f (tap, level, cut) == 0.0))
                     ++bad;
 
-        for (double level : unreadable)
+        for (double level : unreadableLevel)
             for (double cut : readable)
                 if (! (f (tap, level, cut) == 0.0))
                     ++bad;
@@ -194,7 +239,7 @@ int silenceViolations (LevelTarget f)
 
     // An unreadable cut only reaches the arithmetic on the pre fader branch,
     // which is the whole of the next property, so this half is pre fader only.
-    for (double level : readable)
+    for (double level : readableLevel)
         for (double cut : unreadable)
             if (! (f (SendTap::Tap::preFader, level, cut) == 0.0))
                 ++bad;
@@ -218,7 +263,7 @@ int postFaderViolations (LevelTarget f)
     for (int i = 0; i < 400; ++i)
         cuts.push_back (unit (rng) * 4.0 - 2.0);
 
-    for (double level : readable)
+    for (double level : readableLevel)
         for (double cut : cuts)
             if (! (f (SendTap::Tap::postFader, level, cut) == level))
                 ++bad;
@@ -245,8 +290,8 @@ int preFaderViolations (LevelTarget f)
 
     for (int i = 0; i < 20000; ++i)
     {
-        const double level = i % 7 == 0 ? readable[(std::size_t) i % (sizeof (readable) / sizeof (readable[0]))]
-                                        : unit (rng);
+        const double level = i % 7 == 0 ? readableLevel[(std::size_t) i % (sizeof (readableLevel) / sizeof (readableLevel[0]))]
+                                        : unit (rng) * SendLevel::maxGain();
         const double cut = i % 5 == 0 ? readable[(std::size_t) i % (sizeof (readable) / sizeof (readable[0]))]
                                       : unit (rng);
 
@@ -565,10 +610,19 @@ void testANumberItCannotReadIsSilence()
     check (unity > 0, "the sweep failed to notice unity standing in for an unreadable cut");
 
     // The discriminating cases, spelled out. A clamp and a refusal agree
-    // below zero and disagree above unity, and a NaN gets past a clamp
+    // below zero and disagree above the ceiling, and a NaN gets past a clamp
     // untouched because every comparison against it is false.
-    check (SendTap::levelTarget (SendTap::Tap::postFader, 2.0, 1.0) == 0.0,
-           "a level above unity reads as silence, not as unity");
+    //
+    // The level this once used, 2.0, is now an ordinary level: it is +6 dB on
+    // a control that travels to +10. That line asserted the opposite of what
+    // SendLevelTest asserts, both passed, and between them they shipped a mute
+    // on the top quarter of the travel. The replacement is above the ceiling
+    // rather than above unity, and the ordinary case next to it is what keeps
+    // the two files from drifting apart again.
+    check (SendTap::levelTarget (SendTap::Tap::postFader, 4.0, 1.0) == 0.0,
+           "a level above the ceiling reads as silence, not as the ceiling");
+    check (SendTap::levelTarget (SendTap::Tap::postFader, 2.0, 1.0) == 2.0,
+           "a level of +6 dB, which this control can reach, is being silenced");
     check (SendTap::levelTarget (SendTap::Tap::preFader, 0.5, 2.0) == 0.0,
            "a cut above unity reads as silence, not as unity");
     check (SendTap::levelTarget (SendTap::Tap::preFader, 0.5,

@@ -1,4 +1,5 @@
 #pragma once
+#include "SendLevel.h"
 
 /**
     WHERE A SEND IS TAPPED OFF A STRIP
@@ -415,14 +416,36 @@ namespace SendTap
         application does not control can hold anything, every comparison against
         a NaN is false so a clamp hands the NaN straight back, and of the
         readings available for a number that means nothing, silence is the only
-        one that cannot damage a mix. Above unity a send would arrive louder
-        than the insert it was taken from and could clip a destination that was
-        fine. Unity is not an acceptable fallback for an unreadable cut either:
-        that would be a mute that did nothing.
+        one that cannot damage a mix. Unity is not an acceptable fallback for
+        an unreadable cut either: that would be a mute that did nothing.
+
+        **Where the level's upper bound is, and why it moved.** This function
+        read a level above unity as unreadable, on the argument that a send
+        cannot arrive louder than the insert it was taken from. That argument
+        was wrong and it made a feature into a mute: a send's control now
+        travels to +10 dB, as the fader does and as every reference allows, so
+        the top quarter of the travel was being read as a number that means
+        nothing and silenced. It was found by an audit before it shipped, and
+        it is written up here rather than quietly corrected because the shape
+        of it is this project's own: two passing tests that contradicted each
+        other about the same question, one asserting a send can exceed unity
+        and one asserting that a level above unity is silence.
+
+        A send arriving louder than its source is the point of a send above
+        unity: a reverb fed from a track pulled 10 dB down needs it. The mixer
+        is floating point, so nothing clips on the way; what a destination does
+        with too much level is its own fader's business, and its meter says so.
+
+        The bound is `SendLevel::storedCeiling` and not `SendLevel::maxGain()`,
+        and that is the second half of the same fault. A level is stored as a
+        float, and the nearest float to the ceiling sits just above the
+        ceiling, so comparing against the double would refuse a send sitting
+        exactly at the top of its travel. The cut keeps its 0 to 1 bound: a cut
+        is a mute or a solo gain and has no travel above unity to reach.
     */
     inline double levelTarget (Tap tap, double sendLevel, double preFaderCutGain) noexcept
     {
-        if (! (sendLevel >= 0.0 && sendLevel <= 1.0))
+        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))
             return 0.0;
 
         if (tap != Tap::preFader)

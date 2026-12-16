@@ -422,6 +422,282 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-16: what a send's level means, which was a linear amplitude on a linear slider
+
+### What was looked at
+
+Nine pull requests are open, all of them the hardening lane's, and between
+them they hold `Project.h`, `MainComponent.cpp`, `PlaylistComponent.cpp`,
+`PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`, `LatencyGraph.h`,
+`Envelope.h`, `Punch.h`, `NoteSelection.h`, `TruePeak.h`, `LoudnessMeter.h`,
+`Spectrogram.h`, `Fx/Svf.h` and `Fx/BellMatch.h`. That is the same constraint
+as the last two nights: `Project.h` held rules out anything that adds stored
+state, `MainComponent.cpp` held rules out anything that needs a menu item or a
+dialog, and `Source/Fx` not being clear rules out the compressor again.
+
+What is left as a user visible surface is the mixer, the channel rack, the
+browser, the mix report and the preference windows. So the search was deliberately
+narrowed to the mixer, and to the second of the three categories the brief
+prefers: something present but notably weaker than the industry norm.
+
+| Candidate | Verdict |
+|---|---|
+| **A send's level, which is a raw linear amplitude 0 to 1 on a plain linear slider with no readout** | **Chosen.** No documented product ships this. See below. |
+| A compressor, which the effects suite does not have at all | **Rejected on the lane rule for the second night running, and it is still the biggest single gap in the studio.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66. |
+| Typing an exact decibel value into a fader, pan or trim | **Deferred, fourth night, and tonight it moves.** Every slider in `MixerComponent.h` is `NoTextBox`. The send's new readout is a JUCE text box, which accepts a typed value, so a send gets this tonight as a consequence rather than as a separate feature. The fader, the pan and the trim still do not have it and that is now the obvious next night in this corner: the parse and format side will already be written and tested. |
+| More than two sends per insert | **Rejected on the file hold, not on merit.** Two is weak against every reference. `kNumSends` sizes arrays in `AudioEngine.h`, which is free, but the count also reaches the project file and the undo capture, which is `Project.h`. |
+| Export of the loop range rather than the whole song | **Rejected for tonight, and worth keeping listed.** A real gap: every reference exports a time selection. `renderOffline` and `ExportJob` are both free, but the range is chosen in the export dialog, which is `MainComponent.cpp`. |
+| A per send panner | **Deferred, second night.** `SendTap.h` is free, a send's state is not. |
+| A per strip delay to time align two microphones | **Deferred, eighth night.** Still `LatencyGraph.h`, still held by #72. |
+| Loudness normalisation on export | **Deferred, eighth night.** Still the export dialog. |
+
+### What was chosen, and why
+
+**A send's level is stored, pushed and dragged as a raw linear amplitude.**
+`MixerComponent.h:92` builds the amount slider with `setRange (0.0, 1.0, 0.001)`,
+`pushSend` hands that number straight to `AudioEngine::setSend`, which clamps it
+with `juce::jlimit (0.0f, 1.0f, level)` at `AudioEngine.cpp:793`, and
+`refreshSends` reads it straight back. There is no readout anywhere: the slider
+is `NoTextBox` and the row has no label, so the only way to know what a send is
+set to is to remember where you left it.
+
+Three things are wrong with that, and they are separable.
+
+**The taper**, and the first thing to say about it is that this entry had it
+wrong when it was written. It claimed the -30 to -10 dB band a reverb send lives
+in was "the leftmost tenth of a 90 pixel slider, about nine pixels". Measured by
+the test, that band gets **28.5 per cent** of a linear control's travel against
+**25.0 per cent** under the fader law: the linear control is slightly *better*
+there, and the claim was a present, plausible and wrong number of exactly the
+kind this file keeps recording. It was caught by the check that was written to
+assert it, before the pull request left draft, and the correction is kept here
+rather than quietly edited away.
+
+What is true, measured the same way: a linear amplitude control spends **49.9
+per cent of its travel on the top 6 dB** (15.0 under the law) and leaves **1.0
+per cent for everything below -40 dB** (18.8 under the law). So half the slider
+does almost nothing audible, and a send at -45 dB, a whisper of plate on a drum
+bus, sits one pixel off the bottom of a ninety pixel control. The law gives 40
+decibels per unit of travel at the top and 80, 160 and 480 below, so the whole
+scale moves at a comparable rate rather than one end carrying everything.
+
+**The ceiling.** It stops at unity. A post fader send on a track pulled 10 dB
+down has 10 dB less reverb than it did, and nothing can put it back.
+
+**The readout.** There is none, so a send cannot be set to a figure, matched
+against another strip's send, or written down.
+
+The first two make the control hard to set; the third makes it impossible to
+know what it is set to, which is the one that stops somebody mixing.
+
+### What the research found, and where it disagreed with what this night assumed
+
+`dsp-researcher` was given the question and read the Ardour source tree at
+commit `2bc002fd6aa57359b237d73250e69802fdb7dd3c` plus the manufacturers' own
+manuals. Two findings are worth more than the specification itself.
+
+**The figure this night went in believing is not sourced.** The brief for the
+research said, as a prior belief to verify or correct, that Reaper allows a send
+up to +12 dB and Pro Tools the same. Neither could be sourced from Cockos or
+Avid. Cockos's own user guide states no send range at all, and the +12 dB for
+Pro Tools appears only on Avid's user forum. They are recorded here as
+unverified so that a later night does not pick them up from this file as though
+they were citations.
+
+**What is sourced, from three vendors:**
+
+- **Ardour: -inf to +6.0206 dB**, and the same law as the channel fader. A send's
+  control is built as `Evoral::Parameter (BusSendLevel)`
+  (`libs/ardour/send.cc:100-104`) and a route's as `GainAutomation`
+  (`libs/ardour/route.cc:173`), and in `ParameterDescriptor`'s constructor
+  (`libs/ardour/parameter_descriptor.cc:59-68`) `BusSendLevel` **falls through
+  into `GainAutomation`**, so the two differ in one field that puts a mini fader
+  in the processor box and in nothing else. The upper bound is
+  `Config->get_max_gain()`, which ships at 2.0
+  (`libs/ardour/ardour/rc_configuration_vars.inc.h:230`). `to_interface` and
+  `from_interface` send both types through `gain_to_slider_position_with_max`,
+  while `TrimAutomation` and `MainOutVolume` a few lines below use a plain
+  linear in decibels mapping instead: Ardour has two gain laws and a send is on
+  the fader's one. The GUI closes it: `MixerStrip::show_send`
+  (`gtk2_ardour/mixer_strip.cc:1695`) hands the send's gain control to the same
+  `GainMeter` widget the track fader uses.
+- **Studio One: -inf to +10 dB**, verbatim in PreSonus's own reference manual:
+  "Click-and-drag on the horizontal Level fader to adjust the send level between
+  -inf and +10 dB."
+- **Mackie 1604-VLZ Pro, the hardware convention: +15 dB** on a channel aux send
+  and +10 dB on the aux master, off fully down, unity at a centre detent.
+
+**On a linear amplitude control.** FL Studio does express levels as a linear
+amplitude percentage, and Image-Line's manual is explicit that 55 per cent is
+-5.2 dB and that +6 dB is 200 per cent, so a 0 to 1 amplitude number with 1.0
+at unity is a real convention. But Image-Line documents no send knob taper, and
+**no vendor documents a linear taper on a send control, and none has a ceiling
+at unity.** Image-Line's own clip gain goes 36 dB above unity. So what is here
+is not a different convention: it is the one shape with no precedent anywhere.
+
+**The default for a new send is where the references disagree**, and the
+disagreement is the interesting part. Ardour starts an aux send at -inf
+(`libs/ardour/internal_send.cc:139-149`, where only a monitor send starts at
+unity) and Pro Tools does the same with a preference to change it ("When you
+create a new send, its output level is automatically set to -inf", *Pro Tools
+Reference Guide 5.3*; the preference is now "Sends Default to -inf" per the
+*S6 Guide 3.7*). Studio One, Mixbus and Logic start at 0 dB, and Mixbus pairs
+that with an explicit per send on/off switch so a unity default cannot dump
+signal until the send is enabled. Cubase makes it a preference and publishes no
+factory value.
+
+**Checked rather than assumed**, which is this file's own standing lesson: this
+studio already starts a new send at silence. The slider's value begins at zero
+and `refreshSends` loads a stored level that begins at zero, so picking a
+destination does not open a send. That is Ardour's and Avid's behaviour and it
+is already here. Nothing about it is being changed and nothing in the notes will
+claim it as new. It does need a test, because it is currently a property of two
+defaults agreeing rather than of anything that says so.
+
+**The one place all four vendors agree** is the gesture: double click or option
+click a send level resets it to unity. Ardour `set_default_value`, Avid "reset
+the Send to 0/unity", Apple "resets the send level to 0 dB", Harrison "restore
+it to the default 0dB position".
+
+### What is being built
+
+**The send goes on this project's own fader law, not Ardour's.** `FaderLaw.h`
+already fixes unity at three quarters of the travel and the ceiling at +10 dB,
+with an exact inverse and a floor of true silence at the bottom of the travel.
+Ardour's law puts unity at 0.7818 and its ceiling at +6.02, and importing
+198/192/8 would mean two gain laws in one mixer, which is the thing Ardour
+itself deliberately does not do. The ceiling that follows, +10 dB, coincides
+with PreSonus's documented send maximum and with Mackie's aux master, and that
+is a coincidence worth naming rather than a citation.
+
+So:
+
+- `Source/SendLevel.h`, no JUCE: the send's level as a gain coefficient, the
+  conversion to and from fader travel through `FaderLaw`, the ceiling, the
+  exact silence at the bottom, and the text a send's readout shows and accepts.
+- The engine's clamp moves from unity to the law's ceiling.
+- The mixer's amount slider carries a position rather than an amplitude, with a
+  decibel readout in a text box that takes a typed value, and a double click
+  back to unity.
+- Nothing changes in the project file. A send is stored as a gain coefficient
+  today and still is, so every saved project opens at exactly the level it was
+  saved at, drawn in a different place on the travel. That is the property the
+  test pins.
+
+### What is deliberately not being done
+
+- **No automation of a send level.** It is standard in every reference and it is
+  stored state, which is `Project.h`. Listed for a later night, with the
+  convention to match recorded here while it is in hand: Ardour interpolates a
+  gain automation in **fader position**, not in gain and not in decibels
+  (`interpolate_gain`, `libs/pbd/pbd/control_math.h`).
+- **No typed entry on the fader, the pan or the trim**, which is the next night
+  in this corner.
+- **No second decimal place.** Ardour disagrees with itself here: the generic
+  value display prints two decimals and " dB"
+  (`libs/ardour/ardour/value_as_string.h`) while the fader's own readout prints
+  one and the literal `-inf` (`gtk2_ardour/gain_meter.cc:568-589`), and a send
+  goes through both. One decimal is chosen, because that is what the reference a
+  user actually reads on a fader shows, and because this studio's strip readout
+  is already one decimal.
+
+### What the audit found, and the one that was shipping-breaking
+
+Mutation testing came back 27 of 27 caught with no survivors, which is the
+number that should have been suspicious rather than reassuring: every one of
+those mutations was inside `SendLevel.h`, and `SendLevelTest` tests
+`SendLevel.h` and nothing else.
+
+**The `auditor` agent, which did not write any of this, found that the whole
+above unity half of the change was a mute.** `SendTap::levelTarget` is what
+every send's ramp target goes through, on playback and in a bounce, and it
+opened with
+
+```cpp
+if (! (sendLevel >= 0.0 && sendLevel <= 1.0))
+    return 0.0;
+```
+
+so every level above unity was read as a number the function could not make
+sense of and returned as silence. Walked through with the real headers:
+position 0.76 reads 0.4 dB, stores 1.047, and arrives at the bus as 0.0.
+Position 1.00 reads 10.0 dB and arrives as 0.0. The readout went on printing
+the figure, nothing errored, nothing clicked, and the destination's meter read
+nothing. Saved and reopened, the project is still silent.
+
+It is the exact case the header, this entry, the pull request and the new
+tooltip were all written around: a post fader send on a track pulled 10 dB down
+has lost 10 dB of reverb, and pushing the send up to put it back would have
+removed the reverb entirely.
+
+**The shape of it is this project's own, and worse than the fault.** Two test
+programs in this repository asserted opposite answers to the same question and
+both passed. `SendTapTest` asserted that "a level above unity reads as silence,
+not as unity" and `SendLevelTest` asserted that "a send can no longer be pushed
+above unity, which was the fault". Nobody reconciled them, because each file
+tested its own header and the question lived between them.
+
+Two further things in it worth keeping:
+
+- **A float ceiling is not the ceiling.** The fix's first form compared against
+  `SendLevel::maxGain()`, and an insert's send level is an
+  `std::atomic<float>`: the nearest float to the ceiling is 3.1622776985168457
+  against the ceiling's 3.1622776601683795, so a send pushed to the very top of
+  its travel stores as a number larger than the ceiling and would have been
+  refused and silenced at the one position the control makes easiest to reach.
+  The bound is `SendLevel::storedCeiling` now, a literal pinned to
+  `(double) (float) maxGain()` by an exact check, and it is a literal because
+  the audio thread compares against it and `maxGain()` is a `pow`.
+- **The slider having no step made it worse.** A readout of `0.0` covers dB in
+  [-0.05, 0.05], and the upper half of that window is a gain above one, so
+  dragging until the readout said `0.0` was close to a coin flip between unity
+  and silence. Only the double click, which lands on exactly 0.75 where the law
+  gives exactly 1.0, was reliably audible.
+
+The solo closure's `sendCarriesAudio` tests `level > 0.0f`, which the audit
+flagged as a secondary symptom: it believed a send above unity was live while
+it carried nothing. With the level passing through it is consistent again and
+needs no change, which is worth recording so a later reader does not go looking
+for a fix that should not exist.
+
+**Four prose faults, three of them in this file or the pull request.** This
+project counts a wrong figure in a comment as a fault, so they are listed:
+
+- The pull request body still carried the "about nine pixels" claim this entry
+  had already corrected. Recomputed independently by the audit: 25.6 pixels of
+  90, not nine.
+- `MixerComponent.h`'s comment said `-inf` was the one figure the readout
+  prints that does not come back. It is the one that does, exactly. The figure
+  that does not is `-90.0`, and `SendLevel.h` says so at length a few lines
+  away, so the comment pointed a reader at a header that contradicted it.
+- The layout comment's "a mixer at any ordinary width leaves 70 or more of
+  track" holds only above a window of about 1190 pixels, which it did not say.
+  Between roughly 1000 and 1190 the track is 30 to 69.
+- `SendLevel.h` argued for normalising a printed `-0.0` partly on there being
+  "no sense in one mixer printing a level two ways", and the strip's own fader
+  readout prints `-0.0` with a plain `%.1f`. The header names the gap now and
+  leaves it to the night that gives the fader a typed readout, rather than
+  reaching into the fader's printing from a change about sends.
+
+**And the parser accepted three forms the header claimed it refused**, because
+`strtod` reads more than the header accounted for: `0x10` as hexadecimal, and
+`+ 6` with a space inside the figure, both now refused by hand, while `1e2` and
+`infinity` are left alone as figures somebody could mean and pinned as such.
+
+The audit also checked, and confirmed, the things it was asked to doubt: the
+two conversion call sites in the mixer are the right way round and round trip
+bit exactly through a `float`; nothing was added to the audio thread; no new
+state reaches the project file; playback and export share `routeSends` and
+`latchGainRamps`; and every other reader and writer of `sendLevel` was
+enumerated, with `SendTap.h` the only one that assumed 0 to 1.
+
+The regression check is in `SendLevelTest` rather than in `SendTapTest`,
+deliberately: it asserts that a level the engine's clamp allows survives
+`SendTap::levelTarget`, at both ends and through a float, so the file that
+knows what the control can reach is the file that checks the rest of the mixer
+accepts it. `send-level-mutations.py` runs both test programs against every
+mutation now, for the same reason.
+
 ## 2026-12-15: a plugin that changes its own latency, which nothing here was listening for
 
 ### What was looked at

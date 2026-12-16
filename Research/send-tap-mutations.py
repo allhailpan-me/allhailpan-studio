@@ -133,8 +133,9 @@ MUTATIONS = [
 
     ('an unreadable level is clamped', 'a level a file should not hold arrives at the nearest end',
      'SendTap.h',
-     '        if (! (sendLevel >= 0.0 && sendLevel <= 1.0))\n            return 0.0;',
-     '        if (! (sendLevel >= 0.0 && sendLevel <= 1.0))\n            return sendLevel > 1.0 ? 1.0 : 0.0;'),
+     '        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))\n            return 0.0;',
+     '        if (! (sendLevel >= 0.0 && sendLevel <= SendLevel::storedCeiling))\n'
+     '            return sendLevel > SendLevel::storedCeiling ? SendLevel::storedCeiling : 0.0;'),
 
     # ---- the crossfade between the two taps ------------------------------
     ('fade in the travelled form', 'the far endpoint is out by a rounding error, which is a click at each join',
