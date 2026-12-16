@@ -463,10 +463,23 @@ set to is to remember where you left it.
 
 Three things are wrong with that, and they are separable.
 
-**The taper.** A linear amplitude slider spends 80 per cent of its travel on the
-top 14 dB and crosses -40 dB in the last one per cent. A reverb send on a vocal
-lives between -30 and -10 dB, which is the leftmost tenth of a 90 pixel slider,
-about nine pixels for the entire useful range. Below -40 dB is one pixel.
+**The taper**, and the first thing to say about it is that this entry had it
+wrong when it was written. It claimed the -30 to -10 dB band a reverb send lives
+in was "the leftmost tenth of a 90 pixel slider, about nine pixels". Measured by
+the test, that band gets **28.5 per cent** of a linear control's travel against
+**25.0 per cent** under the fader law: the linear control is slightly *better*
+there, and the claim was a present, plausible and wrong number of exactly the
+kind this file keeps recording. It was caught by the check that was written to
+assert it, before the pull request left draft, and the correction is kept here
+rather than quietly edited away.
+
+What is true, measured the same way: a linear amplitude control spends **49.9
+per cent of its travel on the top 6 dB** (15.0 under the law) and leaves **1.0
+per cent for everything below -40 dB** (18.8 under the law). So half the slider
+does almost nothing audible, and a send at -45 dB, a whisper of plate on a drum
+bus, sits one pixel off the bottom of a ninety pixel control. The law gives 40
+decibels per unit of travel at the top and 80, 160 and 480 below, so the whole
+scale moves at a comparable rate rather than one end carrying everything.
 
 **The ceiling.** It stops at unity. A post fader send on a track pulled 10 dB
 down has 10 dB less reverb than it did, and nothing can put it back.
