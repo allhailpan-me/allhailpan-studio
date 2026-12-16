@@ -31,7 +31,12 @@
 // than against its name. Asking the header produces a file full of checks that
 // the header agrees with itself, and four separate one line breakages walked
 // through it: dropping -4.5 dB compensated from the compensated laws, and
-// moving `defaultLaw` to any of the other six.
+// moving `defaultLaw` to any of the other six. A second run, and then an
+// auditor who had not written any of it, found four more: the 0 dB law added
+// to the compensated list, `lawAt`'s own fallback, the two mode names, and
+// three separate mislabellings of the seven law names. Nine in all, which is
+// the number this file is honest about rather than the four the first run
+// happened to aim at.
 //
 //   ./Tests/run.sh
 // ---------------------------------------------------------------------------
@@ -148,6 +153,35 @@ static bool publishedCompensated (PanLaw::Law law)
     }
 
     return false;
+}
+
+
+// The figure each law's name has to carry, written out here for the same
+// reason `publishedCompensated` is.
+//
+// An audit found three one line breakages of `PanLaw::name (Law)` surviving
+// this whole file, which checked only that a law's name was not empty. The
+// mixer builds its law submenu as `addItem (30 + i, name (lawAt (i)))` and
+// resolves the choice as `lawAt (result - 30)`, so the item a reader sees is
+// the label and the law they get is the index. Labelling `Law::minus3` as
+// "-3 dB compensated" therefore puts two adjacent items reading the same thing
+// in the menu, none reading "-3 dB" at all, and the upper one sets the
+// uncompensated law: every insert in pan mode then sits 3.0103 dB below what
+// the menu says it is on, and the strip tooltip repeats the label back.
+static const char* publishedLawFigure (PanLaw::Law law)
+{
+    switch (law)
+    {
+        case PanLaw::Law::zero:                     return "0 dB";
+        case PanLaw::Law::minus3:
+        case PanLaw::Law::minus3Compensated:        return "-3 dB";
+        case PanLaw::Law::minus4point5:
+        case PanLaw::Law::minus4point5Compensated:  return "-4.5 dB";
+        case PanLaw::Law::minus6:
+        case PanLaw::Law::minus6Compensated:        return "-6 dB";
+    }
+
+    return "";
 }
 
 
@@ -385,6 +419,15 @@ int main()
         }
     }
 
+    // A balance control reports zero whatever law is passed. That is this
+    // function's own documented claim and nothing asserted it: hardcoding
+    // `Mode::pan` inside `centreGainDb`, so that the mode it is handed is
+    // ignored, survived the whole file. Exact rather than close, because the
+    // flat curve gives unity at centre and log10 (1) is a hard zero.
+    for (auto law : laws)
+        checkExact (centreGainDb (Mode::balance, law), 0.0,
+                    std::string ("a balance control should report 0 dB at centre under ") + lawName (law));
+
     // The names, against the decibels the published formulas give.
     checkClose (centreGainDb (Mode::pan, Law::zero),        0.0,     1.0e-9,  "the 0 dB law at centre");
     checkClose (centreGainDb (Mode::pan, Law::minus3),      -3.0103, 1.0e-4,  "the -3 dB law at centre");
@@ -395,31 +438,37 @@ int main()
     //
     // The -4.5 dB curve is the square root of the product of the LINEAR and
     // constant power curves. `sideGain`'s own comment says so and is right; the
-    // `Curve` enum's comment above it says "the square root of the product of
-    // the other two", and read against the order the enumerators are listed in
-    // that names `flat` and `constantPower`, which is a different curve.
+    // `Curve` enum's comment above it used to say "the square root of the
+    // product of the other two", which in a list of four leaves three
+    // candidates for "the other two". It is under-specified rather than wrong:
+    // the two curves either side of `compromise` in the listing are in fact the
+    // right pair, so the natural reading is the correct one. The fix is to name
+    // them, and this is the measurement that says which pair is meant.
     //
-    // Both readings are therefore available to somebody checking the formula
-    // against the comment, and only a measurement separates them: they differ
-    // by 0.246 at worst, which is 2.4 dB. Asserted here so the file cannot be
-    // read two ways again.
+    // `sqrt (flat * constantPower)` is a real law as well, which is why the
+    // ambiguity is worth closing: monotonic, unity at both extremes, and
+    // -1.5051 dB at centre.
     std::printf ("the -4.5 dB curve is the root of linear times constant power\n");
 
     {
         double againstLinear = 0.0;
         double againstFlat   = 0.0;
+        double worstDb       = 0.0;
 
-        for (int step = 0; step <= 10000; ++step)
+        for (int step = 0; step <= 1000000; ++step)
         {
-            const double t = (double) step / 10000.0;
+            const double t = (double) step / 1000000.0;
             const double got = sideGain (Curve::compromise, t);
+            const double otherReading = std::sqrt (sideGain (Curve::flat, t)
+                                                 * sideGain (Curve::constantPower, t));
 
             againstLinear = std::max (againstLinear,
                                       std::abs (got - std::sqrt (sideGain (Curve::linear, t)
                                                                * sideGain (Curve::constantPower, t))));
-            againstFlat   = std::max (againstFlat,
-                                      std::abs (got - std::sqrt (sideGain (Curve::flat, t)
-                                                               * sideGain (Curve::constantPower, t))));
+            againstFlat = std::max (againstFlat, std::abs (got - otherReading));
+
+            if (step > 0)
+                worstDb = std::max (worstDb, std::abs (20.0 * std::log10 (otherReading / got)));
         }
 
         // Exact, because it is the same two factors multiplied in the same
@@ -427,8 +476,19 @@ int main()
         checkExact (againstLinear, 0.0,
                     "the compromise curve is not the root of linear times constant power");
         check (againstFlat > 0.2,
-               "the compromise curve has become the root of flat times constant power, "
-               "which is what the Curve comment can be read as saying");
+               "the compromise curve has become the root of flat times constant power");
+
+        // The figure the header quotes, measured rather than asserted. An
+        // audit caught this one published as 2.4 dB, which is what you get by
+        // reading the worst amplitude gap of 0.2463 as though it were a ratio.
+        // It is not: below centre the two curves differ by sqrt (2) exactly,
+        // because sqrt (min (1, 2t) / t) is sqrt (2) for every t at or under a
+        // half, so the gap is a flat 3.0103 dB across the whole far half of the
+        // travel and only then closes. The larger figure is also the one that
+        // makes the point, which is why a comment about needing a measurement
+        // should not carry an unmeasured number.
+        checkClose (worstDb, 3.0103, 1.0e-4,
+                    "the two readings of the compromise curve no longer differ by 3.0103 dB");
     }
 
     // ---- the extremes ----------------------------------------------------
@@ -736,8 +796,34 @@ int main()
     }
 
     // ---- the names ---------------------------------------------------------
+    std::printf ("every law's name says which law it is\n");
+
     for (auto law : laws)
+    {
         check (name (law) != nullptr && name (law)[0] != '\0', "a law with no name");
+
+        const std::string shown (name (law));
+
+        check (shown.find (publishedLawFigure (law)) != std::string::npos,
+               std::string ("the law named \"") + shown + "\" should carry the figure "
+                   + publishedLawFigure (law));
+
+        // And "compensated" appears in exactly the three laws that are. The two
+        // halves of a law's name are the two things a reader is choosing
+        // between, so a name carrying the right figure and the wrong half is
+        // still the wrong label on the right law.
+        check ((shown.find ("compensated") != std::string::npos) == publishedCompensated (law),
+               std::string ("the name \"") + shown + "\" "
+                   + (publishedCompensated (law) ? "should say compensated" : "should not say compensated"));
+    }
+
+    // All seven distinct, because the menu addresses them by index and shows
+    // them by name: two items reading the same is a menu with no way to tell
+    // which one does what.
+    for (int i = 0; i < numLaws; ++i)
+        for (int j = i + 1; j < numLaws; ++j)
+            check (std::string (name (lawAt (i))) != std::string (name (lawAt (j))),
+                   std::string ("two laws are both called ") + name (lawAt (i)));
 
     // Both modes too, and that they are not the same string. These are what
     // the mixer's own context menu is built from, so two modes reading the same

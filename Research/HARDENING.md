@@ -102,20 +102,187 @@ with the reasoning written above it. `panMode` is saved (`:764`), restored
 (`:1249`) and reset in `clearAll` (`:517`), which is three of the four things
 CLAUDE.md says new state needs.
 
-### Mutation testing: 40 breakages, 32 caught, 4 proven no-ops, 4 real gaps
+### Nothing in the shipped arithmetic is wrong, and that is the finding
+
+Said first and plainly, because it is the result. Every figure `PanLaw.h` and
+CLAUDE.md state about this header reproduces, measured rather than read back:
+
+| law | power ripple over the sweep | centre |
+|---|---|---|
+| 0 dB | 5.0e-1 | +0.0000 dB |
+| -3 dB | 4.4e-16 | -3.0103 dB |
+| -3 dB compensated | 4.4e-16 | +0.0000 dB |
+| -4.5 dB | 4.1e-1 | -4.5154 dB |
+| -4.5 dB compensated | 4.1e-1 | +0.0000 dB |
+| -6 dB | 1.0 | -6.0206 dB |
+| -6 dB compensated | 1.0 | +0.0000 dB |
+
+The compensated laws lift their extremes by +3.0103, +4.5154 and +6.0206 dB,
+which is Logic's own +3, +4.5 and +6. The uncompensated ones reach exactly 1.0
+there. The far side lands on a hard 0.0 under all four curves, and the cosine
+form the header says it avoided does leave 6.123e-17 instead, which is the
+"6e-17" the header quotes. `centreGain (Curve::flat)` is exactly 1.0.
+
+The header's derivation of `defaultLaw` holds in both directions: of the two
+laws flat in power only the compensated one is unity at centre, and of the four
+unity at centre only `-3 dB compensated` is flat in power.
+
+### What was weaker than it looked: the test asked the header for its answers
+
+Four one line breakages walked through the whole of `PanLawTest.cpp`, and all
+four are the same mistake. Where a check needed to know what a law should do, it
+asked `isCompensated` or read `defaultLaw`, so the check became "the header
+agrees with itself" and moved with any breakage.
+
+**1. Dropping `Law::minus4point5Compensated` from `isCompensated`'s list.**
+Every check lowered its own expectation to match: the centre gain check took the
+uncompensated branch and agreed, the extremes check expected unity and agreed,
+the sweep comparison stopped dividing and agreed, and the mode switch check took
+the "an uncompensated law is quieter at centre" branch and agreed. The -4.5 dB
+compensated law would have been the plain -4.5 dB law: 4.5 dB down at centre
+under a name saying it is not, and a 4.5 dB step the moment a centred insert was
+switched from balance to pan, which is the one thing compensation exists to
+prevent.
+
+**2, 3 and 4. Moving `defaultLaw` to any of the other six laws.** The default
+appeared twice in the file: in a balance mode sweep, where the law is ignored,
+and in a fallback compared against the default itself. `defaultLaw` is what an
+insert switched to pan mode is mixed under and what `ProjectIO.cpp:1186` gives a
+project whose file carries no law at all.
+
+A second run and then an auditor who had written none of it found five more:
+the 0 dB law added to the compensated list, `lawAt`'s own fallback, the two mode
+names, three separate mislabellings of the seven law names, and `centreGainDb`
+ignoring the mode it is handed.
+
+### The one real fault, and it was in this night's own comment
+
+Worth recording above the rest of the log's own work, because it is this
+project's signature failure committed while writing about it.
+
+The new comment naming the two curves the -4.5 dB law is a product of said the
+other reading, `sqrt (flat * constantPower)`, "is 2.4 dB away from this one at
+worst". **It is 3.0103 dB, and not at worst: at every position in the far half
+of the travel.** Below centre `sqrt (min (1, 2t) / t)` is `sqrt (2)` exactly, so
+the gap is a flat 3.0103 dB from hard over to centre and only then closes,
+reaching 2.4 dB at one point on the near side, t = 0.575, and nowhere being
+worst there. The 2.4 came from reading the worst amplitude gap, 0.2463, as
+though it were a ratio: `-20 log10 (1 - 0.2463)` is 2.46.
+
+A number present, plausible and wrong, in a comment whose whole argument is that
+only a measurement separates two readings. The larger figure is also the one
+that makes the point. The test now measures it over a million positions so it
+cannot be unbacked again.
+
+### One claim softened, because the audit was right that it was a stretch
+
+The same comment said the old wording "the square root of the product of the
+other two" named `flat` and `constantPower` when read against the listing order.
+It does not, and reading it that way was closer to inventing a fault than
+finding one: the two enumerators either side of `compromise` are
+`constantPower` and `linear`, which is the correct pair. The old wording was
+under-specified rather than wrong, because a list of four leaves three
+candidates for "the other two", and naming them is still the right fix. The
+comment now says that instead.
+
+### Mutation testing: 50 breakages, 46 caught, 4 proven no-ops
 
 `Research/pan-law-mutations.py`, compiled with the sanitizers exactly as
-`Tests/run.sh` has them, and the unmutated header checked to pass first.
+`Tests/run.sh` has them, and the unmutated header checked to pass first. The
+first run was 40 and 32; the five gaps above are closed and five mutations were
+added for the ones the auditor found.
 
-Nothing in the shipped arithmetic is wrong. Every one of the four survivors is
-a gap in the test rather than a fault in the code, and each is a place where
-the test's own expectation is derived from the thing it is testing.
+The four survivors are genuine no-ops, and an auditor who did not write the
+harness proved each one bit for bit rather than by reasoning, comparing the
+mutated function against the shipped one with `memcmp`, so a NaN counts, over
+2.8 million inputs spanning -1.5 to 1.5 for all fourteen mode and law pairs plus
+both infinities, three kinds of NaN, the denormal minimum and 1e308, and six
+million stored values including `INT_MIN` and `INT_MAX`:
 
-### Still to do
+- **The NaN guard running after the clamp.** 0 of 2800196 inputs differ.
+  `std::clamp` returns its input when neither comparison is true and both
+  comparisons against a NaN are false, so the clamp hands the NaN on unchanged.
+  Not robust to a rewrite: `std::fmin` and `std::fmax` discard a NaN and return
+  the other operand, so the mutated order would then give hard left.
+- **Removing `mode == Mode::pan &&` from the compensation scale.** 0 of 2800196.
+  Balance mode forces `Curve::flat` two lines above and `centreGain
+  (Curve::flat)` is exactly 1.0, so the scale is 1.0 either way. The header calls
+  this belt and braces and the test pins the 1.0 so it can be read as
+  deliberate.
+- **`centreGainDb` reading `g.right`.** 0 of 14 pairs. At position 0 both
+  `towardsLeft` and `towardsRight` are `(1.0 +/- 0.0) * 0.5`, the same double.
+- **Widening `lawFromStored`'s range check from `>= numLaws` to `> numLaws`.**
+  0 of 6000005. It is the outer of two guards on one question, and the stored 7
+  it lets through reaches `lawAt`, whose own default branch returns the same
+  `defaultLaw`. That stays a no-op only while the inner guard holds, which is
+  why `lawAt`'s fallback is now pinned separately: breaking it is caught.
 
-- Close the four gaps in `Tests/PanLawTest.cpp`.
-- Correct the one comment that misdescribes the code.
-- Re-run the harness and record the final score.
+### Corrected after the audit: `insertTargets` is not the only caller
+
+This entry said it was. `Synth/Voice.h:688` is a second one:
+
+```cpp
+const auto gains = PanLaw::gains (PanLaw::Mode::pan, PanLaw::defaultLaw, place);
+```
+
+Three things follow, recorded rather than acted on:
+
+- **`defaultLaw` is load bearing in a second place.** Moving it changes PAN
+  One's per voice panning as well as the mixer's default, and `PanLawTest` is
+  not the only test that compiles this header: `GainRampTest`, `MeterTapTest`
+  and `VoiceTest` reach it too. The harness runs `PanLawTest` alone, which is
+  the right scope for measuring that file's strength and means "46 caught" is a
+  statement about one test.
+- **That call site hardcodes `Mode::pan` and `defaultLaw`**, so an instrument
+  voice is panned under -3 dB compensated whatever the project's law is.
+  Probably deliberate, since the instrument is a plugin and has no engine to ask,
+  and nothing anywhere says so.
+- **It is called per sample per voice**, and `gains` costs two sines and a
+  divide for a compensated law, with `centreGain` re-evaluated every call.
+  Against CLAUDE.md's performance section, which took a fifth of a core off by
+  caching exactly this kind of unchanged value, that is a visible item for
+  sixteen voices. Pre-existing, and it is what the missing call site was hiding.
+
+### Checked and found sound, so nobody spends another night on it
+
+- **Playback against export.** Both funnel through `AudioEngine::insertTargets`.
+  Playback latches `panLaw` once above the insert loop (`AudioEngine.cpp:2752`)
+  and passes it to `processInsert` for inserts 1 to 15 and then 0 (`:2758`,
+  `:2775`); `renderOffline` latches once (`:5092`) and passes it to
+  `latchGainRamps` (`:5272`) and the same two calls (`:5330`, `:5342`). One
+  bounce, one law, and the same law playback used. The two further
+  `panLaw.load()` calls at `:2141` and `:2647` only seed ramp targets, so a law
+  arriving between them and `blockLaw` slews rather than steps.
+- **Insert 0 is always a balance control.** Enforced twice and in the right two
+  places: the menu gates the items on `index > 0` (`MixerComponent.h:1630` and
+  again on the result at `:1837`) and the loader forces it whatever the file
+  says (`ProjectIO.cpp:1249`). A fresh engine defaults every insert to balance
+  (`AudioEngine.h:257`).
+- **New state has its four things.** `panMode` saved `ProjectIO.cpp:764`,
+  loaded `:1249`, reset `:517`; the project's law saved `:740`, loaded `:1185`,
+  reset `:459`. Nothing here changes a signal path length, so `updateLatency`
+  is not implicated.
+- **The audio thread.** `PanLaw::gains` allocates nothing, locks nothing and
+  logs nothing: a sine, a square root, a compare and a divide.
+
+### Left for a night with network access, and for another night's judgement
+
+- **The header calls `min (1, 1 +/- p)` "Logic's 0 dB law written out", and an
+  audit flagged that as going further than the source states.** Apple's General
+  Audio page specifies the level at centre and at the extremes, not the shape in
+  between, and `min (1, 1 +/- p)` is a hard knee that holds the near side at
+  full level across the whole near half of the travel. The centre and extreme
+  claims are safe; the "written out" is the overreach. **Not corrected here,
+  because the page could not be read**: both this session and an auditor's
+  fetch of `support.apple.com/guide/logicpro/general-audio-settings-lgcp7bb9eb1e/mac`
+  came back needing a permission answer that did not arrive. Rewriting a cited
+  claim on the strength of not having read the citation is the same fault in the
+  other direction, so it is recorded instead. The same is true of Oland and
+  Dannenberg's formulas at `cs.cmu.edu/~music/icm-online/readings/panlaws/`:
+  checked here for internal consistency and against the decibel figures, not
+  against the page.
+- **`centreGainDb` has no caller in `Source`.** It exists for the test. Worth
+  one sentence in the header saying so, or a caller.
 
 
 ---

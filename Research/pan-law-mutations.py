@@ -360,6 +360,44 @@ MUTATIONS = [
      'PanLaw.h',
      'return mode == Mode::balance ? "Balance (stereo source)" : "Pan (mono source)";',
      'return "Balance (stereo source)";'),
+
+    # ---- the seven labels the law submenu is built from ------------------
+    # An auditor found all three of these surviving the strengthened test,
+    # which checked only that a law's name was not empty. The menu shows the
+    # label and resolves the law by index, so a mislabelled law is a reader
+    # choosing one thing and getting another, 3 to 6 dB away from it.
+    ('the plain -3 dB law is labelled compensated',
+     'two adjacent menu items read the same and the upper one is 3.01 dB down',
+     'PanLaw.h',
+     '            case Law::minus3:                   return "-3 dB";',
+     '            case Law::minus3:                   return "-3 dB compensated";'),
+
+    ('the plain -6 dB law is labelled compensated',
+     'the same fault at 6.02 dB',
+     'PanLaw.h',
+     '            case Law::minus6:                   return "-6 dB";',
+     '            case Law::minus6:                   return "-6 dB compensated";'),
+
+    ('the 0 dB law is labelled as the compensated -3 dB law',
+     'the menu offers no 0 dB law and two -3 dB compensated ones',
+     'PanLaw.h',
+     '            case Law::zero:                     return "0 dB";',
+     '            case Law::zero:                     return "-3 dB compensated";'),
+
+    ('two laws swap their labels',
+     'the -4.5 dB items read as each other',
+     'PanLaw.h',
+     '            case Law::minus4point5:             return "-4.5 dB";\n'
+     '            case Law::minus4point5Compensated:  return "-4.5 dB compensated";',
+     '            case Law::minus4point5:             return "-4.5 dB compensated";\n'
+     '            case Law::minus4point5Compensated:  return "-4.5 dB";'),
+
+    # ---- the mode centreGainDb is handed -------------------------------
+    ('centreGainDb ignores the mode it is given',
+     'a balance control reports the law\'s figure instead of zero',
+     'PanLaw.h',
+     'const auto g = gains (mode, law, 0.0);',
+     'const auto g = gains (Mode::pan, law, 0.0);'),
 ]
 
 # Survivors this file has measured and judged to be genuine no-ops rather than
