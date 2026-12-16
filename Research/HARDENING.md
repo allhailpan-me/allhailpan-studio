@@ -7,6 +7,38 @@ Newest first.
 
 ---
 
+## 2026-12-16: the control table every effect's patch will be saved through
+
+### What is being looked at
+
+`Source/Fx/Unit.h`. It is the only header in `Source` that carries no JUCE and
+has no test of any kind, which makes it the target this run's brief puts first.
+
+What it is: the table an effect declares its controls in, plus the round trip
+between a patch and a list of parameter values, plus the three helpers that
+turn a saved string id into an index and back. It is `PanOneParams.h`'s idea
+written once for every effect rather than once for the instrument.
+
+Why it is worth a night even though nothing includes it yet. Two reasons, and
+the second is the real one.
+
+- It is scaffolding ahead of use, so a fault in it is not audible today. It is
+  also what the next four effects will have their patches saved and restored
+  through, so a fault in it would be multiplied rather than isolated.
+- The failure it exists to prevent is the one CLAUDE.md names as the worst in
+  this project: a choice saved by its index rather than by its id, so that
+  inserting one entry in the middle of a list repoints every patch anybody
+  ever saved at the next one along. The patch still loads. It still plays. It
+  is simply wired to something else.
+
+### Still to do
+
+Everything. This note is the first commit on the branch so the work is not
+held unpushed.
+
+
+---
+
 ## 2026-12-12: the bandlimited read every audio clip is played through
 
 ### What is being looked at
