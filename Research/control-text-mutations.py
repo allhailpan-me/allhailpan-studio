@@ -68,7 +68,6 @@ TESTS = ["ControlTextTest.cpp", "SendLevelTest.cpp", "StripInputTest.cpp"]
 # a compile error. They are paired positionally and every one of them has to
 # match exactly once.
 MUTATIONS = [
-    # ---- the pan readout --------------------------------------------------
     ('the pan side letter is inverted',
      'every track reads as being on the opposite side of the mix from where it is',
      'ControlText.h',
@@ -338,16 +337,6 @@ MUTATIONS = [
      "        while (last > first && (text[last - 1] == ' ' || text[last - 1] == '\\t'))\n            --last;",
      "        while (false)\n            --last;"),
 
-    ('the space between a side letter and its number is dropped',
-     'nothing, if strtod skips leading space of its own',
-     'ControlText.h',
-     "        while (numberStart < s.size() && (s[numberStart] == ' ' || s[numberStart] == '\\t'))\n            ++numberStart;",
-     "        while (false)\n            ++numberStart;"),
-
-    # This one is the reason the sanitizers are not optional. parsePan reads
-    # s.front() and s.back() immediately after this guard, so on an empty field
-    # it is an out of bounds read rather than a wrong answer, and _GLIBCXX_ASSERTIONS
-    # is what turns it into an abort on the line that did it.
     ('the guard before reading the first character is dropped',
      'an empty pan field, or one holding only a per cent sign, reads off the end of the string',
      'ControlText.h',
@@ -404,47 +393,38 @@ MUTATIONS = [
     # "a line that does nothing is a line somebody later trusts: this function
     # already shipped one such guard and an audit found it". These two are the
     # same question asked of the two that are left.
-    ('the empty guard in parseDb is dropped',
-     'nothing, if strtod refuses an empty string the same way',
-     'ControlText.h',
-     "        if (s.empty())\n            return std::nullopt;\n\n        if (s.find ('x') != std::string::npos || s.find ('X')",
-     "        if (false)\n            return std::nullopt;\n\n        if (s.find ('x') != std::string::npos || s.find ('X')"),
+    # ---- three mutations that were here, and the lines they broke ---------
+    #
+    # Three dead lines in ControlText.h survived the first run of this harness,
+    # and each was argued here as a genuine no-op: a loop skipping the space
+    # between a side letter and its number, which strtod skips itself over a
+    # wider set of characters, and three guards against an empty string sitting
+    # in front of code that only ever reaches the string through find, c_str
+    # and strtod, which refuses an empty string by leaving its end pointer
+    # where it started.
+    #
+    # The lines were then taken out of the header rather than left in with a
+    # note, because that is what the header's own subject asks for: parseDb's
+    # comment records having shipped exactly such a guard and having an audit
+    # find it, and "a line that does nothing is a line somebody later trusts".
+    # So these three mutations are deleted rather than kept as expected
+    # survivors. There is nothing left for them to break.
+    #
+    # The guard that IS load bearing is the one before s.front(), and it is
+    # still in this list. Removing it is an out of bounds read and no wrong
+    # answer at all, which only the sanitized build catches, which is the whole
+    # reason this harness compiles the way Tests/run.sh does.
 
-    ('both empty guards after the pan marker is taken off are dropped',
-     'nothing, if strtod refuses what is left the same way',
-     'ControlText.h',
-     ['            s.pop_back();\n        }\n\n        if (s.empty())\n            return std::nullopt;',
-      '        s = s.substr (numberStart);\n\n        if (s.empty())\n            return std::nullopt;'],
-     ['            s.pop_back();\n        }\n\n        if (false)\n            return std::nullopt;',
-      '        s = s.substr (numberStart);\n\n        if (false)\n            return std::nullopt;']),
 ]
 
 # A survivor named here is a mutation this file argues is a genuine no-op rather
 # than a gap in the test. Anything else surviving is a gap, and the harness
 # exits non-zero.
-EXPECTED_SURVIVORS = {
-    'the space between a side letter and its number is dropped':
-        'strtod skips leading whitespace itself, over a wider set of characters than'
-        ' this loop does, so the loop cannot change any answer: measured, strtod (" 50")'
-        ' reads 50 and leaves its end pointer at the terminator. That makes it the SAME'
-        ' DEAD LINE the header says an audit already found in parseDb, one function over,'
-        ' with a comment ("Space between a marker and its number, which is what L 50 is")'
-        ' crediting it for behaviour strtod is actually providing. A no-op for the test'
-        ' and a correction for the header.',
-
-    'the empty guard in parseDb is dropped':
-        'the only thing after it that touches the string is strtod, which refuses an'
-        ' empty string by leaving its end pointer at the beginning, and the function'
-        ' already checks for that. The guard is defensive and changes no answer.'
-        ' Worth knowing rather than fixing: this is the same shape as the leading'
-        ' space trim the header says an audit already found in this function.',
-
-    'both empty guards after the pan marker is taken off are dropped':
-        'both sit in front of code that reads the string only through c_str() and'
-        ' strtod, which refuses an empty string, and neither front() nor back() is'
-        ' called again after the marker has been taken off. The guard that IS load'
-        ' bearing is the one before s.front(), and it is a separate mutation in this'
-        ' list which the sanitized build catches.',
+EXPECTED_SURVIVORS: dict[str, str] = {
+    # Empty, and the mechanism is kept rather than deleted so that the next
+    # person who finds a genuine no-op has somewhere to write the argument for
+    # it down. The three that were in here are described at the foot of
+    # MUTATIONS: the lines they broke were removed from the header instead.
 }
 
 

@@ -245,9 +245,12 @@ namespace ControlText
             if (c == ',')
                 c = '.';
 
-        if (s.empty())
-            return std::nullopt;
-
+        // No guard on an empty string. `strtod` refuses one by leaving its end
+        // pointer where it started, which is checked below, and the two lines
+        // between here and there read the string only through `find` and
+        // `c_str`. The first version of this function had the guard and a
+        // mutation run could not make it matter: see `parsePan`, which lost
+        // the same dead line and the comment that credited it.
         if (s.find ('x') != std::string::npos || s.find ('X') != std::string::npos)
             return std::nullopt;
 
