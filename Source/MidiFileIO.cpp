@@ -523,10 +523,22 @@ std::vector<ExportTrack> gather (const Project& project, bool onlySelected)
 
         const int channel = juce::jlimit (0, kNumChannels - 1, clip.channel);
 
-        // Exactly how the engine reads a clip: the pattern is anchored so that
-        // its own beat `offset` falls on the clip's start, and only what the
-        // clip's length actually plays is taken. Anything else would export a
-        // part that does not match the one that was heard.
+        // The window is exactly how the engine reads a clip: the pattern is
+        // anchored so that its own beat `offset` falls on the clip's start,
+        // and only what the clip's length actually plays is taken. The
+        // arithmetic is shared rather than written twice, in MidiTimebase.h,
+        // and a test holds the two to the same answer.
+        //
+        // The window is, and the timing inside it is not, which this comment
+        // used to say the other way round. The engine puts every note through
+        // `groove.place` and every velocity through `groove.shade` in this same
+        // loop, and a MIDI file is written from the stored notes with neither.
+        // That is the deliberate choice MidiFileIO.h records, so a feel can be
+        // turned off after the fact, and the cost of it is real: with a swing
+        // dialled in, the audio bounce shuffles and the .mid is straight. It
+        // is the owner's call rather than a fault, and Research/HARDENING.md
+        // carries it as a question for him rather than as a thing to fix
+        // quietly.
         const MidiClipWindow window { clip.start, clip.offset, clip.length };
 
         for (const auto& n : clip.pattern->notes)

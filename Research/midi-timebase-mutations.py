@@ -105,13 +105,28 @@ MUTATIONS = [
      '\n'),
 
     ('cap-value-halved',
-     'the tick cap is half what the writer can hold',
-     'static constexpr long long kMidiMaxTick = 1LL << 30;',
-     'static constexpr long long kMidiMaxTick = 1LL << 29;'),
+     'the tick cap is half what the format can hold',
+     'static constexpr long long kMidiMaxTick = kMidiMaxDelta - 1;',
+     'static constexpr long long kMidiMaxTick = (kMidiMaxDelta - 1) / 2;'),
+
+    ('cap-past-the-format-limit',
+     'a cap inside the 32 bit int but far past the four byte delta the format allows',
+     'static constexpr long long kMidiMaxTick = kMidiMaxDelta - 1;',
+     'static constexpr long long kMidiMaxTick = 2000000000LL;'),
+
+    ('cap-is-the-delta-limit',
+     'the cap equals the delta limit, so a note ending one tick past it is unwritable',
+     'static constexpr long long kMidiMaxTick = kMidiMaxDelta - 1;',
+     'static constexpr long long kMidiMaxTick = kMidiMaxDelta;'),
+
+    ('delta-limit-is-five-bytes',
+     'the format limit is taken as five bytes of variable length quantity rather than four',
+     'static constexpr long long kMidiMaxDelta = 0x0FFFFFFF;',
+     'static constexpr long long kMidiMaxDelta = 0x7FFFFFFF;'),
 
     ('cap-value-doubled',
      'the tick cap is past what the 32 bit int the writer narrows to can hold',
-     'static constexpr long long kMidiMaxTick = 1LL << 30;',
+     'static constexpr long long kMidiMaxTick = kMidiMaxDelta - 1;',
      'static constexpr long long kMidiMaxTick = 1LL << 31;'),
 
     ('export-ppq-is-480',
@@ -267,6 +282,11 @@ MUTATIONS = [
      'ticks per second where seconds per tick was meant',
      '    return 1.0 / (framesPerSecond * (double) perFrame);',
      '    return framesPerSecond * (double) perFrame;'),
+
+    ('smpte-seconds-per-tick-guard-removed',
+     'a seconds per tick that is not a number reaches the multiplication',
+     '    if (! std::isfinite (secondsPerTick) || ! std::isfinite (bpm) || bpm <= 0.0)',
+     '    if (! std::isfinite (bpm) || bpm <= 0.0)'),
 
     ('smpte-tempo-inverted',
      'the SMPTE conversion divides by the tempo where it should multiply',
@@ -461,8 +481,23 @@ EXPECTED_SURVIVORS = {
 
     'cap-off-by-one':
         'the two spellings differ only when the rounded tick is exactly the cap, and '
-        'there the value returned is the cap either way: `(long long) 1073741824.0` is '
-        '`kMidiMaxTick`. Measured, not argued',
+        'there the value returned is the cap either way, because the conversion of that '
+        'very number is that number. Measured across the boundary in '
+        'Tests/MidiTimebaseProbe.cpp, which also checks that the boundary is reached, '
+        'since a probe that cannot reach its own case demonstrates nothing',
+
+    'smpte-upper-byte-not-masked':
+        'a conversion to signed char already truncates to the low eight bits, so the mask '
+        'in front of it cannot change the answer. Swept over every sixteen bit word in '
+        'both forms: the two spellings agree on all of them. The mask says which byte is '
+        'meant and is kept for that, the surrounding line being one this project got '
+        'wrong once already',
+
+    'smpte-seconds-per-tick-guard-removed':
+        'nothing can hand that argument a value which is not a number. The only producer '
+        'of one is midiSmpteSecondsPerTick, which returns either 0.0 or one over the '
+        'product of two positive finite numbers, and the header now says so beside the '
+        'guard rather than leaving this survivor looking unexamined',
 
     'velocity-finite-guard-removed':
         'the clamp behind it does the same job. `lround` of a NaN gives the smallest '

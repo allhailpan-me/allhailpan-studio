@@ -24,37 +24,82 @@
 
 /** Ticks per quarter note this studio writes.
 
-    960 is what most studios write and it is not arbitrary: every division
-    this project can produce lands on a whole tick. A quarter is 960, and
-    halving reaches a 128th note (30) before running out; the channel rack's
-    8, 16 and 32 steps to the bar are 480, 240 and 120; eighth note triplets
-    are 320 and quintuplets are 192. Septuplets divide exactly at no common
-    resolution, so those round like anything else off the grid, by half a tick
-    at worst, which at 120 bpm is a third of a millisecond.
+    960 is what most studios write and it is not arbitrary: very nearly every
+    division this project can produce lands on a whole tick, and the one that
+    does not is named below rather than glossed. A quarter is 960, and halving
+    reaches a 128th note (30) before running out; the channel rack's 8, 16 and
+    32 steps to the bar are 480, 240 and 120; eighth note triplets are 320 and
+    quintuplets are 192. Septuplets divide exactly at no common resolution, so
+    those round like anything else off the grid, by half a tick at worst, which
+    at 120 bpm is a third of a millisecond.
+
+    THE EXCEPTION, which turned up when the claim was put to the project's own
+    lists rather than to a list written out beside it.
+
+    The piano roll's snap settings are display beats, and
+    `PianoRollComponent::snapValue` puts each through `Meter::snapQuartersAt`,
+    which scales it by 4 / denominator. So the grid the project can actually
+    produce is the product of the two, and one pair of the forty eight is not a
+    whole tick: the finest snap, a quarter of a step, in a meter counted in
+    thirty-seconds, is seven and a half ticks. A part drawn on that grid
+    alternates eight and seven ticks apart on the way out.
+
+    Half a tick is a quarter of a millisecond at 120 bpm, so there is nothing
+    audible in it and nothing here worth changing to chase it. What was worth
+    correcting is a sentence that said it could not happen.
+    `MidiTimebaseTest` pins that pair by name, so a second one appearing is a
+    failure rather than a figure quietly going up.
 */
 static constexpr int kMidiExportPpq = 960;
 
-/** Ticks are written into the file as a delta from the previous event, and the
-    writer narrows the running total to a 32 bit int, so the whole arrangement
-    has to stay inside that. Read rather than remembered: JUCE 9.0.3's
-    `MidiFile::writeTrack` does `auto tick = roundToInt (mm.getTimeStamp())`
-    and writes the delta between two of those as a variable length unsigned.
+/** The largest gap the file format can describe between two events.
 
-    This cap is a little over a million beats, which is about 155 hours at 120
-    bpm and 47 at 400, the fastest the transport offers, so it is not a limit
-    anybody reaches. A note's end can sit one tick past it, because the floor
-    that keeps a note sounding is applied after both of its ends have been
-    capped, and that tick is inside the int as well.
+    Ticks are written as a delta from the previous event, as a variable length
+    quantity, and the Standard MIDI File specification limits one of those to
+    four bytes: "Variable-length quantities ... are limited to 4 bytes, maximum
+    value 0FFFFFFF". So this is a bound the format states rather than one this
+    studio chooses. */
+static constexpr long long kMidiMaxDelta = 0x0FFFFFFF;
 
-    Both ends of that are a requirement rather than a preference, and
-    `MidiTimebaseTest` asks for them: halving this figure and doubling it both
-    passed every other check in the file.
+/** The furthest out a tick may sit, which is one short of that delta.
 
-    The figure here used to say "thousands of hours at any sane tempo", which
-    was wrong by an order of magnitude and wrong in the direction that makes a
-    cap look safer than it is. A present, plausible number in the argument
-    rather than in the signal, which is the shape this project keeps meeting. */
-static constexpr long long kMidiMaxTick = 1LL << 30;
+    Every event in a track is a delta from the one before, the first of them
+    being the track name at tick zero, so a tick inside this is a delta inside
+    it too. One short rather than equal to it because a note's end can sit one
+    tick past the cap: the floor that keeps a note sounding is applied after
+    both of its ends have been capped.
+
+    WHY THE FORMAT'S LIMIT AND NOT THE INT'S, which is what this comment used
+    to name and which is four times too generous.
+
+    JUCE narrows each timestamp to a 32 bit int, `auto tick = roundToInt
+    (mm.getTimeStamp())` in 9.0.3's `MidiFile::writeTrack`, and that was given
+    here as the thing the cap protects. It is not the binding one.
+    `writeVariableLengthInt` takes a `uint32` and emits however many bytes the
+    value needs, so past 0x0FFFFFFF it writes five, which is not a quantity the
+    format has. Measured, by writing the bytes out: tick 268435456 goes into
+    the file as 81 80 80 80 00, and a reader taking the four bytes the
+    specification allows gets 2097152. The old cap of 1 << 30 was written as
+    84 80 80 80 00 and read back as 8388608, which is a note 128 times too
+    early rather than a note slightly out.
+
+    Nothing reaches it by dragging. What makes it worth correcting is that the
+    cap existed to keep the file writable and was set against the wrong limit,
+    so it was blessing a file this studio cannot legally write, and the comment
+    said the arithmetic could never be the thing that overflows.
+
+    The length this leaves is 279620 beats, which is 69905 bars of four and
+    about 38 hours at 120 bpm, 11 and a half at 400, the fastest the transport
+    offers. That is the format's own ceiling rather than a choice, and the
+    arithmetic above is what decides where it falls.
+
+    The figure here also used to say "thousands of hours at any sane tempo",
+    which was wrong by an order of magnitude and wrong in the direction that
+    makes a cap look safer than it is. Two plausible numbers in the same
+    argument, neither of them in the signal, which is the shape this project
+    keeps meeting. Both ends are asked for in `MidiTimebaseTest` now: halving
+    this figure and doubling it both passed every other check in the file. */
+static constexpr long long kMidiMaxTick = kMidiMaxDelta - 1;
 
 /** A note as this project holds it: beats, and velocity as a fraction. */
 struct TimebaseNote
@@ -169,9 +214,13 @@ inline double midiBpmFromMicrosecondsPerQuarterNote (double microseconds) noexce
 
     An arithmetic shift of a negative number floors, so `-(divisionWord >> 8)`
     would have been right by exactly the rounding that the other spelling gets
-    wrong. The two differ by one in the only direction a frame code can be
-    wrong, and a reader checking it against the specification sees the negation
-    and the shift, both of which are called for, in an order that is not.
+    wrong, and it is what JUCE's own `convertTicksToSeconds` uses. The two
+    differ by one in the only direction a frame code can be wrong, and a reader
+    checking it against the specification sees the negation and the shift, both
+    of which are called for, in an order that is not. It is right only for a
+    sign extended short, though, which is all the caller ever has: handed the
+    raw sixteen bit word it reads the frame code as -231, so it is not the
+    spelling used below.
 
     And a frame code nobody recognises is refused here rather than defaulted to
     thirty frames. The default is what turned the film rate from a four per
@@ -211,6 +260,13 @@ inline double midiSmpteSecondsPerTick (int divisionWord) noexcept
     hundreds of bars out. */
 inline double midiBeatsFromSmpteTicks (long long ticks, double secondsPerTick, double bpm) noexcept
 {
+    // The seconds per tick half of this guard cannot fire today and is kept as
+    // a statement of what the argument has to be: the only thing that produces
+    // one is `midiSmpteSecondsPerTick` above, which returns either 0.0 or one
+    // over the product of two positive finite numbers. Removing it survives
+    // the suite, and `Research/midi-timebase-mutations.py` records that as a
+    // no-op with this reason rather than leaving it looking unexamined. The
+    // tempo half is the observable one and the test pins both of its ends.
     if (! std::isfinite (secondsPerTick) || ! std::isfinite (bpm) || bpm <= 0.0)
         return 0.0;
     return (double) ticks * secondsPerTick * bpm / 60.0;
