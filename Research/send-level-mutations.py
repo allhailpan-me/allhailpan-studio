@@ -56,7 +56,6 @@ TESTS = ["SendLevelTest.cpp", "SendTapTest.cpp"]
 
 # (short name, what it breaks, header, text to find, text to put there)
 MUTATIONS = [
-    # ---- what a new send opens at ----------------------------------------
     ('a new send opens at unity',
      'picking a destination dumps a full level copy into it',
      'SendLevel.h',
@@ -140,102 +139,6 @@ MUTATIONS = [
      '    inline double gainToPosition (double gain) noexcept\n    {\n        return FaderLaw::dbToPosition (gain);'),
 
     # ---- the readout ------------------------------------------------------
-    ('silence prints as a figure',
-     'a send that is off reads as being at the bottom of its scale',
-     'SendLevel.h',
-     '        if (! (positionToGain (position) > 0.0))\n            return "-inf";',
-     '        if (! (positionToGain (position) >= 0.0))\n            return "-inf";'),
-
-    ('the readout prints two decimals',
-     'the mixer prints a level two ways',
-     'SendLevel.h',
-     '        std::snprintf (buffer, sizeof (buffer), "%.1f", FaderLaw::positionToDb (position));',
-     '        std::snprintf (buffer, sizeof (buffer), "%.2f", FaderLaw::positionToDb (position));'),
-
-    ('the negative zero guard is dropped',
-     'a level a hundredth under unity prints a string that does not come back',
-     'SendLevel.h',
-     '        if (std::string (buffer) == "-0.0")\n            return "0.0";',
-     '        if (false)\n            return "0.0";'),
-
-    ('the readout shows the position rather than the level',
-     'the figure is a fraction of the travel wearing a decibel sign',
-     'SendLevel.h',
-     '        std::snprintf (buffer, sizeof (buffer), "%.1f", FaderLaw::positionToDb (position));',
-     '        std::snprintf (buffer, sizeof (buffer), "%.1f", position);'),
-
-    # ---- what the parser takes --------------------------------------------
-    ('the parser clamps to the wrong ends',
-     'every typed figure comes back as the floor or the ceiling',
-     'SendLevel.h',
-     '        return std::min (std::max (parsed, FaderLaw::floorDb), FaderLaw::ceilingDb);',
-     '        return std::max (std::min (parsed, FaderLaw::floorDb), FaderLaw::ceilingDb);'),
-
-    ('the parser does not clamp the top',
-     'a typed 20 is carried as 20 dB into whatever reads it next',
-     'SendLevel.h',
-     '        return std::min (std::max (parsed, FaderLaw::floorDb), FaderLaw::ceilingDb);',
-     '        return std::max (parsed, FaderLaw::floorDb);'),
-
-    ('the parser does not clamp the bottom',
-     'a typed -500 is carried as -500 dB',
-     'SendLevel.h',
-     '        return std::min (std::max (parsed, FaderLaw::floorDb), FaderLaw::ceilingDb);',
-     '        return std::min (parsed, FaderLaw::ceilingDb);'),
-
-    ('trailing text is accepted',
-     'a typo sets a send to the figure in front of it',
-     'SendLevel.h',
-     '        if (! (tail.empty() || tail == "db"))\n            return std::nullopt;',
-     '        if (false)\n            return std::nullopt;'),
-
-    ('the unit is only accepted in lower case',
-     'a figure typed with the unit as anybody writes it is refused',
-     'SendLevel.h',
-     '        for (char& c : tail)\n            if (c >= \'A\' && c <= \'Z\')\n                c = (char) (c - \'A\' + \'a\');',
-     '        for (char& c : tail)\n            if (false)\n                c = (char) (c - \'A\' + \'a\');'),
-
-    ('a comma is not a decimal point',
-     'a figure typed correctly for half of Europe is refused',
-     'SendLevel.h',
-     "            if (c == ',')\n                c = '.';",
-     "            if (false)\n                c = '.';"),
-
-    ('the end of the text is not trimmed',
-     'a figure with a space after the unit is refused',
-     'SendLevel.h',
-     "        while (last > 0 && (text[last - 1] == ' ' || text[last - 1] == '\\t'))\n            --last;",
-     "        while (false)\n            --last;"),
-
-    ('the space in front of the unit is not allowed',
-     'the ordinary way to write a figure with its unit is refused',
-     'SendLevel.h',
-     "        while (unitStart < tail.size() && (tail[unitStart] == ' ' || tail[unitStart] == '\\t'))\n            ++unitStart;",
-     "        while (false)\n            ++unitStart;"),
-
-    ('hexadecimal is accepted',
-     'a stray x makes strtod read a figure nobody typed',
-     'SendLevel.h',
-     "        if (s.find ('x') != std::string::npos || s.find ('X') != std::string::npos)\n            return std::nullopt;",
-     "        if (false)\n            return std::nullopt;"),
-
-    ('a value that is not a number is taken as one',
-     'typing nan sets a send to something nothing downstream can clamp',
-     'SendLevel.h',
-     '        if (std::isnan (parsed))\n            return std::nullopt;',
-     '        if (false)\n            return std::nullopt;'),
-
-    ('text with no figure in it is taken as zero',
-     'typing the unit on its own sets the send to unity',
-     'SendLevel.h',
-     '        if (endOfNumber == begin)\n            return std::nullopt;',
-     '        if (false)\n            return std::nullopt;'),
-
-    # ---- the bound the rest of the mixer holds the level to ---------------
-    # In SendTap.h rather than SendLevel.h, and that is the point: this is the
-    # fault that shipped in the first draft of this change and that no test in
-    # the repository would have caught, because the two files' tests each
-    # asserted their own half.
     ('the level bound is back at unity',
      'the top quarter of the travel is a mute, on playback and in a bounce',
      'SendTap.h',
@@ -261,11 +164,22 @@ MUTATIONS = [
      '        if (! (sendLevel >= 0.0))\n            return 0.0;'),
 
     # ---- the typed figure reaching the travel -----------------------------
-    ('a typed figure is read as a gain',
-     'typing -6 sets a send to the position -6 means as a multiplier',
-     'SendLevel.h',
-     '        return FaderLaw::dbToPosition (*db);',
-     '        return FaderLaw::gainToPosition (*db);'),
+    # ---- the readout and the parser moved out of this header --------------
+    #
+    # Sixteen mutations lived here and are gone rather than repointed, on
+    # 2026-12-17. The printer and the parser they broke are no longer in
+    # SendLevel.h: they are in Source/ControlText.h, which is now the one
+    # printer and the one parser every level in the mixer shows, and
+    # SendLevel.h delegates to it.
+    #
+    # Every one of the sixteen has an equivalent in
+    # Research/control-text-mutations.py, which runs SendLevelTest against each
+    # of its mutations as well as ControlTextTest, so this harness's coverage
+    # of them is not lost but moved with the code. Deleted rather than left
+    # pointing at text that is not there any more, because a harness that
+    # reports STALE ANCHOR for half its table is a harness nobody runs, and an
+    # unrun harness is the same thing as no harness.
+
 ]
 
 EXPECTED_SURVIVORS = {

@@ -2,6 +2,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "AudioEngine.h"
 #include "AhpLookAndFeel.h"
+#include "ControlText.h"
 #include "SendLevel.h"
 #include <map>
 #include <set>
@@ -597,6 +598,97 @@ private:
         }
     };
 
+    //==========================================================================
+    // The three controls that could not be read or typed into before this, and
+    // the one printer they now share with the send above. Only the text
+    // conversion is here. Everything about what the text means is in
+    // `ControlText.h`, where it can be tested without JUCE: the pan
+    // convention and the references that disagree about it, the negative zero
+    // guard, the clamp, and which parts of all of it are this studio's choice
+    // rather than a citation.
+    //
+    // All three answer a mistyped entry the same way the send does, by
+    // returning the value the control already had. There is no way for a JUCE
+    // slider to refuse an edit, so the current value is how these say no:
+    // anything else sets a control to a figure nobody asked for, and it had a
+    // perfectly good one already.
+
+    /** The height every one of these readouts gets, which is not a free
+        choice. JUCE's `Label` carries a 15 point font by default
+        (`juce_Label.h:360`) and nothing in the slider or in
+        `LookAndFeel_V2::createSliderTextBox` resizes it, read at 9.0.3
+        rather than remembered, so a box shorter than this clips the digits
+        rather than shrinking them. An audit on this file has already measured
+        one smear, a 12 pixel font in 13 pixels of text, and chose legibility
+        over compactness. This is the same trade and the strip is taller by
+        it. */
+    static constexpr int readoutH = 18;
+
+    /** The readout colours, which are the send's, so that a figure under a
+        fader and a figure beside a send are plainly the same kind of thing. */
+    static void styleReadout (juce::Slider& slider)
+    {
+        slider.setColour (juce::Slider::textBoxTextColourId,       Ahp::bone);
+        slider.setColour (juce::Slider::textBoxOutlineColourId,    Ahp::panel3);
+        slider.setColour (juce::Slider::textBoxBackgroundColourId, Ahp::panel2);
+        slider.setColour (juce::Slider::textBoxHighlightColourId,  Ahp::panel3);
+    }
+
+    /** The fader. Shares its law, its printer and its parser with a send, and
+        the strip's own `paint` no longer draws a figure of its own. */
+    struct LevelSlider  : public juce::Slider
+    {
+        juce::String getTextFromValue (double value) override
+        {
+            return juce::String (ControlText::formatLevel (value));
+        }
+
+        double getValueFromText (const juce::String& text) override
+        {
+            if (const auto position = ControlText::parseLevel (text.toStdString()))
+                return *position;
+
+            return getValue();
+        }
+    };
+
+    /** The pan, which showed no figure anywhere at all before this: not on the
+        knob and not in its tooltip, which named the mode and the law and never
+        the position. */
+    struct PanSlider  : public juce::Slider
+    {
+        juce::String getTextFromValue (double value) override
+        {
+            return juce::String (ControlText::formatPan (value));
+        }
+
+        double getValueFromText (const juce::String& text) override
+        {
+            if (const auto position = ControlText::parsePan (text.toStdString()))
+                return *position;
+
+            return getValue();
+        }
+    };
+
+    /** The input trim, which printed its figure into its tooltip with a
+        printer of its own. */
+    struct TrimSlider  : public juce::Slider
+    {
+        juce::String getTextFromValue (double value) override
+        {
+            return juce::String (ControlText::formatTrimDb (value));
+        }
+
+        double getValueFromText (const juce::String& text) override
+        {
+            if (const auto db = ControlText::parseTrimDb (text.toStdString(), StripInput::trimRangeDb))
+                return *db;
+
+            return getValue();
+        }
+    };
+
     class Strip : public juce::Component
     {
     public:
@@ -605,7 +697,12 @@ private:
             auto& ctl = owner.engine.insert (index);
 
             fader.setSliderStyle (juce::Slider::LinearVertical);
-            fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+            // Under the fader, where this strip has drawn a figure all along.
+            // What is new is that it can be typed into, which is what lets two
+            // strips be matched exactly rather than by eye, and that the figure
+            // comes through the same printer as the send beside it.
+            fader.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 40, readoutH);
+            styleReadout (fader);
             fader.setRange (FaderLaw::minPosition, FaderLaw::maxPosition, 0.001);
             fader.setValue (ctl.volume.load(), juce::dontSendNotification);
             // Back to exactly unity, which is what Logic's option click and
@@ -624,7 +721,8 @@ private:
             };
 
             pan.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-            pan.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+            pan.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 40, readoutH);
+            styleReadout (pan);
             pan.setRange (-1.0, 1.0, 0.01);
             pan.setValue (ctl.pan.load(), juce::dontSendNotification);
             pan.setDoubleClickReturnValue (true, 0.0);
@@ -649,7 +747,8 @@ private:
             if (index > 0)
             {
                 trim.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-                trim.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+                trim.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 40, readoutH);
+                styleReadout (trim);
                 trim.setRange (-StripInput::trimRangeDb, StripInput::trimRangeDb, 0.1);
                 trim.setValue (owner.engine.getInsertTrimDb (index), juce::dontSendNotification);
 
@@ -667,12 +766,27 @@ private:
                 // the point, so the detent is left for a night that writes the
                 // dead zone properly.
                 trim.setDoubleClickReturnValue (true, 0.0);
+
+                // Set once rather than refreshed, because it no longer carries
+                // the figure. It used to, "because the knob has no text box",
+                // and the knob has one now, so the figure is on screen rather
+                // than one hover away. Saying it in both places would be two
+                // printers again, which is what this corner of the mixer was
+                // just taken apart to stop, and the tooltip's own
+                // `juce::String (db, 1)` had no negative zero guard either.
+                trim.setTooltip ("Input trim, in decibels. Type a figure or drag.\n"
+                                 "A gain in front of everything else on this strip, before the "
+                                 "effects, the fader and the sends, so it is what matches two "
+                                 "recordings of one source in level and what feeds a plugin a "
+                                 "sensible level. Double click for exactly 0 dB, where it costs "
+                                 "nothing.\n"
+                                 "What is already recorded is untouched: this is the mix, not the take.");
+
                 trim.setColour (juce::Slider::rotarySliderFillColourId, Ahp::bone);
                 trim.setColour (juce::Slider::rotarySliderOutlineColourId, Ahp::panel3);
                 trim.onValueChange = [this]
                 {
                     owner.engine.setInsertTrimDb (index, trim.getValue());
-                    refreshTrimTooltip();
                     owner.edited();
                 };
 
@@ -899,20 +1013,6 @@ private:
             refresh();
         }
 
-        /** The trim's own tooltip, which carries its figure because the knob has
-            no text box, the way the pan knob's does. */
-        void refreshTrimTooltip()
-        {
-            const double db = owner.engine.getInsertTrimDb (index);
-
-            trim.setTooltip ("Input trim: " + juce::String (db, 1) + " dB.\n"
-                             "A gain in front of everything else on this strip, before the "
-                             "effects, the fader and the sends, so it is what matches two "
-                             "recordings of one source in level and what feeds a plugin a "
-                             "sensible level. Double click for exactly 0 dB, where it costs "
-                             "nothing.\n"
-                             "What is already recorded is untouched: this is the mix, not the take.");
-        }
 
         // On the fader, because the meter beside it is ten pixels wide and has
         // nowhere to put three characters, and because the fader is the thing
@@ -978,7 +1078,6 @@ private:
             if (index > 0)
             {
                 trim.setValue (owner.engine.getInsertTrimDb (index), juce::dontSendNotification);
-                refreshTrimTooltip();
 
                 // Read off the engine rather than off the button, so a project
                 // that was just loaded shows what it loaded rather than what
@@ -1009,7 +1108,17 @@ private:
                                 + (mode == PanLaw::Mode::pan
                                        ? ", law " + juce::String (PanLaw::name (owner.engine.getPanLaw()))
                                        : juce::String())
-                                + ". Right click the strip to change it.");
+                                + ". Right click the strip to change it.\n"
+                                // What a typed figure means, said here because
+                                // the references disagree about it and a reader
+                                // arriving from another studio will have been
+                                // taught one of the other answers. `ControlText.h`
+                                // has the conflict and the sources; this is the
+                                // one sentence a user needs.
+                                  "The figure reads C at centre and L or R and the "
+                                  "per cent off centre either side. Type L50, 50L, "
+                                  "or -50 for half left, and 50 or R50 for half "
+                                  "right.");
 
             // On the fader, because the meter beside it is ten pixels wide and
             // has nowhere to put three characters, and because the fader is the
@@ -1367,7 +1476,7 @@ private:
 
                 // Above the pan knob, which puts the strip's controls in the
                 // order the signal meets them.
-                trim.setBounds (r.removeFromTop (26).withSizeKeepingCentre (26, 26));
+                trim.setBounds (r.removeFromTop (26 + readoutH).withSizeKeepingCentre (44, 26 + readoutH));
                 r.removeFromTop (2);
 
                 // Side by side rather than stacked, which is the opposite of
@@ -1383,7 +1492,11 @@ private:
                 r.removeFromTop (4);
             }
 
-            pan.setBounds (r.removeFromTop (30).withSizeKeepingCentre (30, 30));
+            // Wider than the knob, because the readout under it is 40 pixels
+            // and the knob is drawn at the smaller of the two dimensions above
+            // it, so the circle stays 30 across while the text gets the room
+            // it needs. The strip is 56 pixels inside its margins.
+            pan.setBounds (r.removeFromTop (30 + readoutH).withSizeKeepingCentre (44, 30 + readoutH));
             r.removeFromTop (4);
             // Stacked rather than side by side, and the strip is taller by
             // the difference. A strip is 66 pixels wide and 56 after its
@@ -1395,10 +1508,12 @@ private:
             solo.setBounds (r.removeFromBottom (18));
             r.removeFromBottom (2);
             mute.setBounds (r.removeFromBottom (18));
-            r.removeFromBottom (14);                               // dB readout
-            meterArea = r.removeFromRight (12).reduced (1, 2);
-            r.removeFromRight (2);
-            fader.setBounds (r);
+            // The fader owns the readout row now, rather than `paint` drawing
+            // a figure into a row reserved for it, so the meter has to stop
+            // above that row: a meter run down the side of a text box reads as
+            // part of the box.
+            meterArea = r.withTrimmedBottom (readoutH).removeFromRight (12).reduced (1, 2);
+            fader.setBounds (r.withTrimmedRight (14));
         }
 
         void paint (juce::Graphics& g) override
@@ -1427,21 +1542,12 @@ private:
             g.drawText (fxCount > 0 ? juce::String (fxCount) + (fxCount == 1 ? " effect" : " effects") : juce::String ("no effects"),
                         getLocalBounds().reduced (4).withTop (23).withHeight (12), juce::Justification::centred);
 
-            const float v  = ctl.volume.load();
-            // Asked of the law directly rather than converted back from the
-            // gain, so the figure printed is the figure the scale is defined
-            // in and a rounding in the gain cannot move it.
-            //
-            // Silence is the gain being zero and nothing else, which is why
-            // this asks about the position rather than comparing the decibel
-            // figure against a threshold: the bottom of the travel is -90 dB
-            // and anything below that is the fader being closed.
-            const bool  silent = FaderLaw::positionToGain ((double) v) <= 0.0;
-            const float db     = (float) FaderLaw::positionToDb ((double) v);
-            g.setColour (Ahp::muted);
-            g.setFont (juce::FontOptions (10.0f));
-            g.drawText (silent ? juce::String ("-inf") : juce::String (db, 1),
-                        getLocalBounds().withTrimmedBottom (26).removeFromBottom (14), juce::Justification::centred);
+            // No figure is drawn here any more. The fader's own text box
+            // prints it, through `ControlText.h`, which is the whole point of
+            // the change: what was drawn here had its own `%.1f` and its own
+            // hand written `-inf`, so a fader a few hundredths under unity
+            // printed `-0.0` where the send beside it printed `0.0`, and the
+            // figure could be read and not set.
 
             // The outline Ardour draws on a strip that is quiet only because
             // something else is soloed, round the mute button, which is where
@@ -2010,7 +2116,9 @@ private:
         MixerComponent& owner;
         const int index;
         int fxCount = 0;
-        juce::Slider fader, pan, trim;
+        LevelSlider fader;
+        PanSlider   pan;
+        TrimSlider  trim;
         juce::TextButton mute, solo;
         juce::TextButton invertLeft, invertRight;
         juce::ComboBox   inputBox;
@@ -2615,7 +2723,12 @@ private:
     // and 76 before, which puts the whole +10 dB above unity into 8 pixels of a
     // control whose interval is 0.001. The grid below scrolls, so the height
     // costs nothing but the scroll.
-    static constexpr int stripW = 66, stripH = 315, gap = 6;
+    // 315 before the readouts, and taller by three of them: the pan and the
+    // trim each grew by one under the knob, and the fader's own readout row
+    // went from the 14 pixels `paint` drew a figure into to the 18 a JUCE text
+    // box needs for its font. The grid these sit in scrolls, so the cost is
+    // scrolling sooner rather than a control going missing.
+    static constexpr int stripW = 66, stripH = 315 + 2 * readoutH + 4, gap = 6;
 
     // The master column, which is wider than an insert's because the control
     // room sits under it and its buttons go in pairs.

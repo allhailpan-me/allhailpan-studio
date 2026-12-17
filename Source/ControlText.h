@@ -534,20 +534,18 @@ namespace ControlText
             s.pop_back();
         }
 
-        if (s.empty())
-            return std::nullopt;
-
-        // Space between a marker and its number, which is what "L 50" is.
-        std::size_t numberStart = 0;
-
-        while (numberStart < s.size() && (s[numberStart] == ' ' || s[numberStart] == '\t'))
-            ++numberStart;
-
-        s = s.substr (numberStart);
-
-        if (s.empty())
-            return std::nullopt;
-
+        // No guard on an empty string and no skipping of the space between a
+        // marker and its number, which is what "L 50" is. `strtod` skips
+        // leading whitespace itself, over a wider set of characters than a
+        // hand written loop here did, and it refuses an empty string by
+        // leaving its end pointer where it started, which is already checked
+        // below. The first version of this function had both, and the mutation
+        // run that followed it could not make either one matter. That is the
+        // fault `parseDb`'s own comment above records having shipped and had
+        // an audit find: a line that does nothing is a line somebody later
+        // trusts. The empty guard before `s.front()` is a different thing and
+        // is load bearing, because reading the front of an empty string is an
+        // out of bounds read rather than a wrong answer.
         if (s.find ('x') != std::string::npos)
             return std::nullopt;
 
