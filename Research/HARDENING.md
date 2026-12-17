@@ -43,9 +43,302 @@ touched here, because open pull requests are changing all of them.
 `Source/Fx/Unit.h` is still the only JUCE-free header in `Source` with no test,
 and seven nights have now recorded the same reason for leaving it alone.
 
-### What is left to do
+### The fault: every SMPTE timed MIDI file was read at the wrong frame rate
 
-Mutation testing, then whatever it finds.
+`Source/MidiFileIO.cpp` decoded the SMPTE form of a file's division word as
+
+```
+const int frameCode = (-timeFormat) >> 8;
+```
+
+The word's upper byte is the frame rate as a negative number in two's
+complement and the lower byte is ticks per frame. Negating the whole word
+borrows from the upper byte whenever the lower one is nonzero, and it is
+nonzero in every file that describes anything: a word with no ticks per frame
+is refused. So the frame code came out **one too low, in every file that has a
+frame rate**.
+
+Measured at the ticks per frame a file carries, over all four legal rates and
+all 255 nonzero resolutions, as the word is built rather than from a frame code
+somebody worked out:
+
+| in the file | read as | a part lands |
+|---|---|---|
+| 25 frames | 24 frames | 4.17 per cent late |
+| 30 frames | the 29.97 drop rate | 0.10 per cent out |
+| 29.97 drop | code 28, no match, the 30 frame default | 0.10 per cent out |
+| 24 frames, film | code 23, no match, the 30 frame default | **20 per cent short** |
+
+Twenty per cent is a four bar phrase finishing three bars and a beat in, which
+is not a drift but a different piece of music. Nothing errored, nothing looked
+wrong on screen, and the import is otherwise complete.
+
+Two things about the shape of it, which matter more than the fix.
+
+**An arithmetic shift of a negative number floors**, so `-(timeFormat >> 8)` is
+right by exactly the rounding the shipped spelling gets wrong, and it is what
+JUCE's own `convertTicksToSeconds` uses. The two differ by one in the only
+direction a frame code can be wrong. A reader checking the line against the
+specification sees a negation and a shift, both of which are called for, in an
+order that is not.
+
+**And it was in the one place nothing could reach.** The function sat in an
+anonymous namespace inside `MidiFileIO.cpp`, which carries JUCE, so no test in
+the repository could call it, and the one SMPTE check that existed hands
+`midiBeatsFromSmpteTicks` a seconds per tick the test worked out itself. That
+is the same post mortem CLAUDE.md already records twice: the figure was in the
+window, where nothing tests it.
+
+The decoding is now `midiSmpteSecondsPerTick` in `MidiTimebase.h`, which
+carries no JUCE, spelled `-(int) (signed char) ((divisionWord >> 8) & 0xff)` so
+that it is right for a sign extended short and for a raw sixteen bit word
+alike. Pointed at the old spelling the new test fails on the first word it
+tries.
+
+**A frame code the specification does not define is now refused** rather than
+defaulted to thirty frames, which is what turned the film rate from a four per
+cent error into a twenty per cent one. The caller has carried the message for
+that refusal all along: "its header gives an impossible frame rate". An
+auditor checked that this costs nothing: across all 32768 words with bit 15
+set, the old code produced a rate for 32640 and the new one for 1020, and every
+word that now errors has an upper byte the specification forbids and used to
+import at a guessed thirty frames. No file that imported with correct timing is
+refused now, because no file imported with correct timing.
+
+### The second fault, which the first night's own test introduced
+
+The tick cap was set against the wrong limit, and the test written to pin it
+pinned the wrong one too, which is worth recording as a pair.
+
+`kMidiMaxTick` was `1 << 30`, and the comment above it said the bound is the 32
+bit int JUCE narrows each timestamp to, `auto tick = roundToInt
+(mm.getTimeStamp())`. That int is not what binds. A delta between two events is
+a variable length quantity and the specification limits one to four bytes,
+0x0FFFFFFF, while JUCE's `writeVariableLengthInt` takes a `uint32` and emits as
+many bytes as the value needs. Measured by writing the bytes out:
+
+```
+ 268435455 -> 4 bytes [FF FF FF 7F]  a four byte reader gets 268435455
+ 268435456 -> 5 bytes [81 80 80 80 00]  a four byte reader gets 2097152
+1073741824 -> 5 bytes [84 80 80 80 00]  a four byte reader gets 8388608
+```
+
+So the old cap was four times the format's own limit and was blessing a file
+this studio cannot legally write: a note out past 0x0FFFFFFF ticks goes into
+the file in a form a conforming reader takes for a note 128 times too early.
+The first night's `testTheTickCapHoldsBothItsEnds` asked only whether the cap
+fits the int, which it did at four times the format's limit, so **a cap of
+2000000000 passed it**, which the auditor measured rather than argued.
+
+The cap is now `kMidiMaxDelta - 1`, the delta limit less the one tick a note's
+end can sit past it, and the test asks for that and keeps the int bound beside
+it as the weaker of the two. That leaves 279620 beats, 69905 bars of four,
+about 38 hours at 120 bpm and 11 and a half at 400, which is the format's
+ceiling rather than a choice. One pre-existing check used a tick of
+`(1 << 29) - 1`, which the writer cannot legally describe, and now uses the
+furthest tick that it can.
+
+### What was weaker than it looked: a check that could not fail
+
+`Tests/MidiTimebaseTest.cpp` had
+
+```
+check (midiTicksFromBeats (std::nan (""), kMidiExportPpq) == 0, ...);
+```
+
+and it passes with the header's `! std::isfinite (beats)` guard deleted.
+
+The literal is folded by the compiler, which picks zero for a conversion that
+is undefined. With the guard gone and a NaN arriving at runtime the function
+returns **-9223372036854775808** ticks. The sanitizers do not stand in for it
+either: GCC does not include `float-cast-overflow` in `-fsanitize=undefined`,
+which this file already recorded on 2026-12-16 against the identical conversion
+in `Fx/Unit.h`, and nothing connected that note to the live copy of the same
+pattern one header away.
+
+The value now arrives through a `volatile`. Two of the three runtime cases
+carry the guard, the NaN and the positive infinity; negative infinity passes
+either way because it floors to minus infinity and the `ticks <= 0.0` test
+catches it, and the comment says so rather than presenting all three as
+evidence. That correction came from the audit, which is the second time a night
+here has had to be told which of its own new checks were load bearing.
+
+### The other gaps that were closed
+
+- **The tempo field was not held to rounding.** Every tempo in the test's list
+  survives truncation, a microsecond out of sixty thousand being inside the
+  bound it allows, so `std::floor (x + 0.5)` was half unasked for. 174 bpm
+  tells them apart: 60000000/174 is 344827.586.
+- **Nor to three bytes, nor to a nonzero value.** Both clamps are guards
+  against a corrupt file rather than against the transport, which offers 20 to
+  400 bpm, and the field stops describing a tempo below about 3.58. Neither end
+  was reachable from the test's list of tempos. JUCE's `tempoMetaEvent` takes
+  the low three bytes of what it is given, so 16777216 would go into the file as
+  zero and read back as an infinite tempo, which is the "something else
+  entirely" the header's comment is about.
+- **The seven bit pitch clamp was unasked for in both directions**, on the way
+  in and on the way out.
+- **A velocity of zero read out of a file was not held to the quietest note.**
+- **The dropped note count was not asked to survive `midiNotesToTicks`**, which
+  is the only way it reaches anybody: `MidiFileIO` asks for it there and the
+  studio tells the user how many notes the file could not hold. Suppressing it
+  is a silent loss, which is the whole thing the count exists to prevent.
+- **The SMPTE guard's negative half was unpinned.** A tempo of zero gives
+  nothing through the arithmetic as well as through the guard, so it is the
+  negative half that makes the guard load bearing.
+
+### The exactness claim, asked of the project's own lists
+
+`MidiTimebase.h` said "every division this project can produce lands on a whole
+tick" and the test checked a list of note values written out beside it. The
+project's lists are the piano roll's snap menu and the meters it accepts, and
+asking those two found the claim is not quite true.
+
+The snaps are **display beats**, and `PianoRollComponent::snapValue` puts each
+through `Meter::snapQuartersAt`, which scales it by `4 / denominator`. So the
+grid the project produces is the product of the two, and checking the snaps and
+the bar lengths separately, which this night's first version did, is the 4/4
+case alone. Asked as the product, one pair of the forty eight is not a whole
+tick: the finest snap, a quarter of a step, in a meter counted in
+thirty-seconds, is **seven and a half ticks**, so a part drawn on that grid
+alternates eight and seven ticks apart on the way out.
+
+Half a tick is a quarter of a millisecond at 120 bpm. There is nothing audible
+in it and nothing worth changing to chase it; what was worth correcting is a
+sentence saying it could not happen. The pair is pinned by name, so a second one
+appearing is a failure rather than a figure going up. Found by the audit, not
+by this night.
+
+The snaps that do divide sit at worst **3.6e-12 of a tick** off the grid, which
+the run prints, against a third of a tick at a resolution that cannot hold
+thirds: eleven decimal orders of separation, so the measurement is able to tell
+the two apart. The threshold is 1e-6, six orders above anything measured.
+
+### Two claims corrected rather than made true
+
+- **"At any sane tempo thousands of hours"** of the tick cap. It was 155 hours
+  at 120 bpm and 47 at 400 under the old cap, and is 38 and 11 and a half under
+  the new one. Wrong by an order of magnitude and wrong in the direction that
+  makes a cap look safer than it is.
+- **The final sort in `midiResolveSamePitchOverlaps`** said it was putting the
+  notes "back into playing order, which is the order the events are written in".
+  Nothing downstream reads that order. `MidiFileIO`'s writer sorts its own
+  events by tick, releases first, then pitch, and the engine's scheduler scans
+  every note against its own window and hands them to a `MidiBuffer` that
+  inserts by timestamp. Two mutations of that sort survive the whole suite,
+  which is how it was found. The sort is kept, as a predictable answer from a
+  function whose first act is to sort by something else, and the comment says
+  that instead.
+
+An auditor pushed on the second of those and sharpened it: the only hazard an
+order could create is a note off and a note on of one pitch on one tick, and the
+engine does add both of a note's events inside one iteration, so pattern order
+decides that. It is still safe, and not quite for the reason given: the first
+sort is by pitch then ascending start, so within a pitch the order is identical
+with or without the final sort. "Both are order independent" is true of which
+events are emitted rather than of their order, and the conclusion holds.
+
+### Mutation testing
+
+All figures from the same harness, `Research/midi-timebase-mutations.py`, every
+mutant built exactly as `Tests/run.sh` builds (`-fsanitize=address,undefined
+-fno-sanitize-recover=undefined -D_GLIBCXX_ASSERTIONS -pthread`) and judged
+against all three tests that reach the header, `MidiTimebaseTest`,
+`QuantiseTest` and `NoteSelectionTest`.
+
+| | caught | of |
+|---|---|---|
+| `MidiTimebase.h` as it stood | 51 | 66 |
+| the same, with this night's checks | 61 | 67 |
+| with the frame rate decoding and its nine mutations | FINAL_FIRST | FINAL_SECOND |
+
+### The survivors, with a judgement on each
+
+Eight, and every one is recorded in the harness with its reason, so the harness
+fails if one of them starts being caught and a later night does not re-derive
+them. Three are claims about arithmetic rather than about reachability and
+`Tests/MidiTimebaseProbe.cpp` measures those rather than arguing them, including
+a check that the cap boundary is actually reached, because a probe that cannot
+reach its own case demonstrates nothing.
+
+- `ticks-ppq-guard-off-by-one`. **Genuine no-op, measured** over 400017 beats
+  and sixteen awkward ones: at a resolution of zero every beat multiplies to
+  nothing and the floor at zero returns 0, which is what the guard returns. The
+  infinite case never reaches it, the finite test being ahead of it.
+- `cap-off-by-one`. **Genuine no-op, measured** across the boundary: the two
+  spellings differ only when the rounded tick is exactly the cap, and there the
+  value returned is the cap either way.
+- `velocity-finite-guard-removed`. **Genuine no-op, measured**: `lround` of a
+  NaN gives the smallest long on this target and the clamp behind the guard
+  takes it to 1, which is what the guard returns. A check written around that
+  would be pinning the library rather than the header.
+- `sort-is-unstable`. **Genuine no-op.** Stability is observable only between
+  two notes equal in pitch, start and end, and of such a pair one is dropped as
+  a duplicate: the ticks that reach the file are identical whichever survives,
+  and between two notes identical in pitch, start and length there is no right
+  answer. An unstable sort is still deterministic for one input, so a project
+  exported twice still gives the same file.
+- `playing-order-not-restored` and `playing-order-ties-reversed`. **Genuine
+  no-ops**, for the reason in the corrected comment above.
+- `smpte-upper-byte-not-masked`. **Genuine no-op**, swept over every sixteen bit
+  word in both forms: a conversion to `signed char` already truncates to the low
+  eight bits, so the mask in front of it cannot change an answer. It is kept
+  because it says which byte is meant, on a line this project has got wrong
+  once already.
+- `smpte-seconds-per-tick-guard-removed`. **Genuine no-op.** Nothing can hand
+  that argument a value which is not a number: the only producer is
+  `midiSmpteSecondsPerTick`, which returns either 0.0 or one over the product of
+  two positive finite numbers. The header now says so beside the guard rather
+  than leaving the survivor looking unexamined.
+
+### For the owner to decide: a MIDI file export carries no groove
+
+Not a fault and not touched, and it is here because it is the question this
+night's subject raises and the one an auditor raised first.
+
+`MainComponent::pushArrangement` puts every note through `Groove::place` and
+every velocity through `Groove::shade` as it builds the snapshot, so playback
+and the audio bounce both carry the feel. `MidiFileIO::gather` builds the MIDI
+export straight from the stored notes with neither. With a swing dialled in,
+the bounce shuffles and the `.mid` is dead straight at the original velocities:
+at the default sixteenth base and a 0.6667 swing that is 80 ticks, 41.7 ms at
+120 bpm, on every offbeat.
+
+`MidiFileIO.h` records that as deliberate, and the argument is a real one:
+writing the swung timing into the file makes the feel permanent in a way that
+turning it off afterwards could not undo. The argument the other way is that a
+MIDI file handed to somebody else is the part as it sounds, and that the file is
+a copy, so permanence in it costs the project nothing. Other studios land on
+both sides of this and most expose it as a choice at export time.
+
+What was wrong was not the behaviour but three comments that read as though the
+two agree. The one in `MidiFileIO.cpp` is corrected here to say which half is
+shared. `MainComponent.cpp:1420` and `Groove.h` carry the other two and are left
+alone: `MainComponent.cpp` is being changed by open pull request #77, and
+`Groove.h`'s sentence is true of the audio export it is about.
+
+A choice at export time is a feature and belongs to whoever is adding those.
+
+### What is still outside any test's reach
+
+- **The engine's copy of the clip window.** `MidiTimebaseTest` transcribes
+  `MainComponent::pushArrangement` and nothing binds the two, so the engine
+  moving its window leaves the test pinning a stale copy. The window arithmetic
+  itself is shared through `midiClipPlaysNote`, so what can drift is the
+  transcription rather than the answer. Deduplicating it means editing
+  `MainComponent.cpp`, which #77 is changing.
+- **The piano roll's snap list and the meter's bounds**, transcribed into the
+  test for the same reason: both files carry JUCE.
+- **The engine plays a note at a position that is not a number and the export
+  refuses one.** Checked rather than assumed: `on` comes out NaN, `off` with
+  it, and the scheduler's `note.on >= a && note.on < b` is false for both, so
+  the note is silently never scheduled. Immaterial, and recorded so the next
+  reader does not re-derive it.
+
+### Verification
+
+`./Tests/run.sh` green on the branch, all 78 test programs. CI green on the
+`tests` job, `ubuntu-latest` and `windows-latest`.
 
 ## 2026-12-16: the control table every effect's patch will be saved through
 
