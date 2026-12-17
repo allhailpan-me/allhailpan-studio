@@ -222,7 +222,52 @@ MUTATIONS = [
      '    if (! std::isfinite (microseconds) || microseconds <= 0.0)\n        return 120.0;',
      '    if (! std::isfinite (microseconds) || microseconds < 0.0)\n        return 120.0;'),
 
-    # ---- SMPTE ----------------------------------------------------------
+    # ---- the SMPTE division word ------------------------------------------
+    ('smpte-negation-outside-the-shift',
+     'the frame rate as it shipped: one too low in every file that has a frame rate',
+     '    const int frameCode = -(int) (signed char) ((divisionWord >> 8) & 0xff);',
+     '    const int frameCode = (-divisionWord) >> 8;'),
+
+    ('smpte-unknown-code-defaults-to-thirty',
+     'a frame code the specification does not define is guessed at rather than refused',
+     '        default: return 0.0;\n    }',
+     '        default: framesPerSecond = 30.0; break;\n    }'),
+
+    ('smpte-drop-frame-is-twenty-nine',
+     'the drop frame rate is read as 29 frames a second rather than 30000/1001',
+     '        case 29: framesPerSecond = 30.0 * 1000.0 / 1001.0; break;',
+     '        case 29: framesPerSecond = 29.0; break;'),
+
+    ('smpte-drop-frame-divisor',
+     'the drop frame rate is 1000/1001 the wrong way round',
+     '        case 29: framesPerSecond = 30.0 * 1000.0 / 1001.0; break;',
+     '        case 29: framesPerSecond = 30.0 * 1001.0 / 1000.0; break;'),
+
+    ('smpte-upper-byte-read-unsigned',
+     'the frame rate byte is read as unsigned, so no file has a rate this studio recognises',
+     '    const int frameCode = -(int) (signed char) ((divisionWord >> 8) & 0xff);',
+     '    const int frameCode = -(int) (unsigned char) ((divisionWord >> 8) & 0xff);'),
+
+    ('smpte-upper-byte-not-masked',
+     'the frame rate byte is taken without masking the word down to it first',
+     '    const int frameCode = -(int) (signed char) ((divisionWord >> 8) & 0xff);',
+     '    const int frameCode = -(int) (signed char) (divisionWord >> 8);'),
+
+    ('smpte-ticks-per-frame-guard-removed',
+     'a word giving no ticks per frame divides by nothing rather than being refused',
+     '    if (perFrame <= 0)\n        return 0.0;\n\n    return 1.0 / (framesPerSecond * (double) perFrame);',
+     '    return 1.0 / (framesPerSecond * (double) perFrame);'),
+
+    ('smpte-ticks-per-frame-dropped',
+     'a tick is a whole frame however many ticks the file puts in one',
+     '    return 1.0 / (framesPerSecond * (double) perFrame);',
+     '    return 1.0 / framesPerSecond;'),
+
+    ('smpte-seconds-per-tick-inverted',
+     'ticks per second where seconds per tick was meant',
+     '    return 1.0 / (framesPerSecond * (double) perFrame);',
+     '    return framesPerSecond * (double) perFrame;'),
+
     ('smpte-tempo-inverted',
      'the SMPTE conversion divides by the tempo where it should multiply',
      '    return (double) ticks * secondsPerTick * bpm / 60.0;',
@@ -406,7 +451,44 @@ MUTATIONS = [
 # genuine no-op rather than a gap. The reason is kept with it so a later night
 # does not re-derive it, and the harness fails if one of them starts being
 # caught, which would mean the reason has gone stale.
-EXPECTED_SURVIVORS = {}
+EXPECTED_SURVIVORS = {
+    'ticks-ppq-guard-off-by-one':
+        'a resolution of zero multiplies every beat by nothing, so the floor at zero '
+        'below returns 0 for any beat anyway, which is what the guard returns. Measured '
+        'over a sweep of beats in Tests/MidiTimebaseProbe.cpp rather than argued. '
+        'The guard says the intent and the infinite case is caught by the finite test '
+        'ahead of it',
+
+    'cap-off-by-one':
+        'the two spellings differ only when the rounded tick is exactly the cap, and '
+        'there the value returned is the cap either way: `(long long) 1073741824.0` is '
+        '`kMidiMaxTick`. Measured, not argued',
+
+    'velocity-finite-guard-removed':
+        'the clamp behind it does the same job. `lround` of a NaN gives the smallest '
+        'long on this target, which clamps up to 1, which is what the guard returns. '
+        'Measured. The guard states the intent and buys nothing else, and a check '
+        'written around the clamp would be pinning the library rather than the header',
+
+    'sort-is-unstable':
+        'stability can only be observed between two notes equal in pitch, start and end, '
+        'and of such a pair one is dropped as a duplicate: the ticks that reach the file '
+        'are identical whichever survives, only the velocity of the survivor differs, and '
+        'between two notes identical in pitch, start and length there is no right answer. '
+        'An unstable sort is still deterministic for one input, so a project exported '
+        'twice still gives the same file',
+
+    'playing-order-not-restored':
+        'nothing downstream depends on this order, which is what the header used to claim '
+        'and no longer does. MidiFileIO sorts its own events by tick before writing them '
+        'and the engine scans every note against its own window, so both are order '
+        'independent. The sort earns its place as a predictable answer and not as a '
+        'requirement, and it is a no-op to break it',
+
+    'playing-order-ties-reversed':
+        'the same reason: the order of two notes on one tick is not read by anything. '
+        'The writer sorts releases first and then by pitch itself',
+}
 
 
 def run_one(index):
