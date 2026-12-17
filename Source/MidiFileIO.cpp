@@ -9,29 +9,17 @@ namespace MidiFileIO
 namespace
 {
     /** Seconds per tick for the SMPTE form of the header's division word,
-        where bit 15 is set: the upper byte is the negated frame rate and the
-        lower byte is ticks per frame. 29 means 30 frames dropped to
-        30000/1001, which is what every piece of video equipment means by it.
+        where bit 15 is set.
+
+        The decoding itself is `midiSmpteSecondsPerTick` in MidiTimebase.h,
+        which carries no JUCE, because the version that lived here read the
+        frame rate one too low in every file that had one and nothing in the
+        repository could reach it to say so. That header records what it was
+        and what it measured.
     */
     double smpteSecondsPerTick (short timeFormat)
     {
-        const int frameCode = (-timeFormat) >> 8;
-        const int perFrame  = timeFormat & 0xff;
-
-        double framesPerSecond = 30.0;
-        switch (frameCode)
-        {
-            case 24: framesPerSecond = 24.0; break;
-            case 25: framesPerSecond = 25.0; break;
-            case 29: framesPerSecond = 30.0 * 1000.0 / 1001.0; break;
-            case 30: framesPerSecond = 30.0; break;
-            default: break;
-        }
-
-        if (perFrame <= 0)
-            return 0.0;
-
-        return 1.0 / (framesPerSecond * (double) perFrame);
+        return midiSmpteSecondsPerTick ((int) timeFormat);
     }
 
     MidiNote toMidiNote (const TimebaseNote& n)

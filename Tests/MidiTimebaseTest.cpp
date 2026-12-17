@@ -563,6 +563,96 @@ static void testOffGridIsBoundedAndSettles()
 }
 
 // ---------------------------------------------------------------------------
+// The frame rate in the SMPTE form of the division word, which is the half of
+// this that was wrong.
+//
+// Every value here is built as a file holds it, by putting the negated frame
+// rate in the upper byte and the ticks per frame in the lower one, rather than
+// by handing the decoder a frame code it has already worked out. That is the
+// whole point: the fault was in getting the code out of the word, so a test
+// that starts from the code cannot see it.
+
+static void testSmpteFrameRates()
+{
+    struct Rate { int code; double fps; const char* name; };
+
+    // The four the specification defines, and nothing else is one.
+    const Rate rates[] =
+    {
+        { 24, 24.0,                      "24 frames, film" },
+        { 25, 25.0,                      "25 frames" },
+        { 29, 30.0 * 1000.0 / 1001.0,    "30 frames dropped to 29.97" },
+        { 30, 30.0,                      "30 frames" },
+    };
+
+    for (const auto& rate : rates)
+    {
+        // Every ticks per frame a byte can hold, because the fault was that
+        // the lower byte reached into the upper one: at one tick per frame it
+        // was wrong, and at zero, the one value where the old spelling happened
+        // to be right, the file is refused anyway.
+        for (int perFrame = 1; perFrame <= 255; ++perFrame)
+        {
+            const int word = (((-rate.code) & 0xff) << 8) | perFrame;
+            const double seconds = midiSmpteSecondsPerTick (word);
+            const double wanted  = 1.0 / (rate.fps * (double) perFrame);
+
+            if (std::abs (seconds - wanted) > 1.0e-15)
+            {
+                fail (std::string (rate.name) + " at " + str ((long long) perFrame)
+                      + " ticks per frame reads as " + str (1.0 / (seconds * (double) perFrame))
+                      + " frames a second, not " + str (rate.fps));
+                return;
+            }
+
+            // And the same word sign extended, which is how it arrives from
+            // JUCE's getTimeFormat.
+            check (midiSmpteSecondsPerTick ((int) (short) word) == seconds,
+                   std::string (rate.name) + " reads differently as a sign extended short");
+        }
+    }
+
+    // The millisecond timing the specification gives as its example, which is
+    // the case the old decoding got wrong by 4.17 per cent: 25 frames at 40
+    // ticks a frame is a tick of exactly a millisecond, and reading the rate
+    // as 24 made it 1/960 of a second instead.
+    check (std::abs (midiSmpteSecondsPerTick (0xE728) - 0.001) < 1.0e-15,
+           "25 frames at 40 ticks per frame is not a millisecond a tick");
+    check (midiSmpteSecondsPerTick (0xE728) != 1.0 / 960.0,
+           "25 frames at 40 ticks per frame is being read as 24 frames, which is the old fault");
+
+    // A frame code that is not one of the four is refused rather than guessed
+    // at. Thirty was the old default, and defaulting is what turned the film
+    // rate from a 4 per cent error into a 20 per cent one.
+    for (int code : { 0, 1, 23, 26, 28, 31, 50, 60, 100, 127 })
+    {
+        const int word = (((-code) & 0xff) << 8) | 40;
+        check (midiSmpteSecondsPerTick (word) == 0.0,
+               "a frame code of " + str ((long long) code)
+                   + " was given a rate rather than refused");
+    }
+
+    // Zero ticks per frame describes nothing and is refused at every rate.
+    for (const auto& rate : rates)
+        check (midiSmpteSecondsPerTick ((((-rate.code) & 0xff) << 8) | 0) == 0.0,
+               std::string (rate.name) + " with no ticks per frame was not refused");
+
+    // The whole way through, from the word in the header to a beat, at the
+    // rate a film is cut at: one second of 24 frame ticks at 120 bpm is two
+    // beats whatever the ticks per frame.
+    for (int perFrame : { 1, 4, 40, 100, 250 })
+    {
+        const int word = (((-24) & 0xff) << 8) | perFrame;
+        const double seconds = midiSmpteSecondsPerTick (word);
+        const long long ticksInASecond = (long long) 24 * perFrame;
+
+        check (std::abs (midiBeatsFromSmpteTicks (ticksInASecond, seconds, 120.0) - 2.0) < 1.0e-12,
+               "a second of film ticks at " + str ((long long) perFrame)
+                   + " per frame is not two beats at 120 bpm");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The SMPTE form of the division word, where a tick is a fraction of a second.
 
 static void testSmpte()
@@ -849,6 +939,7 @@ int main()
         { "a note shorter than a tick is still a note", testShortNotes },
         { "notes on the grid round trip exactly", testRoundTrip },
         { "off grid notes move less than half a tick, then settle", testOffGridIsBoundedAndSettles },
+        { "the SMPTE frame rate comes out of the division word", testSmpteFrameRates },
         { "the SMPTE timebase reads as beats", testSmpte },
         { "corrupt input cannot produce nonsense", testDegenerateInput },
         { "notes a file cannot hold are reported", testCollisionsAreReported },
