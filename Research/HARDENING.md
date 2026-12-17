@@ -250,7 +250,14 @@ against all three tests that reach the header, `MidiTimebaseTest`,
 |---|---|---|
 | `MidiTimebase.h` as it stood | 51 | 66 |
 | the same, with this night's checks | 61 | 67 |
-| with the frame rate decoding and its nine mutations | FINAL_FIRST | FINAL_SECOND |
+| the whole of it, after the two fixes and the audit's corrections | 72 | 80 |
+
+The harness exits zero on the tree as committed: every one of the eight
+survivors is in its `EXPECTED_SURVIVORS` with a reason, and it fails if one of
+them starts being caught, which would mean the reason has gone stale. It was
+red on the tree this night first pushed, on a survivor that had not been
+judged, and the auditor was right to say that a tool the next night runs first
+had better not be.
 
 ### The survivors, with a judgement on each
 
@@ -337,7 +344,7 @@ A choice at export time is a feature and belongs to whoever is adding those.
 
 ### Verification
 
-`./Tests/run.sh` green on the branch, all 78 test programs. CI green on the
+`./Tests/run.sh` green on the branch, all 66 test programs. CI green on the
 `tests` job, `ubuntu-latest` and `windows-latest`.
 
 ## 2026-12-16: the control table every effect's patch will be saved through
