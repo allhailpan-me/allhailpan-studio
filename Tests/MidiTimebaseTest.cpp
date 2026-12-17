@@ -19,6 +19,7 @@
 #include "MidiTimebase.h"
 
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <set>
 #include <string>
@@ -73,9 +74,12 @@ static void testTickBeatIdentity()
     }
 
     // And far out in the arrangement, where the error grows with the value.
+    // The last of these is the furthest tick the file format can hold, which
+    // is what the cap is set from: it used to be (1 << 29) - 1, a tick the
+    // writer cannot legally describe and which the cap now refuses.
     for (int ppq : ppqs)
     {
-        for (long long tick : { 1LL << 20, 1LL << 24, (1LL << 29) - 1 })
+        for (long long tick : { 1LL << 20, 1LL << 24, kMidiMaxTick - 1 })
         {
             const double beats = midiBeatsFromTicks (tick, ppq);
             check (midiTicksFromBeats (beats, ppq) == tick,
@@ -115,6 +119,199 @@ static void testProjectDivisionsAreExact()
         check (std::abs (ticks - std::floor (ticks + 0.5)) < 1.0e-9,
                "note value " + str (v) + " beats is " + str (ticks) + " ticks, not a whole number");
     }
+
+    // The piano roll's own snap menu, which is the list the claim is really
+    // about and which the list above is not. Transcribed from
+    // PianoRollComponent.cpp, because that file carries JUCE and this test
+    // cannot include it; nothing binds the two, which is recorded in
+    // Research/HARDENING.md as what is still outside any test's reach.
+    //
+    // Asked as how far the position sits from a whole tick, which is what
+    // "lands on a whole tick" means and what exact equality cannot express: a
+    // third of a beat is not a number a double holds, so 5/3 beats is already
+    // a bit away from five thirds before the conversion sees it and cannot
+    // come back bit for bit. What distinguishes a division the resolution
+    // holds from one it does not is the size of that gap. Measured it is
+    // 3.6e-12 of a tick, which the run prints below so that the figure in this
+    // comment cannot drift away from it; at a resolution that cannot hold
+    // thirds it is a third of a tick, eleven decimal orders larger. The
+    // threshold below is 1e-6, which sits six orders above anything this has
+    // measured and five below the thing it exists to catch. An earlier version
+    // of this comment said "a few millionths" and "five decimal orders", which
+    // were a guess sitting two lines above the measurement that contradicted
+    // it.
+    const double snaps[] = { 1.0, 0.5, 1.0 / 3.0, 0.25, 0.125, 1.0 / 12.0, 0.0625, 1.0 / 24.0 };
+
+    double worst = 0.0;
+
+    for (double snap : snaps)
+    {
+        for (int i = 0; i <= 96; ++i)
+        {
+            const double beat  = (double) i * snap;
+            const double ticks = beat * (double) kMidiExportPpq;
+            const double off   = std::abs (ticks - std::floor (ticks + 0.5));
+
+            worst = std::max (worst, off);
+
+            if (off > 1.0e-6)
+            {
+                fail ("snap " + str (snap) + " beats, step " + str ((long long) i) + ", is "
+                      + str (ticks) + " ticks, which is " + str (off) + " of a tick off the grid");
+                return;
+            }
+
+            // And the position still has to survive the file to within far
+            // less than a tick, which is the consequence that matters.
+            const long long tick = midiTicksFromBeats (beat, kMidiExportPpq);
+            const double back = midiBeatsFromTicks (tick, kMidiExportPpq);
+
+            if (std::abs (back - beat) > 1.0e-9)
+            {
+                fail ("snap " + str (snap) + " beats, step " + str ((long long) i) + ", moved "
+                      + str (std::abs (back - beat)) + " beats through the file");
+                return;
+            }
+        }
+    }
+
+    std::printf ("    the piano roll's snaps sit at worst %.3g of a tick off the grid\n", worst);
+
+    // Those snaps as the roll actually computes them, which is not as they are
+    // written above.
+    //
+    // They are display beats, and `PianoRollComponent::snapValue` puts each
+    // through `Meter::snapQuartersAt`, which scales it by 4 / denominator. So
+    // the grid the project can produce is the product, and checking the two
+    // factors separately, which the block above does, is the 4/4 case alone.
+    //
+    // Asked as the product, one pair of the forty eight is not a whole tick,
+    // and it is pinned here rather than smoothed over: the finest snap in the
+    // finest meter is seven and a half ticks, so notes drawn on that grid
+    // alternate eight and seven ticks apart on the way out. Half a tick is a
+    // quarter of a millisecond at 120 bpm, which is nothing to hear; what it
+    // is not is "every division this project can produce lands on a whole
+    // tick", and MidiTimebase.h now says so instead of claiming otherwise.
+    {
+        int notWhole = 0;
+
+        for (int denominator : { 1, 2, 4, 8, 16, 32 })
+        {
+            for (double snap : snaps)
+            {
+                const double quarters = snap * 4.0 / (double) denominator;
+                const double ticks    = quarters * (double) kMidiExportPpq;
+                const double off      = std::abs (ticks - std::floor (ticks + 0.5));
+
+                if (off > 1.0e-6)
+                {
+                    ++notWhole;
+
+                    // The one that is expected, named exactly, so that a
+                    // second one appearing is a failure rather than a number
+                    // going up.
+                    const bool known = denominator == 32 && std::abs (snap - 0.0625) < 1.0e-12;
+
+                    check (known, "a snap of " + str (snap) + " display beats in a x/"
+                                      + str ((long long) denominator) + " meter is " + str (ticks)
+                                      + " ticks, which is a division off the grid that nothing "
+                                        "had recorded");
+                    check (std::abs (off - 0.5) < 1.0e-9,
+                           "the known off grid snap is " + str (off)
+                               + " of a tick out rather than half of one");
+                }
+            }
+        }
+
+        check (notWhole == 1, "the number of snap and meter pairs that are not a whole tick is "
+                                  + str ((long long) notWhole) + " rather than the one on record");
+    }
+
+    // And a bar of every time signature the project accepts, because "Bar" is
+    // one of those snap settings and its length is the meter's. Denominators
+    // are the powers of two from a whole note to a thirty-second and
+    // numerators run to 99, which is Meter.h's `isDenominatorAllowed` and its
+    // numerator bounds. A bar is numerator * 4 / denominator beats.
+    for (int denominator : { 1, 2, 4, 8, 16, 32 })
+    {
+        for (int numerator = 1; numerator <= 99; ++numerator)
+        {
+            // A bar's length is exact in binary, the denominator being a
+            // power of two, so this half is asked for as exactness.
+            const double bar = (double) numerator * 4.0 / (double) denominator;
+            const long long tick = midiTicksFromBeats (bar, kMidiExportPpq);
+
+            if (midiBeatsFromTicks (tick, kMidiExportPpq) != bar)
+            {
+                fail ("a bar of " + str ((long long) numerator) + "/" + str ((long long) denominator)
+                      + " is " + str (bar) + " beats, which does not survive the file");
+                return;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The cap on a tick, which is the one constant in the header with a
+// requirement behind it rather than a preference, and which nothing stated.
+//
+// Both ends of it matter and they pull against each other, so a figure that
+// satisfies one is not evidence of anything. Halving it passed every check
+// here before this was written, and so did doubling it.
+
+static void testTheTickCapHoldsBothItsEnds()
+{
+    // The top, and the bound that binds is the format's rather than the
+    // machine's. A delta between two events is a variable length quantity and
+    // the specification limits one to four bytes, 0x0FFFFFFF. JUCE's
+    // writeVariableLengthInt takes a uint32 and emits as many bytes as the
+    // value needs, so a tick past that goes into the file as five bytes, which
+    // is not a quantity the format has: tick 268435456 is written as
+    // 81 80 80 80 00 and read back by a conforming reader as 2097152.
+    //
+    // This is the check the first version of this test did not make. It asked
+    // whether the cap fit a 32 bit int, which it did at four times the
+    // format's limit, so a cap of 2000000000 passed.
+    check (kMidiMaxTick + 1 <= kMidiMaxDelta,
+           "a tick at the cap is a delta the file format cannot describe");
+    check (kMidiMaxDelta == 0x0FFFFFFF,
+           "the format's delta limit is not the four byte quantity the specification gives");
+
+    // And the machine's bound as well, which is the weaker of the two and is
+    // kept because it is the one JUCE's own narrowing imposes.
+    check ((long long) kMidiMaxTick < (long long) std::numeric_limits<int>::max(),
+           "the tick cap does not fit the 32 bit int the writer narrows to");
+
+    // And a note's end may sit one tick past the cap, because the floor that
+    // keeps a note sounding is applied after both of its ends have been
+    // capped. That one tick is part of the requirement rather than an
+    // oversight, so it is asked for here rather than assumed.
+    TimebaseNote beyond;
+    beyond.start  = 1.0e30;
+    beyond.length = 1.0;
+    const auto capped = midiNoteToTicks (beyond, kMidiExportPpq);
+
+    check (capped.endTick == kMidiMaxTick + 1,
+           "a note past the cap did not end one tick past it: " + str (capped.endTick));
+    check (capped.endTick <= kMidiMaxDelta,
+           "a note at the cap ends on a tick the file format cannot describe");
+
+    // The bottom. The cap is the format's ceiling rather than a choice, so
+    // what is asked here is only that it has been set from the format and not
+    // from something far smaller: a quarter of it would still be hours of
+    // music and would still be wrong.
+    const double hoursAtTheFastestTempo =
+        (double) kMidiMaxTick / (double) kMidiExportPpq / 400.0 / 60.0;
+
+    std::printf ("    the tick cap is %lld ticks, %.0f beats, %.1f hours at 400 bpm\n",
+                 (long long) kMidiMaxTick,
+                 (double) kMidiMaxTick / (double) kMidiExportPpq, hoursAtTheFastestTempo);
+
+    check (kMidiMaxTick == kMidiMaxDelta - 1,
+           "the tick cap is not the furthest tick the format can describe");
+    check (hoursAtTheFastestTempo >= 8.0,
+           "the tick cap holds only " + str (hoursAtTheFastestTempo)
+               + " hours at 400 bpm, which is a limit somebody could reach");
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +348,37 @@ static void testTempo()
     check (midiMicrosecondsPerQuarterNote (128.0) == 468750, "128 bpm is not 468750 microseconds");
     check (midiBpmFromMicrosecondsPerQuarterNote (468750.0) == 128.0, "468750 microseconds is not 128 bpm");
     check (midiMicrosecondsPerQuarterNote (120.0) == 500000, "120 bpm is not 500000 microseconds");
+
+    // Rounded to nearest rather than truncated, which 174 bpm tells apart:
+    // 60000000/174 is 344827.586, so truncation writes 344827 and rounding
+    // writes 344828. Every tempo in the loop above survives truncation,
+    // because a microsecond out of sixty thousand is inside the bound it
+    // allows, so without this the half is unasked for.
+    check (midiMicrosecondsPerQuarterNote (174.0) == 344828,
+           "174 bpm is not rounded to the nearest microsecond");
+    check (midiMicrosecondsPerQuarterNote (87.0) == 689655,
+           "87 bpm is not rounded to the nearest microsecond");
+
+    // Both clamps, which are guards against a corrupt file rather than against
+    // the transport: it offers 20 to 400 bpm, and the field stops describing a
+    // tempo at all below about 3.58. What is written has to stay inside three
+    // bytes, because JUCE's tempoMetaEvent takes the low three of whatever it
+    // is given, so 16777216 would go into the file as zero and read back as an
+    // infinite tempo, which is the "something else entirely" the header's
+    // comment is about.
+    for (double tooSlow : { 3.5, 1.0, 0.5, 1.0e-6 })
+        check (midiMicrosecondsPerQuarterNote (tooSlow) <= 16777215,
+               "a tempo of " + str (tooSlow) + " bpm wrote "
+                   + str ((long long) midiMicrosecondsPerQuarterNote (tooSlow))
+                   + " microseconds, which does not fit in three bytes");
+
+    // And the other end, where the quarter note is shorter than a microsecond.
+    // Zero in that field is the same fault read the other way round.
+    for (double tooFast : { 1.0e7, 6.0e7, 1.0e9, 1.0e30 })
+        check (midiMicrosecondsPerQuarterNote (tooFast) >= 1,
+               "a tempo of " + str (tooFast) + " bpm wrote "
+                   + str ((long long) midiMicrosecondsPerQuarterNote (tooFast))
+                   + " microseconds, which reads back as no tempo at all");
 
     // Nonsense must not write a value that reads back as a plausible tempo.
     check (midiMicrosecondsPerQuarterNote (0.0) == 500000, "a zero tempo should fall back to 120 bpm");
@@ -192,6 +420,31 @@ static void testVelocity()
     for (int b = 1; b <= 127; ++b)
         check (midiVelocityToByte (midiVelocityFromByte (b)) == b,
                "velocity byte " + str ((long long) b) + " is not a fixed point");
+
+    // The floor on the way in as well as on the way out, and this one is a
+    // guard against the unreachable too.
+    //
+    // A note on of velocity zero is a note off, and the import filters on
+    // `isNoteOn()`, whose default argument is `returnTrueForVelocity0 =
+    // false`, so the message whose velocity is read is never one of those.
+    // Nothing else in Source calls `midiVelocityFromByte`. So byte 0 cannot
+    // arrive today, and -9 and 9999 cannot arrive twice over, a MIDI data byte
+    // being seven bits.
+    //
+    // They are checked anyway because the clamp is the only thing standing
+    // between a byte and a velocity, and if one ever did arrive, reading it as
+    // silence would put an inaudible note in the piano roll with nothing to
+    // say why it cannot be heard. What is not claimed, and what an earlier
+    // version of this comment did claim, is that a damaged file can produce
+    // one through this path.
+    check (midiVelocityFromByte (0) > 0.0f,
+           "a velocity zero in a file reads as silence rather than as the quietest note");
+    check (midiVelocityFromByte (0) == midiVelocityFromByte (1),
+           "a velocity zero in a file does not read as the quietest note a file can hold");
+    check (midiVelocityFromByte (-9) == midiVelocityFromByte (1),
+           "a negative velocity in a file does not clamp up to the quietest note");
+    check (midiVelocityFromByte (9999) == midiVelocityFromByte (127),
+           "a velocity above the range does not clamp down to the loudest note");
 
     check (midiVelocityToByte (0.0f) == 1, "a silent velocity must not be written as a note off");
     check (midiVelocityToByte (-1.0f) == 1, "a negative velocity must clamp up to 1");
@@ -400,6 +653,96 @@ static void testOffGridIsBoundedAndSettles()
 }
 
 // ---------------------------------------------------------------------------
+// The frame rate in the SMPTE form of the division word, which is the half of
+// this that was wrong.
+//
+// Every value here is built as a file holds it, by putting the negated frame
+// rate in the upper byte and the ticks per frame in the lower one, rather than
+// by handing the decoder a frame code it has already worked out. That is the
+// whole point: the fault was in getting the code out of the word, so a test
+// that starts from the code cannot see it.
+
+static void testSmpteFrameRates()
+{
+    struct Rate { int code; double fps; const char* name; };
+
+    // The four the specification defines, and nothing else is one.
+    const Rate rates[] =
+    {
+        { 24, 24.0,                      "24 frames, film" },
+        { 25, 25.0,                      "25 frames" },
+        { 29, 30.0 * 1000.0 / 1001.0,    "30 frames dropped to 29.97" },
+        { 30, 30.0,                      "30 frames" },
+    };
+
+    for (const auto& rate : rates)
+    {
+        // Every ticks per frame a byte can hold, because the fault was that
+        // the lower byte reached into the upper one: at one tick per frame it
+        // was wrong, and at zero, the one value where the old spelling happened
+        // to be right, the file is refused anyway.
+        for (int perFrame = 1; perFrame <= 255; ++perFrame)
+        {
+            const int word = (((-rate.code) & 0xff) << 8) | perFrame;
+            const double seconds = midiSmpteSecondsPerTick (word);
+            const double wanted  = 1.0 / (rate.fps * (double) perFrame);
+
+            if (std::abs (seconds - wanted) > 1.0e-15)
+            {
+                fail (std::string (rate.name) + " at " + str ((long long) perFrame)
+                      + " ticks per frame reads as " + str (1.0 / (seconds * (double) perFrame))
+                      + " frames a second, not " + str (rate.fps));
+                return;
+            }
+
+            // And the same word sign extended, which is how it arrives from
+            // JUCE's getTimeFormat.
+            check (midiSmpteSecondsPerTick ((int) (short) word) == seconds,
+                   std::string (rate.name) + " reads differently as a sign extended short");
+        }
+    }
+
+    // The millisecond timing the specification gives as its example, which is
+    // the case the old decoding got wrong by 4.17 per cent: 25 frames at 40
+    // ticks a frame is a tick of exactly a millisecond, and reading the rate
+    // as 24 made it 1/960 of a second instead.
+    check (std::abs (midiSmpteSecondsPerTick (0xE728) - 0.001) < 1.0e-15,
+           "25 frames at 40 ticks per frame is not a millisecond a tick");
+    check (midiSmpteSecondsPerTick (0xE728) != 1.0 / 960.0,
+           "25 frames at 40 ticks per frame is being read as 24 frames, which is the old fault");
+
+    // A frame code that is not one of the four is refused rather than guessed
+    // at. Thirty was the old default, and defaulting is what turned the film
+    // rate from a 4 per cent error into a 20 per cent one.
+    for (int code : { 0, 1, 23, 26, 28, 31, 50, 60, 100, 127 })
+    {
+        const int word = (((-code) & 0xff) << 8) | 40;
+        check (midiSmpteSecondsPerTick (word) == 0.0,
+               "a frame code of " + str ((long long) code)
+                   + " was given a rate rather than refused");
+    }
+
+    // Zero ticks per frame describes nothing and is refused at every rate.
+    for (const auto& rate : rates)
+        check (midiSmpteSecondsPerTick ((((-rate.code) & 0xff) << 8) | 0) == 0.0,
+               std::string (rate.name) + " with no ticks per frame was not refused");
+
+    // The whole way through, from the word in the header to a beat, at the
+    // rate a film is cut at: one second of 24 frame ticks at 120 bpm is two
+    // beats whatever the ticks per frame.
+    for (int perFrame : { 1, 4, 40, 100, 250 })
+    {
+        const int word = (((-24) & 0xff) << 8) | perFrame;
+        const double seconds = midiSmpteSecondsPerTick (word);
+        const long long ticksInASecond = (long long) 24 * perFrame;
+
+        check (std::abs (midiBeatsFromSmpteTicks (ticksInASecond, seconds, 120.0) - 2.0) < 1.0e-12,
+               "a second of film ticks at " + str ((long long) perFrame)
+                   + " per frame is not two beats at 120 bpm");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The SMPTE form of the division word, where a tick is a fraction of a second.
 
 static void testSmpte()
@@ -414,6 +757,17 @@ static void testSmpte()
            "tick zero is not beat zero");
     check (midiBeatsFromSmpteTicks (1000, secondsPerTick, 0.0) == 0.0,
            "a zero tempo should not produce a position");
+
+    // A tempo of zero gives nothing through the arithmetic as well as through
+    // the guard, so it is the negative half that makes the guard load bearing.
+    // A negative tempo cannot be read out of a file today, because the tempo
+    // event's microseconds go through midiBpmFromMicrosecondsPerQuarterNote
+    // and that only returns positives, but a note at a negative beat is the
+    // kind of thing the rest of this header refuses rather than passes on.
+    check (midiBeatsFromSmpteTicks (1000, secondsPerTick, -120.0) == 0.0,
+           "a negative tempo produced a position");
+    check (midiBeatsFromSmpteTicks (1000, secondsPerTick, std::nan ("")) == 0.0,
+           "a tempo that is not a number produced a position");
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +780,73 @@ static void testDegenerateInput()
     check (midiBeatsFromTicks (960, 0) == 0.0, "a zero resolution did not read as beat zero");
     check (midiTicksFromBeats (std::nan (""), kMidiExportPpq) == 0, "a beat that is not a number did not clamp");
     check (midiTicksFromBeats (1.0e30, kMidiExportPpq) == kMidiMaxTick, "an absurd beat did not clamp to the cap");
+
+    // The same values again, arriving at runtime, and the volatile is the
+    // whole point of these four lines.
+    //
+    // The literal above is folded by the compiler, which picks zero for a
+    // conversion that is undefined, so the check it makes passes whether the
+    // guard in the header is there or not: deleting `! std::isfinite (beats)`
+    // left every test in this repository passing. The sanitizers cannot stand
+    // in for it either, because GCC does not include float-cast-overflow in
+    // -fsanitize=undefined, which this project has already recorded against
+    // the identical conversion in Fx/Unit.h. Measured with the guard removed
+    // and a NaN that reaches the conversion at runtime: -9223372036854775808
+    // ticks, which is a note before the beginning of time rather than at the
+    // start of the file.
+    //
+    // An infinity refuses rather than clamping to the cap, and that is
+    // deliberate: a beat of 1e30 is a position somebody could have reached by
+    // dragging, an infinite one is a damaged file.
+    //
+    // Two of the three carry the guard and the third does not, which is worth
+    // saying rather than leaving the reader to count. With the guard gone the
+    // NaN and the positive infinity both fail; negative infinity still passes,
+    // because it floors to minus infinity and the `ticks <= 0.0` test below
+    // catches it on the way past. It is kept for the symmetry and not as
+    // evidence.
+    volatile double runtime = std::nan ("");
+    check (midiTicksFromBeats (runtime, kMidiExportPpq) == 0,
+           "a beat that is not a number did not clamp when it arrived at runtime");
+
+    runtime = std::numeric_limits<double>::infinity();
+    check (midiTicksFromBeats (runtime, kMidiExportPpq) == 0,
+           "an infinite beat did not clamp when it arrived at runtime");
+
+    runtime = -std::numeric_limits<double>::infinity();
+    check (midiTicksFromBeats (runtime, kMidiExportPpq) == 0,
+           "a beat at negative infinity did not clamp when it arrived at runtime");
+
+    // Seven bits each way, and the reason is worse than a file that will not
+    // open. `juce::MidiMessage::noteOn` is `noteNumber & 127` behind a
+    // `jassert`, and an assertion is nothing in a release build, so a pitch of
+    // 128 reaching the writer is written as pitch 0: a wrong note, in tune
+    // with nothing, in a file that reads back perfectly. An earlier version of
+    // this comment said the file would stop being readable at that event,
+    // which would at least have been visible.
+    //
+    // Nothing can reach it from a file, a MIDI data byte being seven bits, and
+    // `Project.h` is where a damaged one would have to come from. These four
+    // checks pin a clamp against the unreachable rather than against anything
+    // seen, which is the honest description of them.
+    TimebaseNote tooHigh;
+    tooHigh.note = 200;
+    check (midiNoteToTicks (tooHigh, kMidiExportPpq).note == 127,
+           "a pitch above the range was not clamped on the way out");
+
+    TimebaseNote tooLow;
+    tooLow.note = -5;
+    check (midiNoteToTicks (tooLow, kMidiExportPpq).note == 0,
+           "a pitch below the range was not clamped on the way out");
+
+    TickNote fromFile;
+    fromFile.note = 200;
+    check (midiNoteFromTicks (fromFile, kMidiExportPpq).note == 127,
+           "a pitch above the range was not clamped on the way in");
+
+    fromFile.note = -5;
+    check (midiNoteFromTicks (fromFile, kMidiExportPpq).note == 0,
+           "a pitch below the range was not clamped on the way in");
 
     TickNote backwards;
     backwards.startTick = 100;
@@ -466,6 +887,24 @@ static void testCollisionsAreReported()
     for (const auto& n : notes)
         if (n.note == 62)
             check (n.endTick == 480, "a note of a different pitch was trimmed");
+
+    // And the count has to survive the pattern conversion, which is the only
+    // way it reaches anybody: MidiFileIO asks midiNotesToTicks for it and the
+    // studio tells the user how many notes the file could not hold. A zero
+    // there is a silent loss, which is the whole thing this count exists to
+    // prevent.
+    std::vector<TimebaseNote> sharingATick;
+    sharingATick.push_back ({ 1.0, 1.0,  60, 0.8f });
+    sharingATick.push_back ({ 1.0, 0.5,  60, 0.5f });   // same pitch, same beat
+    sharingATick.push_back ({ 1.0, 1.0,  67, 0.8f });   // a different pitch is fine
+
+    int reported = -1;
+    const auto written = midiNotesToTicks (sharingATick, kMidiExportPpq, &reported);
+
+    check (reported == 1, "the pattern conversion reported " + str ((long long) reported)
+                              + " notes lost where one was");
+    check (written.size() == 2, "the pattern conversion kept "
+                                    + str ((long long) written.size()) + " notes of three");
 }
 
 // ---------------------------------------------------------------------------
@@ -600,11 +1039,13 @@ int main()
     {
         { "a tick taken to beats and back is the same tick", testTickBeatIdentity },
         { "every division this studio produces is a whole tick", testProjectDivisionsAreExact },
+        { "the tick cap holds both of its ends", testTheTickCapHoldsBothItsEnds },
         { "tempo survives the three byte field", testTempo },
         { "velocity matches what the engine plays", testVelocity },
         { "a note shorter than a tick is still a note", testShortNotes },
         { "notes on the grid round trip exactly", testRoundTrip },
         { "off grid notes move less than half a tick, then settle", testOffGridIsBoundedAndSettles },
+        { "the SMPTE frame rate comes out of the division word", testSmpteFrameRates },
         { "the SMPTE timebase reads as beats", testSmpte },
         { "corrupt input cannot produce nonsense", testDegenerateInput },
         { "notes a file cannot hold are reported", testCollisionsAreReported },

@@ -9,29 +9,17 @@ namespace MidiFileIO
 namespace
 {
     /** Seconds per tick for the SMPTE form of the header's division word,
-        where bit 15 is set: the upper byte is the negated frame rate and the
-        lower byte is ticks per frame. 29 means 30 frames dropped to
-        30000/1001, which is what every piece of video equipment means by it.
+        where bit 15 is set.
+
+        The decoding itself is `midiSmpteSecondsPerTick` in MidiTimebase.h,
+        which carries no JUCE, because the version that lived here read the
+        frame rate one too low in every file that had one and nothing in the
+        repository could reach it to say so. That header records what it was
+        and what it measured.
     */
     double smpteSecondsPerTick (short timeFormat)
     {
-        const int frameCode = (-timeFormat) >> 8;
-        const int perFrame  = timeFormat & 0xff;
-
-        double framesPerSecond = 30.0;
-        switch (frameCode)
-        {
-            case 24: framesPerSecond = 24.0; break;
-            case 25: framesPerSecond = 25.0; break;
-            case 29: framesPerSecond = 30.0 * 1000.0 / 1001.0; break;
-            case 30: framesPerSecond = 30.0; break;
-            default: break;
-        }
-
-        if (perFrame <= 0)
-            return 0.0;
-
-        return 1.0 / (framesPerSecond * (double) perFrame);
+        return midiSmpteSecondsPerTick ((int) timeFormat);
     }
 
     MidiNote toMidiNote (const TimebaseNote& n)
@@ -535,10 +523,22 @@ std::vector<ExportTrack> gather (const Project& project, bool onlySelected)
 
         const int channel = juce::jlimit (0, kNumChannels - 1, clip.channel);
 
-        // Exactly how the engine reads a clip: the pattern is anchored so that
-        // its own beat `offset` falls on the clip's start, and only what the
-        // clip's length actually plays is taken. Anything else would export a
-        // part that does not match the one that was heard.
+        // The window is exactly how the engine reads a clip: the pattern is
+        // anchored so that its own beat `offset` falls on the clip's start,
+        // and only what the clip's length actually plays is taken. The
+        // arithmetic is shared rather than written twice, in MidiTimebase.h,
+        // and a test holds the two to the same answer.
+        //
+        // The window is, and the timing inside it is not, which this comment
+        // used to say the other way round. The engine puts every note through
+        // `groove.place` and every velocity through `groove.shade` in this same
+        // loop, and a MIDI file is written from the stored notes with neither.
+        // That is the deliberate choice MidiFileIO.h records, so a feel can be
+        // turned off after the fact, and the cost of it is real: with a swing
+        // dialled in, the audio bounce shuffles and the .mid is straight. It
+        // is the owner's call rather than a fault, and Research/HARDENING.md
+        // carries it as a question for him rather than as a thing to fix
+        // quietly.
         const MidiClipWindow window { clip.start, clip.offset, clip.length };
 
         for (const auto& n : clip.pattern->notes)

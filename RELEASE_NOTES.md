@@ -2,6 +2,30 @@ Your meters hold the loudest level they saw on a line across the bar, and a red 
 
 ## Since v0.13.0
 
+**A MIDI file that carries film or video timing now imports at the right
+speed.**
+
+Most MIDI files count in beats and were always read correctly. A few count in
+frames instead, which is what you get from a video tool or something that came
+off tape, and every one of those this studio has ever opened was read at the
+wrong frame rate. A file cut at 24 frames a second came in twenty per cent
+short, so a four bar phrase finished three bars and a beat in; 25 frames came
+in 4.2 per cent late. Nothing about it looked wrong on screen, which is why it
+sat there for as long as it did.
+
+It was one pair of brackets in the part that reads the frame rate out of the
+file's header, and it is fixed. If a file's header gives a frame rate that is
+not one of the four the MIDI standard defines, the studio now says so and
+declines the file rather than guessing at thirty frames, which is what turned
+the film rate from a small error into a large one.
+
+One limit moved with it. The furthest out a note can sit in an exported file is
+now about 279,000 beats, which is 38 hours of music at 120 bpm, down from four
+times that. The old figure was past what a MIDI file can actually describe, so
+a note out beyond the new one would have been written in a form other programs
+read as a completely different position. Nothing you could reach by dragging
+goes anywhere near either number.
+
 **Your sends have a proper level control at last: it reads in decibels, you can
 type a figure into it, and it goes above unity.**
 
