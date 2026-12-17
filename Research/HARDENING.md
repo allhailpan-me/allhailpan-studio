@@ -7,6 +7,46 @@ Newest first.
 
 ---
 
+## 2026-12-17: the timebase a part leaves this studio through
+
+### What is being looked at
+
+`Source/MidiTimebase.h`, 286 lines, and `Tests/MidiTimebaseTest.cpp`, 631
+lines, which covers it. Two other tests reach it as well, because `Quantise.h`
+and `NoteSelection.h` both include it: `QuantiseTest` and `NoteSelectionTest`.
+Every mutation below is judged against all three.
+
+Picked for three reasons.
+
+No night has audited it: it appears nowhere in this log and there is no
+mutation script for it in `Research/`. It is the only arithmetic header in
+`Source` of which both of those are true and which no open pull request is
+changing.
+
+It is the one place in the studio where the arithmetic crosses a file format
+boundary, so its faults are read by somebody else's software. A part exported
+a hair off the grid is the fault class CLAUDE.md names as least able to
+announce itself, and the header's own comment says so in its first paragraph:
+nobody notices until the file is opened in another studio next to a drum loop.
+
+And it carries a set of measured claims that nothing obviously reproduces:
+that every division this project can produce lands on a whole tick at 960,
+that running the overlap resolver twice changes nothing, and that the clip
+window here answers exactly what the engine answers.
+
+Nothing in `Source/LoudnessMeter.h`, `Source/TruePeak.h`, `Source/Project.h`,
+`Source/Punch.h`, `Source/Meter.h`, `Source/SongLength.h`,
+`Source/NoteSelection.h`, `Source/LatencyGraph.h`, `Source/Spectrogram.h`,
+`Source/Fx/BellMatch.h`, `Source/Envelope.h`, `Source/Fx/Svf.h`,
+`Source/ControlText.h`, `Source/SendLevel.h` or `Source/MixerComponent.h` is
+touched here, because open pull requests are changing all of them.
+`Source/Fx/Unit.h` is still the only JUCE-free header in `Source` with no test,
+and seven nights have now recorded the same reason for leaving it alone.
+
+### What is left to do
+
+Mutation testing, then whatever it finds.
+
 ## 2026-12-16: the control table every effect's patch will be saved through
 
 ### What is being looked at
