@@ -465,6 +465,180 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-17: reading a pan, and typing a figure into a fader
+
+### What was looked at
+
+Nine pull requests are open, all of them the hardening lane's, and between them
+they hold `Project.h`, `MainComponent.cpp`, `PlaylistComponent.cpp`,
+`PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`, `LatencyGraph.h`,
+`Envelope.h`, `Punch.h`, `NoteSelection.h`, `TruePeak.h`, `LoudnessMeter.h`,
+`Spectrogram.h`, `Fx/Svf.h` and `Fx/BellMatch.h`. Same constraint as the last
+three nights: `Project.h` held rules out stored state, `MainComponent.cpp` held
+rules out a menu item or a dialog, and `Source/Fx` not being clear rules out the
+compressor for the third night.
+
+| Candidate | Verdict |
+|---|---|
+| **Typing an exact figure into the fader, the pan and the trim, and being able to read a pan at all** | **Chosen.** Named as the next night in this corner by the 12-16 entry and by `SendLevel.h` itself, which says the fader's `-0.0` "is left for the night that gives the fader, the pan and the trim a typed readout of their own". |
+| A compressor | **Rejected on the lane rule for the third night, and still the biggest single gap in the studio.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66. |
+| Loudness normalisation on export | **Deferred, ninth night, on the same file hold.** Still the export dialog in `MainComponent.cpp`. |
+| Export of the loop range | **Deferred, second night, on the same hold.** The range is chosen in the export dialog. |
+| More than two sends per insert | **Deferred on the file hold.** `kNumSends` reaches the project file and the undo capture. |
+| A per strip delay to time align two microphones | **Deferred, ninth night.** Still `LatencyGraph.h`, still held by #72. |
+| A per send panner | **Deferred, third night.** A send's state is `Project.h`. |
+
+### What was chosen, and why
+
+**Three of the four controls on a mixer strip cannot be read and none of them
+can be typed into.** The fader, the pan and the trim are all built with
+`NoTextBox`, which the send stopped being last night.
+
+- **The pan knob shows nothing at all.** Not a figure anywhere, not even in its
+  tooltip, which names the mode and the law and not the position. So there is
+  no way to tell where a strip is panned except by looking at the angle of a 30
+  pixel knob, no way to match two strips, and no way to write a position down.
+- **The fader prints a figure and will not take one.** It is drawn in `paint`
+  with `juce::String (db, 1)`, which has no negative zero guard, so a fader a
+  few hundredths under unity prints `-0.0` where the send next to it prints
+  `0.0`. `SendLevel.h` cites a consistency this mixer does not have, and says
+  so itself, because an audit caught it claiming otherwise.
+- **The trim prints its figure in its tooltip only**, with its own `%.1f` and
+  its own " dB", which is a third printer in one mixer.
+
+The thing that stops somebody mixing is the first. The other two are the same
+fault the send had: a level that cannot be set to a figure cannot be matched
+against another strip.
+
+### What the research found, and where the references disagree
+
+`dsp-researcher` read the Ardour source at tag 9.11, with every cited file
+verified byte identical between HEAD and the tag, plus the vendors' own
+manuals. The useful finding is that **the references do not agree about pan
+text on any axis**, and the disagreement is the thing worth recording.
+
+| Reference | Hard left | Centre | Half left | Form |
+|---|---|---|---|---|
+| **Ardour** (source) | `L100R0` | `L50R50` | `L75R25` | two numbers summing to 100, side in letters |
+| **Pro Tools** (Avid help) | `<100` | not sourced | not sourced | one unsigned number, side in an outward chevron |
+| **Reaper** (typed input only) | not sourced | not sourced | not sourced | one unsigned number, trailing letter: `25R` |
+| **Steinberg** (Dorico) | `-100` | `0` | `-50` | one signed number, no letter |
+| **Logic** | not sourced | `0` | not sourced | centre is 0, nothing else sourced |
+
+**The sharp end is what a bare unsigned number means, and there is no agreement
+at all.** `50` is 50 per cent right under Steinberg, 50 per cent left in
+Ardour's own "Left" spin box, and 50 per cent right in Ardour's stereo
+"Position" box, which is one program disagreeing with itself. A field that
+guesses puts a track on the wrong side of a mix with nothing on screen to say
+so.
+
+**Three findings are citable absences, which are stronger than gaps:**
+
+- **No reference prints a different pan text for a balance control than for a
+  panner.** Ardour ships a separate panner per source type and
+  `Pannerbalance::value_as_string` (`libs/panners/stereobalance/panner_balance.cc:274`)
+  is byte for byte identical to `Panner1in2out::value_as_string`
+  (`libs/panners/1in2out/panner_1in2out.cc:341`), comment included, and
+  `PannerUI` builds the same `MonoPanner` widget for both
+  (`gtk2_ardour/panner_ui.cc:278`). It distinguishes the law and the name, not
+  the readout. This studio has the same distinction in `PanLaw.h`, so the
+  formatter deliberately takes no mode.
+- **No reference prints a leading `+` on any readout.** Ardour prints none in
+  either of its two printers.
+- **Ardour has no single field typed entry for pan at all.** `string_as_value`
+  matches no branch for `PanAzimuthAutomation` and falls through to
+  `legal = false` (`libs/ardour/ardour/value_as_string.h:172`), and its only
+  caller does nothing when that is false. Its pan entry is two linked spin
+  boxes in a dialog off a context menu (`gtk2_ardour/mono_panner_editor.cc:45`).
+
+So **there is no readable reference implementation of a single field pan text**,
+and copying Ardour's pair form into one box with a parser Ardour does not have
+would look sourced and would not be. Ardour's own comment gives explicit leave
+to depart: "Dedicated panner GUIs can do their own version of this if they need
+something less compact."
+
+**What was confirmed for the fader**, with corrected line numbers for the
+citations `SendLevel.h` already carries: `-inf` at `gtk2_ardour/gain_meter.cc:578`
+and `"%.1f"` at `:580`, in `GainMeterBase::show_gain`, and it is the channel
+fader rather than only a send, because `MixerStrip` owns one `GainMeter` and
+points it at `_route->gain_control()` at `gtk2_ardour/mixer_strip.cc:1717` and
+at a send at `:1695`. One widget, both jobs, which is now checked rather than
+inferred. Two corrections went into `SendLevel.h` with this change: the clamp at
+`:542` is an upper clamp only, and Ardour tests `-inf` on the slider position
+rather than on the gain, which makes this studio's choice a departure rather
+than a match.
+
+**And for the trim, the mapping differs from the fader's and the text does
+not.** `TrimAutomation` takes a plain linear in decibels mapping
+(`libs/ardour/parameter_descriptor.cc:441`) where `GainAutomation` takes the
+fader taper (`:439`), which this project already cites, but `value_as_string.h:57`
+puts gain, send level and trim in **one** branch printing `"%.2f dB"`, and
+`string_as_value` parses all three through one `sscanf`. Ardour's trim shows no
+number except on hover, as "Trim: -3.00 dB"
+(`gtk2_ardour/mixer_strip.cc:306`, `libs/widgets/ardour_ctrl_base.cc:332`).
+Studio One, read from Fender's current manual for the renamed product, is the
+only sourced trim range anywhere: "-24.0 dB to +24.0 dB in increments of
+0.1 dB".
+
+**What could not be sourced, recorded so a later night does not pick it up from
+this file as though it were a citation:** what Pro Tools shows at pan centre
+(the `<0>` that circulates is in nothing Avid hosts); Logic's pan range, where
+the famous plus or minus 64 is in nothing Apple publishes; Reaper's, Cubase's
+and FL Studio's pan display formats; and any vendor printing `-oo`, an empty
+field at the bottom of a fader, or a leading `+`. Cockos's own host refused
+every request from this sandbox, so the Reaper quotes come from a copy of
+Cockos's user guide v5.70d on a university host, and no PreSonus hosted Studio
+One manual could be found.
+
+### What is being built
+
+`Source/ControlText.h`, with no JUCE in it: the one printer and the one parser
+this mixer prints and reads every level with, plus the pan convention.
+`SendLevel.h` delegates to it rather than keeping a second copy, so last
+night's `SendLevelTest.cpp` becomes a test of the shared code and the two
+cannot drift apart.
+
+**The pan convention chosen, and the two parts of it that are this studio's
+choice rather than a citation:**
+
+- **Display `C`, `L<n>`, `R<n>`**, with `n` the integer per cent off centre.
+  One number rather than Ardour's two, because the second carries no
+  information when they always sum to 100 and the field is forty pixels wide,
+  which is the constraint `SendLevel.h` already cites for dropping " dB". The
+  `L` and `R` are the best sourced part: they carry the side in Ardour's
+  compact string, in its tooltip, on its widget faces and in Reaper's
+  documented `25R`.
+- **`C` at centre is not sourced from any vendor.** No reference prints it.
+  It is chosen because `L0` and `R0` would be two spellings of one position,
+  which is the round trip break `SendLevel.h` documents for `-0.0`. The
+  sourced alternative is `0`, which Logic and Steinberg both label centre.
+- **A bare unsigned number reads as the right**, following Steinberg's
+  documented `-100 to 100`, which is the only convention any vendor documents
+  for a bare number and the only one that makes `0` mean centre. This is the
+  one place where a convention is being chosen over a conflict rather than a
+  consensus reported, so the header names the conflict.
+- **Entry accepts every form the references document**: `L50`, `50L`, `R50`,
+  `50R`, `-50`, `+50`, `50`, `<50`, `50>`, `C`, `0`, with an optional `%`, and
+  clamps out of range rather than refusing, the way Ardour's gain entry does.
+  Ardour's pair form `L50R50` is **refused**, written down here because it is a
+  trap rather than an oversight: it begins with `L50`, so a parser that ignored
+  a tail would read hard centre as half left.
+
+**The trim prints a signed figure**, `+6.0`, `0.0`, `-6.0`, to one decimal.
+The sign is not sourced and is named as a choice: Ardour prints none, and
+Studio One's manual writes `+24.0 dB` about a range rather than about a
+readout. The argument for it is `SendLevel.h`'s own reason for declining one
+read the other way round, that "the shape of what somebody is reading is a
+fader scale rather than an offset", and a trim is an offset, symmetric about
+zero, which Ardour itself draws with `ArcToZero`. One decimal rather than
+Ardour's two, because there is no sense in one mixer printing a level two ways.
+
+### What is left to do
+
+Build the header and the test, wire the three controls, mutation test, audit.
+
+---
+
 ## 2026-12-16: what a send's level means, which was a linear amplitude on a linear slider
 
 ### What was looked at
