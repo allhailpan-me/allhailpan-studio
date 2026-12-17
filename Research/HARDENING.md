@@ -344,8 +344,12 @@ A choice at export time is a feature and belongs to whoever is adding those.
 
 ### Verification
 
-`./Tests/run.sh` green on the branch, all 66 test programs. CI green on the
-`tests` job, `ubuntu-latest` and `windows-latest`.
+`./Tests/run.sh` green on the branch, all 66 test programs, re-run from a clean
+tree after the audit's corrections rather than trusted from the run that was
+going while they were being written. CI green on the branch on the `tests` job,
+`ubuntu-latest` and `windows-latest`, and green again on `main` after the
+squash merge on the same three. macOS was still queued at both points, which is
+the usual state of that runner here.
 
 ## 2026-12-16: the control table every effect's patch will be saved through
 
