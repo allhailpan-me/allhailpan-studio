@@ -36,9 +36,24 @@ static constexpr int kMidiExportPpq = 960;
 
 /** Ticks are written into the file as a delta from the previous event, and the
     writer narrows the running total to a 32 bit int, so the whole arrangement
-    has to stay inside that. This cap is a little over a million beats, which
-    at any sane tempo is thousands of hours, and keeps the arithmetic below
-    from ever being the thing that overflows. */
+    has to stay inside that. Read rather than remembered: JUCE 9.0.3's
+    `MidiFile::writeTrack` does `auto tick = roundToInt (mm.getTimeStamp())`
+    and writes the delta between two of those as a variable length unsigned.
+
+    This cap is a little over a million beats, which is about 155 hours at 120
+    bpm and 47 at 400, the fastest the transport offers, so it is not a limit
+    anybody reaches. A note's end can sit one tick past it, because the floor
+    that keeps a note sounding is applied after both of its ends have been
+    capped, and that tick is inside the int as well.
+
+    Both ends of that are a requirement rather than a preference, and
+    `MidiTimebaseTest` asks for them: halving this figure and doubling it both
+    passed every other check in the file.
+
+    The figure here used to say "thousands of hours at any sane tempo", which
+    was wrong by an order of magnitude and wrong in the direction that makes a
+    cap look safer than it is. A present, plausible number in the argument
+    rather than in the signal, which is the shape this project keeps meeting. */
 static constexpr long long kMidiMaxTick = 1LL << 30;
 
 /** A note as this project holds it: beats, and velocity as a fraction. */
@@ -208,7 +223,16 @@ inline int midiResolveSamePitchOverlaps (std::vector<TickNote>& notes)
         kept.push_back (n);
     }
 
-    // Back into playing order, which is the order the events are written in.
+    // Back into playing order, so that a caller gets the notes in the order
+    // they sound rather than grouped by pitch.
+    //
+    // Not because anything downstream needs it, which is what this comment
+    // used to say, and it was checked rather than reasoned when two mutations
+    // of this sort survived the whole suite. `MidiFileIO`'s writer sorts its
+    // own events by tick before handing them over, and the engine's scheduler
+    // scans every note and tests its own window, so both are order
+    // independent. The sort earns its place as a predictable answer from a
+    // function whose first act is to sort by something else.
     std::stable_sort (kept.begin(), kept.end(), [] (const TickNote& a, const TickNote& b)
     {
         if (a.startTick != b.startTick) return a.startTick < b.startTick;

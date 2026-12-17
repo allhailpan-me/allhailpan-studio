@@ -109,6 +109,11 @@ MUTATIONS = [
      'static constexpr long long kMidiMaxTick = 1LL << 30;',
      'static constexpr long long kMidiMaxTick = 1LL << 29;'),
 
+    ('cap-value-doubled',
+     'the tick cap is past what the 32 bit int the writer narrows to can hold',
+     'static constexpr long long kMidiMaxTick = 1LL << 30;',
+     'static constexpr long long kMidiMaxTick = 1LL << 31;'),
+
     ('export-ppq-is-480',
      'the studio writes half the resolution it claims, so a triplet no longer divides',
      'static constexpr int kMidiExportPpq = 960;',
