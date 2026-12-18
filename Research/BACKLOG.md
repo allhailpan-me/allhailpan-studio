@@ -1,5 +1,125 @@
 # Research backlog
 
+## Standing question: answered on 2026-12-18 by cutting v0.14.0, as three deferrals running said it had to be
+
+**v0.14.0 is going out.** The last tag is **v0.13.0**, cut on 2026-12-11, and
+`main` has reached **twenty one** commits past it over **seven days**, counted
+with `git rev-list --count v0.13.0..HEAD` rather than from what this session
+remembered merging, which is the discipline the 12-08 entry added. That is the
+longest span since v0.8.0, and the entry above this one is the third deferral
+of it.
+
+**Five of the twenty one are things the owner would notice**, and three of them
+are the mixer:
+
+- `fad9101`, moving and reordering an effect in a rack.
+- `b3c1dc2`, noticing a plugin that changes its own latency.
+- `ca8996a`, a send's level in decibels on the fader's law.
+- `97ce943`, every SMPTE timed MIDI file read at the wrong frame rate.
+- `7aff1d1`, a readout on the fader, the pan and the trim that can be read and
+  typed into, where the pan had no figure anywhere at all.
+
+The rest are five hardening pull requests and prose.
+
+**The condition is met by the letter, not by an argument about it.** The entry
+above narrowed it to "a run on `main` at `360f7cc` or later green on all four
+jobs, read off the run". Run **50275569542**, on `main` at **`360f7cc`**, is
+green on `tests`, `windows-latest`, `ubuntu-latest` and `macos-latest`, the
+macOS job finishing at 11:59:52Z. The named commit itself, not an ancestor of
+it and not a branch with the same tree.
+
+**What was verified rather than assumed, before anything was dispatched.**
+
+Two independent green runs cover tonight's content. Run **50275526836** on
+`main` at `7aff1d1` is green on all four, finishing macOS at 11:21Z, and run
+**50271607028** on the branch that became it is green on all four, finishing
+macOS at 10:42:12Z. That branch commit, `2fafe40b`, has tree `a7ed0bd1`, which
+is byte for byte the tree of `7aff1d1` on `main`: the squash merge changed
+nothing, and it can be checked with `git rev-parse 7aff1d1^{tree}` rather than
+believed.
+
+From `7aff1d1` to the tree that ships, the only files that differ are
+`RELEASE_NOTES.md` and this one. Neither is compiled by a platform build and
+neither is read by `Tests/run.sh`, which compiles `Tests/*Test.cpp` against
+`Source` and nothing else. So the green runs above are green runs on the
+shipping code exactly. The release run builds the shipping tree itself and is
+the check that this stays true.
+
+The sanitized suite was also run locally on the shipping tree, **67 of 67**
+programs, against the 63 the 12-11 release ran.
+
+**The third deferral was written seven minutes too early, and that is the thing
+worth keeping from tonight.** The entry above was committed at 10:35:16Z saying
+macOS was in progress after about forty minutes with no green run anywhere
+containing tonight's content. The branch's macOS job went green at 10:42:12Z,
+seven minutes later, and `main`'s own at 11:21Z. Nothing about the evidence
+changed except that somebody waited for it. Three deferrals in a row each had a
+good local reason and the aggregate was a week without shipping a fix that
+silently mangles every film timed MIDI file the studio opens. The macOS build
+step takes 26 to 31 minutes and that is not a fault to triage, it is a number
+to plan a session around: a run started on `main` is worth about forty five
+minutes end to end, and the honest move is to wait for it rather than to record
+that it had not reported.
+
+**Two faults were found in the notes and fixed in `e5c1496` before dispatching,
+neither of them in the code.**
+
+The summary paragraph at the top of `RELEASE_NOTES.md` still led with v0.13.0's
+meters, so none of the five changes above appeared anywhere in the first thing a
+reader meets. It leads with them now.
+
+And the release body is truncated, which the 12-11 verification found and
+measured. GitHub caps a release body at 125,000 characters and `body_path`
+points at the whole of `RELEASE_NOTES.md`, which was 135,311 characters at
+v0.13.0 and is **148,755** now, so **23,755 characters** are cut from the end
+of the published page. What the cut reached was `## Downloads`,
+`## Before you run it` and `## Known limitations`: the three sections a new
+reader most needs, sitting at the bottom of a newest first file, so they were
+the first casualties of the cap every time and would be at every release from
+here. They are above the version history now, where no future truncation can
+reach them, which is the part the 12-11 entry named as worth doing whichever
+way the larger decision goes. The cut now lands inside `## Since v0.5.0` and
+takes old history only.
+
+**The larger decision is still the owner's and is not made here.** Either
+`RELEASE_NOTES.md` stops being the body and everything older than the last few
+versions moves into a history file the body links to, or `body_path` points at
+a generated extract of the newest sections. Whichever way it goes, the check
+that catches it is a comparison of the file's length against the published
+body's, and nothing in CI does it: it has now shipped three releases running
+because every verification checked that the body was the notes rather than
+measuring how much of them arrived.
+
+**The tag points at the commit carrying this entry**, which is `main`'s head
+when the build is dispatched, and the entry goes in first because a dispatch
+with no record of why would leave the next run guessing. It carries `[skip ci]`
+for the reason the 12-11 entry gives: it touches one markdown file, the code at
+this tree is green on two runs already, and the release run is about to build it
+a third time. A dispatch is never skipped by a commit message, so the release
+itself is unaffected.
+
+**Knowingly shipping with these**, named here and, where the owner would meet
+them, in the notes:
+
+- **Moving an effect is not an undo step and automation curves are.** So a
+  Ctrl+Z straight after a move takes a curve's aim back while the effects stay
+  put, and a curve can land on the wrong effect. The notes say so plainly. The
+  fix is changing how a project remembers which effect a curve is aimed at.
+- **A bare unsigned figure typed into a pan reads as half right**, which is
+  Steinberg's documented reading, while Ardour reads the same string as dead
+  centre. The notes tell anybody coming from there to put a letter or a sign on
+  it. Refusing a bare figure outright is the other defensible answer and is an
+  open option in this file.
+- **The release body is cut at 125,000 characters**, as above. Everything this
+  release is about is intact, because the file is newest first and the cut is at
+  the oldest end, which is the only reason this is a defect to fix rather than a
+  release to hold.
+- The three metering figures from v0.13.0 are still fixed rather than settable,
+  and no metering position still reads the point an instrument take is recorded
+  from.
+
+---
+
 ## Standing question: deferred on 2026-12-18, for the third time, with the evidence and the condition restated
 
 **v0.14.0 is overdue and is still not cut.** The last tag is **v0.13.0**, cut on
