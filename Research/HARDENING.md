@@ -46,10 +46,185 @@ Nothing in `Source/LoudnessMeter.h`, `Source/TruePeak.h`, `Source/Project.h`,
 `Source/PlaylistComponent.cpp` is touched here, because open pull requests are
 changing all of them.
 
-### Status
+### The fault: the voice was told its folder was four times cleaner than it is
 
-In progress. This note was committed before the measurement so that the
-suspicion is on the record ahead of the result, whichever way it goes.
+`foldsCleanlyBelow` scaled its fit by whatever rate the folder had been told,
+and the two entry points are told different quantities.
+
+```
+return (rate / 48000.0) * 10500.0 / (1.6 + drive);
+```
+
+`prepare` is handed a device rate and oversamples to four times it internally.
+`prepareAtRate` is handed the oversampled rate directly, because a caller that
+oversamples itself has already done the multiplying. So one `rate` meant 48 kHz
+with a fold running at 192, and the other meant 192 with a fold running at 192,
+and the same constant was referenced to both.
+
+`Synth/Voice.h` uses the second, so a voice reported four times the clean range
+of a standalone folder producing **bit identical samples**. That is not a
+figure of speech. Measured over four base rates, seven drives and four
+symmetries, the two paths' outputs differ by exactly 0.0, and their claims
+differed by 300 per cent.
+
+Measured against where the strays really cross -70 dB, by the new
+`Tests/WaveFolderProbe.cpp`:
+
+| drive | the note where it really crosses | what the voice claimed | over by |
+|---|---|---|---|
+| 1 | 4780 Hz | 16154 Hz | 3.4x |
+| 2 | 3416 Hz | 11667 Hz | 3.4x |
+| 4 | 2658 Hz | 7500 Hz | 2.8x |
+| 8 | 1260 Hz | 4375 Hz | 3.5x |
+| 16 | 725 Hz | 2386 Hz | 3.3x |
+
+Optimistic at every drive, which is the direction the header says in as many
+words that it deliberately avoided: "the constant here is pulled down from the
+fit so the figure is a little pessimistic at every drive rather than a little
+optimistic at some."
+
+Three things about the shape of it, which are worth more than the fix.
+
+**Nothing could hear it.** Every sample the folder produced was right, on both
+paths. The only thing that was wrong was the advice about which notes are safe,
+and a figure that nothing clamps to and no screen yet shows cannot be caught by
+playing it. It is the project's own recurring fault class: a number that is
+present, plausible and wrong.
+
+**Two comments and a test all agreed with it.** `prepareAtRate`'s comment said
+"a folder told 48 kHz while running at 192 would report a quarter of the range
+it really has". `Voice.h`'s said the voice's figure "is four times what the same
+folder would report at the base rate, because the folder inside this voice
+really is running at four times". And `VoiceTest::theFoldsCleanlyFigureKnowsTheRate`
+asserted exactly that factor of four and passed. All three are reasoning
+correctly about the rate the fold is evaluated at. The constant was fitted
+against the base rate. Nothing in the file connected those two facts, and the
+test could not: it compares the voice against
+`prepareAtRate (48000)`, which really is a quarter of the range, so it was true
+before the fix and is true after it. It pinned the factor without ever pinning
+what the factor was between.
+
+**The published table was the only thing that could have settled it, and
+nothing reproduced it.** There was no `WaveFolderProbe.cpp`. The table said "at
+a 48 kHz sample rate" and did not say that the fold therefore ran at 192, and
+did not say the input was full scale, which matters: measured at 0.8 of full
+scale the same table reads about a quarter higher at the top of the drive range.
+Both are written down now.
+
+### The fix
+
+Both entry points store the rate the fold is evaluated at, and the fit is
+referenced to 192 kHz, which is where it was measured. The `process` path is
+unchanged to the bit, including its scaling with the device rate; the voice path
+falls by four.
+
+`Tests/WaveFolderTest.cpp` gains `theTwoEntryPointsAreTheSameFolder`: bit
+identical output over four rates, seven drives and four symmetries, and
+therefore the same claim. Against the arithmetic that shipped it reports a 300
+per cent difference. The alias measurement now runs on the voice's wiring too,
+which catches the same fault at a drive of eight and, as its comment records,
+**not** at two or four: a sine that high driven that gently folds to a second or
+third harmonic and no more, and the rest lands above Nyquist and is filtered
+away, so there is almost nothing left for a stray to be measured against. An
+alias floor read at the top of the keyboard is a weak measurement, which is why
+the agreement property is there as well.
+
+### Mutation testing: 38 tried, 27 caught by the test as it stood
+
+`Research/wavefolder-mutations.py`, run against both `WaveFolderTest` and
+`VoiceTest`, compiled with the sanitizers exactly as `Tests/run.sh` has them.
+
+The eleven survivors were not eleven holes but four, and each was something
+nothing had ever asked the folder to prove.
+
+**The second order form was never checked against the integral it claims to
+compute.** Four mutations walked through: the first order midpoint in place of
+the second order fallback, the two fallbacks written as copies of each other,
+the ill conditioned threshold widened from 1e-5 to 1e-1 so the fallback fires on
+ordinary audio, and the history shifted before it was read. CLAUDE.md already
+records this exact check as having killed six breakages on its own in
+`Fx/Saturator.h` next door, "including both of the fallbacks that only fire on
+nearly steady signals, where no other check is looking". This folder's fallbacks
+were in precisely that position and no check was looking. The form is now
+compared by Simpson's rule against both halves of its triangular window, over
+ordinary steps, over steps below the threshold, and over each fallback
+separately, which is the only thing that tells two copies apart. It measures
+9.28e-12 and 5.28e-12 against a bound of 1e-9, and reports 1.87e-06 across the
+handover without asserting on it: the cancellation there is the reason the
+fallbacks exist, and a tight bound would be asserting that double precision is
+better than it is.
+
+**Nothing checked that a reset forgets.** Two mutations. The history holds the
+last two samples and the integrals at them, so a folder that keeps them folds
+its first sample after a reset against whatever was playing before: in the voice
+that is a click at every note. Both entry points are now run against a fresh
+folder on the same signal and must match to the bit.
+
+**Both knob clamps were removable without any test noticing.** Three mutations.
+The check that feeds wild values asks only that the output stays bounded and
+finite, and a fold does that by construction however it is driven, so it
+asserted the one thing a missing clamp cannot break. The clamps are now read
+through something that moves with them: the clean range figure for the drive, a
+steady input's own fold for the symmetry. The drive's floor earned a line of its
+own, because the figure divides by 1.6 plus the drive, so a drive of about minus
+1.6 is a division by zero and anything past it is a negative frequency.
+
+**The folder's reported delay was never measured.** Two mutations. `VoiceTest`
+measures the voice's latency, which comes from the voice's own oversampler, so
+`WaveFolder::latencySamples` was untested. It is measured now as the slope of
+its phase, at a drive small enough that the fold is linear to a part in ten
+thousand, at three rates and three frequencies: it claims 75.25, 44.25 and 18.25
+samples and has them to eleven decimal places.
+
+**38 of 38 caught after the four were written.** No genuine no-ops: every
+survivor was a gap.
+
+### A second finding, measured and deliberately not fixed
+
+**The symmetry control leaves a large DC offset, and the saturator beside it
+deliberately does not.** `WaveFolder::foldSample` puts the offset on the signal,
+`x = input * drive + symmetry`. `Fx/Saturator.h` puts its bias on the curve,
+`g(u) = f(u + bias) - f(bias)`, and its comment gives the reason in terms that
+apply word for word here: "A DC offset into a filter wastes its headroom and
+into a gate it is a thump at every note." `Synth/Voice.h` puts the folder
+**before** the gate on purpose.
+
+Measured at a drive of three with silence going in: 0.3827 at a symmetry of
+0.25, -0.5225 at -0.35, 0.7071 at a half. The first two are not hypothetical,
+they are what two shipped presets set.
+
+Not fixed, because subtracting the constant would change the sound of presets
+somebody may already have used, and that is a decision about the instrument
+rather than a hardening fix. It would change no harmonic, since DC is not one.
+`Research/BACKLOG.md` carries it with the argument on both sides and what would
+decide it, and the header now says the difference from the saturator is an open
+question so that the next reader of both does not take it for a mistake in one
+of them. Deliberately given no test: pinning the present number would turn an
+open question into a settled one.
+
+### Also corrected
+
+A comment in `foldSample` put the antialiasing's delay at "a sixteenth of a
+sample of the real one" where the code computes a quarter, which is what it is.
+
+### What was checked and found sound
+
+The second order form itself, derived from the triangular window rather than
+read off the paper, and both fallbacks, which are second order accurate rather
+than merely finite: the limit of the first term as the step vanishes is
+f(x1)/2 + f'(x1)d/6, and `0.5 * foldOnce ((x + 2 x1) / 3)` matches that to
+O(d squared) rather than only to O(d). Both closed form antiderivatives. The fit
+behind `foldsCleanlyBelow`, which is pessimistic against the measurement at all
+eight published drives. The "95 to 105 dB down" claim, which reproduces as -94.6
+to -98.9 dB at nine tenths of the claimed range over drives from 1 to 64, and
+the window's own floor is about -92 dB so those readings are near it rather than
+comfortably clear of it.
+
+The -20 dB figure the header quotes for "a naive sharp fold" **cannot be
+reproduced from the repository**, and that is not a fault: the sharp
+characteristic was measured and removed, so nothing in the tree can produce it.
+The probe measures the naive *sinusoidal* fold instead, which reads -15.0 dB at
+a drive of eight and 1760 Hz against this folder's -47.3 dB.
 
 ---
 
