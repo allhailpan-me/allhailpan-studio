@@ -7,6 +7,52 @@ Newest first.
 
 ---
 
+## 2026-12-18: the folder's clean range, and the voice that multiplies it
+
+### What is being looked at
+
+`Source/Fx/WaveFolder.h`, 344 lines, and `Tests/WaveFolderTest.cpp`, 504 of
+them. The header has the thinnest test to header ratio of any arithmetic
+header in `Source` that no night has audited, and it appears nowhere in this
+log and has no mutation script in `Research/`.
+
+Picked for three reasons.
+
+No night has audited it. `Fx/Unit.h` remains the only JUCE-free header in
+`Source` with no test at all, and eight nights have now recorded the same
+reason for leaving it alone, so the brief's first heading is exhausted again.
+
+It carries a published table of measured numbers that nothing in the
+repository reproduces: the highest note whose stray partials stay below -70 dB
+at each drive, which is the fit behind `foldsCleanlyBelow`. There is no
+`WaveFolderProbe.cpp`. CLAUDE.md quotes the same measurements.
+
+And there is a suspected fault, stated here before it is measured so that the
+measurement is not written to agree with it: **`foldsCleanlyBelow` appears to
+be scaled by the oversampling factor twice on the voice's path.** The constant
+10500 is fitted against a 48 kHz *base* rate, where the folder's own
+oversampler puts the nonlinearity at 192 kHz. `prepareAtRate` stores the
+*oversampled* rate instead, so a voice that prepares the folder at 192 kHz
+gets four times the figure for a nonlinearity running at exactly the same
+192 kHz as the fitted case. If that is right, the voice reports a clean range
+four times wider than it has, in the optimistic direction the header says it
+deliberately avoided.
+
+Nothing in `Source/LoudnessMeter.h`, `Source/TruePeak.h`, `Source/Project.h`,
+`Source/Punch.h`, `Source/Meter.h`, `Source/SongLength.h`,
+`Source/NoteSelection.h`, `Source/LatencyGraph.h`, `Source/Spectrogram.h`,
+`Source/Fx/BellMatch.h`, `Source/Envelope.h`, `Source/Fx/Svf.h`,
+`Source/MainComponent.cpp`, `Source/PianoRollComponent.cpp` or
+`Source/PlaylistComponent.cpp` is touched here, because open pull requests are
+changing all of them.
+
+### Status
+
+In progress. This note was committed before the measurement so that the
+suspicion is on the record ahead of the result, whichever way it goes.
+
+---
+
 ## 2026-12-17: the timebase a part leaves this studio through
 
 ### What is being looked at
