@@ -1,4 +1,5 @@
 #pragma once
+#include "ControlText.h"
 #include "FaderLaw.h"
 #include <algorithm>
 #include <cmath>
@@ -224,176 +225,78 @@ namespace SendLevel
     //==========================================================================
     // The readout, and what it accepts.
 
-    /** The text a position is shown as: decibels to one decimal place, and
-        the literal `-inf` at the bottom of the travel.
+    /** The text a position is shown as, which is now the text every level on
+        a mixer strip is shown as.
 
-        One decimal because Ardour disagrees with itself and one of its two
-        answers is the one a user actually reads on a fader. Its generic value
-        display prints two decimals and a " dB" suffix
-        (`libs/ardour/ardour/value_as_string.h`) while the fader's own readout
-        prints `"%.1f"` and the literal `-inf` (`gtk2_ardour/gain_meter.cc:568`),
-        and a send goes through both widgets. One decimal also matches the
-        decibel figure this studio's strips already print under every fader,
-        and there is no sense in one mixer printing a level two ways.
+        On a strip, which is narrower than "in this mixer" and is the claim
+        that is true: the control room panel below the master still prints its
+        dim figures with format strings of its own, and `PreferencesWindow.h`
+        has two decibel readouts that parse with `getDoubleValue`, which reads
+        garbage as zero. Neither is a strip control and neither is in the way
+        of anything here, but an audit was right that the broader sentence
+        invited a reader to check and find two.
 
-        That last sentence is not yet entirely true and the gap is named rather
-        than left to be found: the strip's own fader readout prints its figure
-        with a plain `%.1f` and no negative zero guard, so a fader a few
-        hundredths under unity still prints `-0.0` where a send prints `0.0`.
-        An audit pointed out that this header cites a consistency the mixer
-        does not have. It is left for the night that gives the fader, the pan
-        and the trim a typed readout of their own, which is where that printing
-        should come through here as well, rather than fixed in passing in a
-        change about sends.
+        **The printer moved to `ControlText.h` on 2026-12-17 and this is a
+        delegation**, not a second copy. That header carries the reasoning: one
+        decimal, no unit, no sign on a boost, the literal `-inf` at the bottom
+        of the travel, and a figure that rounds to zero printing `0.0` and
+        never `-0.0`.
 
-        No sign on a boost, for the same reason: Ardour prints none, and the
-        shape of what somebody is reading is a fader scale rather than an
-        offset.
+        The gap this comment used to name is closed, and it is worth saying how
+        rather than deleting the sentence. This header used to claim that "there
+        is no sense in one mixer printing a level two ways" while the fader
+        beside it printed its own `%.1f` with no negative zero guard, which an
+        audit caught. The fader, the pan and the trim now print through the same
+        code, so the claim is true because there is one printer rather than
+        because four of them were made to agree.
 
-        No unit suffix, because this lands in a text box about forty pixels
-        wide in a mixer row. The tooltip says decibels, and `parsePosition`
-        accepts the suffix from anybody who types it.
+        **Two citations in this header were corrected when the code moved**, both
+        found by re-reading Ardour at tag 9.11 rather than at whatever it was
+        read at first. The `-inf` is at `gtk2_ardour/gain_meter.cc:578` and the
+        `"%.1f"` at `:580`, in `GainMeterBase::show_gain`, and Ardour tests its
+        own `-inf` on the slider position at `:577` rather than on the gain, so
+        testing the gain here is a departure rather than a match. It is still
+        the right one, because `FaderLaw`'s bottom of travel is exactly the gain
+        being zero, which Ardour's taper does not promise.
 
-        Silence is tested against the gain being zero and not against a
-        decibel figure, which is `FaderLaw`'s instruction at `positionToDb`:
-        that function returns the floor rather than minus infinity precisely so
-        that a decibel reading stays a drawable number, and it leaves the -inf
-        to the gain, where it is exact.
-
-        **A figure that rounds to zero prints as `0.0` and never as `-0.0`**,
-        and that is a departure from the reference rather than a tidying up.
-        Ardour's `"%.1f"` does print `-0.0` for a level a few hundredths of a
-        decibel under unity. Two reasons not to copy it. A mixer showing `-0.0`
-        on one strip and `0.0` on the next invites somebody to read a
-        difference that is forty times finer than anything else the display
-        says. And it is the one input that breaks the readout's own round trip:
-        `-0.0` parses to zero decibels and would then print as `0.0`, so the
-        figure a reader types back is not the figure they were shown. The
-        rounding it hides is under 0.05 dB, which is the same rounding every
-        other figure on the scale already gets.
+        And it is the channel fader's widget as well as a send's, which was an
+        inference and is now checked: `MixerStrip` owns one `GainMeter` and
+        points it at `_route->gain_control()`
+        (`gtk2_ardour/mixer_strip.cc:1717`) or at a send (`:1695`). One widget,
+        both jobs, which is the structural version of the argument this header
+        makes for sharing a law.
     */
     inline std::string formatPosition (double position)
     {
-        if (! (positionToGain (position) > 0.0))
-            return "-inf";
-
-        char buffer[32] = {};
-        std::snprintf (buffer, sizeof (buffer), "%.1f", FaderLaw::positionToDb (position));
-
-        // Tested on the printed digits rather than on the value, which is the
-        // only place it can be tested: the decibel figure itself is never a
-        // negative zero, because every branch of the law computes it as a
-        // subtraction and a subtraction of two equal numbers rounds to a
-        // positive zero. A guard on the value would be dead code, and the
-        // first version of this function carried one.
-        if (std::string (buffer) == "-0.0")
-            return "0.0";
-
-        return buffer;
+        return ControlText::formatLevel (position);
     }
 
     /** The decibel figure a typed string means, or nothing if it is not one.
 
-        Separated from `parsePosition` so the clamping, which is where the
-        references actually say something, can be tested on its own.
+        **The parser moved to `ControlText.h` with the printer** and this is a
+        delegation. What it accepts and why is there: out of range clamps
+        rather than failing, both decimal separators, `inf` as a figure because
+        `-inf` is what a closed control prints, the unit accepted and nothing
+        else after the number, and hexadecimal refused by hand because `strtod`
+        would read it.
 
-        **Out of range clamps rather than failing.** Ardour does exactly this,
-        in two places: `GainMeterBase::gain_activated` clamps with
-        `min (f, accurate_coefficient_to_dB (Config->get_max_gain()))`
-        (`gtk2_ardour/gain_meter.cc:530`) and the generic `string_as_value`
-        clamps both ends. Somebody typing 20 into a control that stops at 10 is
-        asking for as much as it has, not making a mistake.
+        One claim here was wrong and is corrected there rather than carried
+        across. This header said Ardour clamps in two places. It does, but
+        `GainMeterBase::gain_activated` is an **upper** clamp only
+        (`gtk2_ardour/gain_meter.cc:542`); its floor comes from
+        `dB_to_coefficient` returning exact zero below -318.8 dB
+        (`libs/ardour/ardour/dB.h:32`) rather than from a clamp at all. Only
+        the generic `string_as_value` clamps both ends
+        (`libs/ardour/ardour/value_as_string.h:152`). Running the two together
+        made a sourced sentence out of two halves that do different things.
 
-        **Both decimal separators are accepted.** Ardour parses in the user's
-        locale, so a comma is a decimal point to half of Europe. This header
-        has no locale, so it takes either rather than rejecting a figure
-        somebody typed correctly for where they live.
-
-        **`inf` is a figure and not garbage**, because C's own `strtod` reads
-        it as one: `-inf` is what this prints at the bottom of the travel, so
-        it has to come back. Anything negative and infinite is silence and
-        anything positive and infinite is the ceiling, which is what the clamps
-        below do without a special case.
-
-        **Trailing text is rejected, except the unit.** "6 dB" is the figure
-        with its unit on it. "6k" is a typo, and reading it as 6 would set a
-        send to a number nobody asked for, which is worse than refusing it and
-        leaving the control where it was.
-
-        **What `strtod` reads that this does not ask it to**, because an audit
-        found this claim stated more broadly than it was true. `strtod` accepts
-        hexadecimal, so "0x10" would have been 16 dB and then the ceiling, and
-        that is refused here by hand: a number in a mixer is decimal, and the
-        one thing a stray "x" can be is a typo. It also accepts an exponent, so
-        "1e2" is a hundred decibels and clamps to the ceiling, and the spelled
-        out "infinity" reads as the infinity "inf" already does. Those two are
-        left alone: both are a figure somebody could mean, and the clamp is
-        where an unreasonable figure is dealt with.
-
-        **Space is allowed around the figure and in front of the unit, and
-        nowhere else.** "-6 dB" is how anybody writes it, and so is "  -6 dB ";
-        "+ 6" is a typo, and an earlier version stripped every space in the
-        string, which read it as 6.
+        Separated from `parsePosition` so the clamping can be tested on its
+        own, which is why this stays in this header's interface rather than
+        becoming a call to `ControlText` at every call site.
     */
     inline std::optional<double> parseDb (const std::string& text)
     {
-        // The end only. Leading space needs no trimming, because `strtod` skips
-        // it itself, and a line that does nothing is a line somebody later
-        // trusts: this function already shipped one such guard and an audit
-        // found it. The end does need it, so that "-6 dB " with a space after
-        // the unit is the figure it looks like rather than a refusal.
-        std::size_t last = text.size();
-
-        while (last > 0 && (text[last - 1] == ' ' || text[last - 1] == '\t'))
-            --last;
-
-        std::string s = text.substr (0, last);
-
-        for (char& c : s)
-            if (c == ',')
-                c = '.';
-
-        if (s.empty())
-            return std::nullopt;
-
-        // Hexadecimal, which strtod would read and nobody types into a mixer.
-        if (s.find ('x') != std::string::npos || s.find ('X') != std::string::npos)
-            return std::nullopt;
-
-        const char* begin = s.c_str();
-        char* endOfNumber = nullptr;
-        const double parsed = std::strtod (begin, &endOfNumber);
-
-        if (endOfNumber == begin)
-            return std::nullopt;
-
-        // What is left over, which may only be the unit, with the space
-        // somebody would put in front of it. The space is allowed here and not
-        // inside the figure, which is the difference between "-6 dB", the
-        // ordinary way to write it, and "+ 6", which is a typo.
-        std::string tail (endOfNumber);
-
-        std::size_t unitStart = 0;
-
-        while (unitStart < tail.size() && (tail[unitStart] == ' ' || tail[unitStart] == '\t'))
-            ++unitStart;
-
-        tail = tail.substr (unitStart);
-
-        for (char& c : tail)
-            if (c >= 'A' && c <= 'Z')
-                c = (char) (c - 'A' + 'a');
-
-        if (! (tail.empty() || tail == "db"))
-            return std::nullopt;
-
-        if (std::isnan (parsed))
-            return std::nullopt;
-
-        // The clamp is in decibels rather than in gain so that the ends of it
-        // are the ends of the printed scale: a reader who types the number
-        // their neighbour's strip shows gets that number.
-        return std::min (std::max (parsed, FaderLaw::floorDb), FaderLaw::ceilingDb);
+        return ControlText::parseLevelDb (text);
     }
 
     /** The position a typed string sets, or nothing if it is not a figure.
@@ -405,18 +308,18 @@ namespace SendLevel
         not come back.** A position a hair above silence reads as -90.0, and
         typing -90.0 sets silence, because the law sends anything at or below
         its floor to the bottom of the fader. The two differ by a gain of
-        3.2e-5, which is a third of a least significant bit of a 16 bit file,
-        and the alternative is a position that reads as silent and is not.
+        3.1623e-5, which is 1.036 least significant bits of a 16 bit file and
+        not a third of one, as this comment said until an audit checked it
+        against `FaderLaw.h`, which has the figure right and records having had
+        it wrong once itself. The argument survives being stated correctly: one
+        bit at the bottom of a 16 bit file is below what any converter
+        resolves. The alternative is a position that reads as silent and is
+        not.
         `SendLevelTest.cpp` pins this rather than letting it look like an
         oversight.
     */
     inline std::optional<double> parsePosition (const std::string& text)
     {
-        const auto db = parseDb (text);
-
-        if (! db.has_value())
-            return std::nullopt;
-
-        return FaderLaw::dbToPosition (*db);
+        return ControlText::parseLevel (text);
     }
 }
