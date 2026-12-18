@@ -1331,6 +1331,17 @@ void aSyncedLfoFollowsTheTempo()
     is still exactly right, and this figure is quietly a quarter of what it
     should be, so an interface built on it would warn about notes that are
     perfectly clean.
+
+    Read the comparison carefully, because it is not the comparison it looks
+    like. `prepareAtRate (48000)` is a folder whose fold is evaluated at
+    48 kHz, which really is a quarter of the range, and that is what this
+    asserts. A folder handed 48 kHz through `prepare` is a different thing: it
+    oversamples to 192 kHz itself and reports the same as this voice, not a
+    quarter of it. The folder used to scale the figure by whatever rate it was
+    told rather than by the rate it folds at, which made that second
+    comparison come out at four as well, and the two readings of the same
+    number stayed indistinguishable here until `Tests/WaveFolderTest.cpp`
+    gained the check that the two entry points agree.
 */
 void theFoldsCleanlyFigureKnowsTheRate()
 {

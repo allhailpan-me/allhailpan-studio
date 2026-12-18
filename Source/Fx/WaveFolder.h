@@ -139,8 +139,16 @@ public:
     //==========================================================================
     void prepare (double sampleRate, int maximumBlockSize)
     {
-        rate = sampleRate > 0.0 ? sampleRate : 44100.0;
-        oversampler.prepare (rate, oversamplingFactor, maximumBlockSize);
+        const double baseRate = sampleRate > 0.0 ? sampleRate : 44100.0;
+
+        oversampler.prepare (baseRate, oversamplingFactor, maximumBlockSize);
+
+        // The rate the fold is evaluated at, which is the oversampled one and
+        // not the rate handed in. Asked of the oversampler rather than
+        // multiplied out here, because it rounds the factor down to a power of
+        // two and is therefore the only thing that knows.
+        foldRate = oversampler.getOversampledRate();
+
         reset();
     }
 
@@ -152,13 +160,20 @@ public:
         use `prepare` and then not use the oversampler it built. An instrument
         voice runs the whole of its nonlinear section at a multiple of the
         sample rate, so the folder inside it must not oversample again, and it
-        must still know the rate it is actually running at: `foldsCleanlyBelow`
-        is a figure about a sample rate, and a folder told 48 kHz while
-        running at 192 would report a quarter of the range it really has.
+        must still know the rate it is actually running at, because
+        `foldsCleanlyBelow` is a figure about the rate the fold is evaluated
+        at.
+
+        That rate is what this takes, and it is the same quantity `prepare`
+        stores: both entry points record the rate the nonlinearity runs at,
+        never the rate a caller hands in. The two paths produce bit identical
+        output at the same evaluation rate, so a mistake here moves nothing
+        but the figure, and it moves it in the direction that calls a dirty
+        note clean.
     */
     void prepareAtRate (double oversampledRate) noexcept
     {
-        rate = oversampledRate > 0.0 ? oversampledRate : 44100.0;
+        foldRate = oversampledRate > 0.0 ? oversampledRate : 44100.0;
         history = {};
     }
 
@@ -202,8 +217,10 @@ public:
     double foldsCleanlyBelow() const noexcept
     {
         // Fitted to the measurement rather than reasoned about. The highest
-        // note whose stray partials stay below -70 dB, at a 48 kHz sample
-        // rate, measured at drives from one to sixteen:
+        // note whose stray partials stay below -70 dB, on a full scale sine at
+        // a 48 kHz sample rate, which through this folder's own four times
+        // oversampling is a fold evaluated at 192 kHz, measured at drives from
+        // one to sixteen:
         //
         //     drive    1     2     3     4     6     8    12    16
         //     hertz  4494  3199  2550  2033  1447  1153   821   655
@@ -211,7 +228,17 @@ public:
         // which is close to a constant over the drive plus a bit, and the
         // constant here is pulled down from the fit so the figure is a little
         // pessimistic at every drive rather than a little optimistic at some.
-        return (rate / 48000.0) * 10500.0 / (1.6 + drive);
+        // `Tests/WaveFolderProbe.cpp` reproduces the table and checks the fit
+        // stays under it at every drive.
+        //
+        // The reference is 192 kHz rather than the 48 kHz the measurement was
+        // taken at, because what the measurement is a property of is the rate
+        // the fold is evaluated at. Written against the base rate instead,
+        // this reads correctly for a caller that uses `process` and hands four
+        // times the real range to a caller that oversamples itself and uses
+        // `prepareAtRate`. Measured, that was 2.8 to 3.5 times above the note
+        // where the strays really cross -70 dB, at every drive.
+        return (foldRate / 192000.0) * 10500.0 / (1.6 + drive);
     }
 
     double latencySamples() const noexcept
@@ -273,7 +300,8 @@ private:
         ordinary distortion and leans on this much harder.
 
         It costs about one sample of delay rather than half, at the
-        oversampled rate, which is a sixteenth of a sample of the real one.
+        oversampled rate, which at four times is a quarter of a sample of the
+        real one.
     */
     double foldSample (double input) noexcept
     {
@@ -336,7 +364,13 @@ private:
 
     double drive = 1.0;
     double symmetry = 0.0;
-    double rate = 44100.0;
+
+    /** The rate the fold is evaluated at, which is the oversampled rate on
+        both entry points. The default stands for a 44.1 kHz device through
+        this folder's own oversampling, so a folder nobody has prepared reports
+        roughly what it would at the lowest rate a device opens at rather than
+        a quarter of that. */
+    double foldRate = 44100.0 * (double) oversamplingFactor;
 
     History history;
 };

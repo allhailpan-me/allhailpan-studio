@@ -143,6 +143,55 @@ std::vector<double> foldASine (double drive, double hz, int count, double symmet
     return out;
 }
 
+/** The same signal through the entry point an instrument voice uses: the
+    caller owns the oversampler, the folder is told the rate it will be called
+    at, and `processOneAtCurrentRate` does the nonlinearity and nothing else.
+
+    `Synth/Voice.h` is wired exactly like this. Kept here rather than only in
+    `VoiceTest` because the voice has an oscillator, a gate, a filter and six
+    modulators in front of it, and none of them is needed to say whether these
+    two entry points are the same folder.
+*/
+std::vector<double> foldASineThroughVoiceWiring (double drive, double hz, int count,
+                                                 double symmetry = 0.0,
+                                                 double baseRate = rate)
+{
+    Fx::Oversampler oversampler;
+    oversampler.prepare (baseRate, 4, 1);
+
+    Fx::WaveFolder folder;
+    folder.prepareAtRate (oversampler.getOversampledRate());
+    folder.setDrive (drive);
+    folder.setSymmetry (symmetry);
+
+    std::vector<double> out;
+    out.reserve ((std::size_t) count);
+
+    const int settle = 8 * 256;
+    double phase = 0.0;
+
+    for (int i = 0; i < settle + count; ++i)
+    {
+        double sample = std::sin (2.0 * pi * phase);
+        phase += hz / baseRate;
+
+        if (phase >= 1.0)
+            phase -= 1.0;
+
+        double* high = oversampler.upsample (&sample, 1);
+
+        for (int k = 0; k < oversampler.ratio(); ++k)
+            high[k] = folder.processOneAtCurrentRate (high[k]);
+
+        oversampler.downsample (&sample, 1);
+
+        if (i >= settle)
+            out.push_back (sample);
+    }
+
+    return out;
+}
+
 //==============================================================================
 void foldingIsBoundedAndSymmetric()
 {
@@ -373,11 +422,42 @@ void itIsCleanInsideItsOwnClaim()
         const auto rendered = foldASine (drive, hz + 0.37, 4096);
         const double dB = aliasFloorDb (rendered, hz + 0.37);
 
-        std::printf ("    drive %-5s clean below %6.0f Hz, measures %s dB at %.0f Hz\n",
-                     show (drive).c_str(), claimed, show (dB).c_str(), hz);
+        // And the same measurement against what the voice's entry point
+        // claims, at the note that claim says is safe. A figure is only worth
+        // having if it is measured wherever it is read, and this one is read
+        // on both paths.
+        //
+        // Pointed at the arithmetic that shipped, where the voice claimed four
+        // times the range, this fails at a drive of eight: the note it called
+        // safe, 3937 Hz, strays at -61 dB. It does not fail at two or four,
+        // and the reason is worth knowing before trusting it. A sine that high
+        // driven that gently folds to a second or third harmonic and no more,
+        // and everything past that lands above Nyquist and is filtered away,
+        // so there is almost nothing left for a stray to be measured against.
+        // An alias floor read at the top of the keyboard is a weak
+        // measurement, which is why `theTwoEntryPointsAreTheSameFolder` is
+        // here as well: that one catches the same fault at every drive and
+        // every rate, and does not depend on a measurement at all.
+        Fx::WaveFolder throughVoice;
+        throughVoice.prepareAtRate (rate * 4.0);
+        throughVoice.setDrive (drive);
+
+        const double voiceClaim = throughVoice.foldsCleanlyBelow();
+        const double voiceHz = voiceClaim * 0.9;
+
+        const auto viaVoice = foldASineThroughVoiceWiring (drive, voiceHz + 0.37, 4096);
+        const double voiceDb = aliasFloorDb (viaVoice, voiceHz + 0.37);
+
+        std::printf ("    drive %-5s clean below %6.0f Hz, measures %s dB at %.0f Hz"
+                     "   (voice wiring: %6.0f Hz, %s dB)\n",
+                     show (drive).c_str(), claimed, show (dB).c_str(), hz,
+                     voiceClaim, show (voiceDb).c_str());
 
         if (dB > -999.0)
             worst = std::max (worst, dB);
+
+        if (voiceDb > -999.0)
+            worst = std::max (worst, voiceDb);
     }
 
     if (! (worst < -70.0))
@@ -387,6 +467,105 @@ void itIsCleanInsideItsOwnClaim()
 /** And the claim itself behaves: more drive means a lower ceiling, and it
     scales with the sample rate, because the whole reason there is a ceiling
     is that there are only so many samples to put harmonics in. */
+/** The two entry points are the same folder, so they must claim the same
+    clean range.
+
+    This is the check the header was missing, and the fault it now pins was
+    live. `prepare` oversamples internally; `prepareAtRate` is told the rate
+    the caller has already oversampled to. At the same evaluation rate they do
+    identical arithmetic on identical samples, which the first half of this
+    asserts bit for bit. The second half asserts the obvious consequence: a
+    figure describing how cleanly this folder folds cannot differ between two
+    paths that fold identically.
+
+    It used to. `foldsCleanlyBelow` scaled its fit by whatever rate the folder
+    had been told, and `prepareAtRate` is told the oversampled rate, so the
+    voice's folder reported four times the range of a `prepare`d folder
+    producing the very same samples. Measured by `Tests/WaveFolderProbe.cpp`,
+    the voice's figure sat 2.8 to 3.5 times above the note where the strays
+    really cross -70 dB, at every drive.
+
+    Nothing could hear it, which is why it needs a test rather than an ear:
+    every sample the folder produced was right. Only the advice about which
+    notes are safe was wrong, and it was wrong in the optimistic direction,
+    which is the one the header says it deliberately avoided.
+*/
+void theTwoEntryPointsAreTheSameFolder()
+{
+    std::printf ("the two entry points\n");
+
+    double worstSample = 0.0, worstClaim = 0.0;
+
+    for (double baseRate : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    {
+        for (double drive : { 0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 64.0 })
+        {
+            for (double symmetry : { -1.0, -0.25, 0.0, 0.5 })
+            {
+                Fx::WaveFolder own;
+                own.prepare (baseRate, 256);
+                own.setDrive (drive);
+                own.setSymmetry (symmetry);
+
+                Fx::Oversampler oversampler;
+                oversampler.prepare (baseRate, 4, 1);
+
+                Fx::WaveFolder voice;
+                voice.prepareAtRate (oversampler.getOversampledRate());
+                voice.setDrive (drive);
+                voice.setSymmetry (symmetry);
+
+                // A note that is not a factor of the rate, so the two are
+                // compared on a signal that never repeats a block.
+                const double hz = 523.37;
+                double phase = 0.0;
+
+                for (int i = 0; i < 600; ++i)
+                {
+                    const double x = std::sin (2.0 * pi * phase);
+                    phase += hz / baseRate;
+
+                    if (phase >= 1.0)
+                        phase -= 1.0;
+
+                    double a = x;
+                    own.process (&a, 1);
+
+                    double b = x;
+                    double* high = oversampler.upsample (&b, 1);
+
+                    for (int k = 0; k < oversampler.ratio(); ++k)
+                        high[k] = voice.processOneAtCurrentRate (high[k]);
+
+                    oversampler.downsample (&b, 1);
+
+                    worstSample = std::max (worstSample, std::fabs (a - b));
+                }
+
+                const double mine = own.foldsCleanlyBelow();
+                const double theirs = voice.foldsCleanlyBelow();
+
+                worstClaim = std::max (worstClaim,
+                                       std::fabs (mine - theirs) / std::max (mine, 1.0));
+            }
+        }
+    }
+
+    std::printf ("    worst sample difference %.2e, worst claim difference %.2e\n",
+                 worstSample, worstClaim);
+
+    // The same arithmetic in the same order, so this is exact rather than
+    // close. Held at a few bits rather than at zero only because a compiler is
+    // allowed to contract a multiply and an add differently in two inlinings
+    // of the same function.
+    if (! (worstSample < 1.0e-12))
+        fail ("the two entry points fold differently, by " + show (worstSample));
+
+    if (! (worstClaim < 1.0e-9))
+        fail ("two paths that fold identically claim clean ranges differing by "
+              + show (worstClaim * 100.0) + " per cent");
+}
+
 void theClaimedRangeBehaves()
 {
     std::printf ("the claimed range\n");
@@ -488,6 +667,7 @@ int main()
     aSteadyInputIsJustFolded();
     symmetryDecidesTheEvenHarmonics();
     itIsCleanInsideItsOwnClaim();
+    theTwoEntryPointsAreTheSameFolder();
     theClaimedRangeBehaves();
     nothingUnreasonableBreaksIt();
 
