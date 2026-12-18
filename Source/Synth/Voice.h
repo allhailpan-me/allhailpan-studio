@@ -294,13 +294,20 @@ public:
         A patch, a test or the interface can use it to keep off that edge, or
         to say so, rather than finding it by ear and reporting it as a bug.
 
-        It is the folder's own figure, and it is four times what the same
-        folder would report at the base rate, because the folder inside this
-        voice really is running at four times. That is the only thing in the
-        voice that reads the rate the folder was prepared at, which is why it
-        is worth exposing: told the wrong rate, the folder would carry on
-        sounding exactly right and quietly report a quarter of the range it
-        has.
+        It is the folder's own figure, for the rate the fold is really
+        evaluated at, so it agrees with what a standalone folder prepared at
+        this voice's base rate reports: both run the nonlinearity at four
+        times, and both say so.
+
+        That agreement is the whole point and it is newer than the figure. The
+        folder used to scale this by whatever rate it was told, and
+        `prepareAtRate` is told the oversampled one, so a voice got four times
+        the range of a folder doing identical arithmetic at an identical rate.
+        Measured, it ran 2.8 to 3.5 times above the note where the strays
+        really cross -70 dB. This is the only number in the voice that reads
+        the rate the folder was prepared at, which is why it is worth exposing:
+        wrong, the folder carries on sounding exactly right and quietly calls
+        a dirty note clean.
     */
     double foldsCleanlyBelow() const noexcept
     {
