@@ -633,9 +633,66 @@ fader scale rather than an offset", and a trim is an offset, symmetric about
 zero, which Ardour itself draws with `ArcToZero`. One decimal rather than
 Ardour's two, because there is no sense in one mixer printing a level two ways.
 
-### What is left to do
+### What was built, and what the audit found
 
-Build the header and the test, wire the three controls, mutation test, audit.
+Built as described. `Source/ControlText.h` (no JUCE), `Tests/ControlTextTest.cpp`
+in 21 sections, the three controls wired in `MixerComponent.h`, and
+`SendLevel.h` reduced to a delegation.
+
+**59 mutations, 59 caught**, under the sanitizers, each run against all three
+test programs that reach the header.
+
+**The `auditor` agent found five faults, all real.** The two worth carrying
+forward:
+
+- **A JUCE slider quantises a typed value AFTER the parser has returned it, and
+  then reprints the quantised figure.** The fader kept the 0.001 step it
+  carried while it had no text box at all, so 351 of the 1001 figures its
+  readout can print came back as a different figure, by up to 0.24 dB: typing
+  -72.0 showed -71.8 and typing -89.9 showed -inf. The law is piecewise linear
+  in decibels and 0.001 of travel is 0.48 dB in the bottom segment. The send
+  ten lines above in the same file already names this fault in the same words
+  and already has no step. **The general rule, which is now a named constant
+  per control and an asserted property rather than a number beside a slider: a
+  control's step must not be finer than the quantum of the figure it prints.**
+  Anything that gives a control a readout from here on has to check it, and the
+  test can only check it because the steps moved into the header.
+- **A rule documented in both directions and implemented in one.** `parsePan`
+  said a sign together with a side letter is refused and tested the parsed
+  value, `parsed < 0.0`, so `L-50` was refused and `L+50` was accepted as half
+  left while a bare `+50` is half right. A negative zero slipped the same test,
+  so `l-0` read as centre. A mutant making the code match its own comment
+  survived the whole test file: documented, half implemented, entirely
+  unpinned. The usual shape, in a new place.
+
+The other three: the per cent sign was stripped in front of a side letter but
+not behind it while the comment claimed both; the gain between the bottom of
+the travel and silence was called a third of a least significant bit of a 16
+bit file when it is 1.036 of one, **which is a number `FaderLaw.h` already
+records having had wrong once and this change copied from the old version of
+the sentence**; and two scope claims were broader than the truth.
+
+### One mutation survivor, resolved the opposite way from last night's three
+
+Worth recording next to the three dead lines removed on 2026-12-16, because the
+two cases look identical from the harness and are not.
+
+Removing the outer trailing space trim from `parsePan` changed nothing any test
+could see. The reordering that let the per cent sign be taken off either side of
+a side letter is what made it look dead, because the second strip behind the
+marker covers for it on every string the table held, all of which had a marker.
+
+Measured rather than argued, by running every string up to five characters over
+the alphabet that can matter through the parser with each of the two trailing
+strips disabled in turn: **1652 strings change without the outer one and 2068
+without the inner one.** `50% ` needs the outer, `50 %` needs the inner. So the
+gap was in the test, not in the header.
+
+**The lesson, which generalises past this parser:** a line that does nothing is
+a line somebody later trusts and should go, but a line that looks like it does
+nothing because another line covers for it on every case the test happens to
+hold is a test that needs another case. The only way to tell the two apart is
+to measure, which is what was done both times.
 
 ---
 
