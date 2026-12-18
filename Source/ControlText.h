@@ -129,6 +129,32 @@
 namespace ControlText
 {
     //==========================================================================
+    /** The step each of these controls is given, which belongs here with the
+        printer rather than beside the slider, because it is the printer that
+        decides what it may be.
+
+        A JUCE slider quantises a typed value to its own interval **after** the
+        parser has returned it, and then reprints the quantised figure, so an
+        interval finer than the readout's own quantum silently replaces what
+        somebody typed with something else. An audit found exactly that: the
+        fader carried a 0.001 step from the days when it had no text box, and
+        351 of the 1001 figures its readout can print came back changed, by up
+        to 0.24 dB, because `FaderLaw` is piecewise linear in decibels and
+        0.001 of travel is 0.48 dB in the bottom segment. Typing -72.0 showed
+        -71.8.
+
+        So the rule is a property rather than three numbers: **a control's step
+        must not be finer than the quantum of the figure it prints**, and
+        `ControlTextTest.cpp` asserts it by snapping every printable figure to
+        these and checking the text does not move. A step at or coarser than
+        the quantum is harmless, and zero, which is the fader's, means no
+        quantising at all.
+    */
+    static constexpr double levelStep  = 0.0;   // the readout is in decibels and the control is in travel, so no step can match it
+    static constexpr double panStep    = 0.01;  // exactly the one per cent the readout prints
+    static constexpr double trimStepDb = 0.1;   // exactly the one decimal the readout prints
+
+    //==========================================================================
     // The printer and the parser every level here shares.
 
     /** A level in decibels to one decimal place, with no unit and no sign on a
@@ -335,7 +361,13 @@ namespace ControlText
         not come back.** A position a hair above silence reads as -90.0, and
         typing -90.0 sets silence, because the law sends anything at or below
         its floor to the bottom of the fader. The two differ by a gain of
-        3.2e-5, a third of a least significant bit of a 16 bit file, and the
+        3.1623e-5, which is **1.036 least significant bits of a 16 bit file**,
+        not a third of one: `FaderLaw.h` states the figure correctly at its own
+        floor, and an audit caught this header and its test copying the wrong
+        version of a number that file already records having had wrong once,
+        "in the direction that flattered it". One bit at the bottom of a 16 bit
+        file is below what any converter resolves, so the argument survives
+        being stated correctly, which is the only form it is worth having. The
         alternative is a position that reads as silent and is not. `-inf`
         itself round trips exactly. Both are pinned by the tests rather than
         left to look like an oversight.
@@ -435,7 +467,7 @@ namespace ControlText
         | `+50`, `50` | half right | the same |
         | `C`, `0`, `-0`, `L0` | centre | several spellings on input, one on output |
         | `L200`, `200` | hard left, hard right | clamped, matching Ardour's gain entry |
-        | `50%`, `L50%` | half right, half left | a courtesy, see below |
+        | `50%`, `L50%`, `50%L` | half right, half left, half left | a courtesy, see below |
 
         **A bare unsigned number reads as the right**, and this is the one
         place in this header where a convention is chosen over a conflict
@@ -453,10 +485,11 @@ namespace ControlText
         that has exactly one possible meaning is a refusal somebody has to
         learn.
 
-        **A trailing per cent sign is accepted and never printed.** No
-        reference prints a `%` inside a pan value; Ardour and Reaper both put
-        it outside, in a label beside the field. Accepting it costs nothing and
-        matches how the decibel controls accept a unit nobody shows.
+        **A per cent sign is accepted on either side of the letter and never
+        printed.** No reference prints a `%` inside a pan value; Ardour and
+        Reaper both put it outside, in a label beside the field. Accepting it
+        costs nothing and matches how the decibel controls accept a unit nobody
+        shows. One of them, though: `50%%` is a typo and is refused.
 
         **Ardour's pair form `L50R50` is refused**, and that is written down
         because it is a trap rather than an oversight. It begins with `L50`, so
@@ -465,9 +498,13 @@ namespace ControlText
         halfway across a mix by a string that meant it should not move at all.
         The whole remainder has to be the number, which is what refuses it.
 
-        **A sign together with a side letter is refused**, because `L-50`
-        contradicts itself and the two possible readings are on opposite sides
-        of the mix.
+        **A sign together with a side letter is refused**, in either direction,
+        because `L-50` and `L+50` each contradict themselves and the two
+        possible readings are on opposite sides of the mix. `+50` is half right
+        by the bare number rule below and `L` is left, so there is no reading
+        of `L+50` that does not throw one of the two away. An audit caught this
+        rule half implemented, refusing the negative and accepting the positive
+        as half left, with nothing in the test pinning either direction.
 
         **`inf` and `nan` are refused here**, where `parseDb` lets them clamp.
         A level has a bottom of travel that `-inf` is the printed name of, so
@@ -501,8 +538,9 @@ namespace ControlText
                 c = '.';
         }
 
-        // The unit, such as it is, before the side markers: "l50%" and "50%l"
-        // are both somebody being careful rather than somebody typing wrongly.
+        // The unit, such as it is. Taken off here so that "50%" and "c%" read
+        // as the figures they look like, and again after the side markers
+        // below so that "50%l" does too.
         if (! s.empty() && s.back() == '%')
             s.pop_back();
 
@@ -537,6 +575,53 @@ namespace ControlText
             s.pop_back();
         }
 
+        // And again behind the marker, which is where "50%l" leaves it. An
+        // audit found this stripping the per cent on one side of the letter
+        // only, while the comment claimed both: before the markers, "l50%"
+        // worked and "50%l" did not, because in that one the last character is
+        // the letter, so the `%` survived into the number and the whole
+        // remainder then failed to be one. Both are somebody being careful.
+        //
+        // Only when a marker came off, so that one per cent sign is accepted
+        // and never two: "50%%" is a typo and stays refused.
+        //
+        // The per cent sign only, and no space behind it. A trailing space
+        // strip here would accept "50 L", which this header refuses and the
+        // table pins as refused: a space is allowed between a marker and its
+        // number, because `strtod` skips it, and nowhere else.
+        if (side != 0 && ! s.empty() && s.back() == '%')
+            s.pop_back();
+
+        // A side letter and an explicit sign are two ways of saying the same
+        // thing, so a string carrying both is refused whichever sign it
+        // carries. Checked on the character rather than on the parsed value,
+        // which an audit found this change getting half right: the test was
+        // `parsed < 0.0` further down, so "L-50" was refused and "L+50" was
+        // accepted as half left, while the header's own table makes a bare
+        // `+50` half right. That is the contradiction this rule exists to
+        // refuse, and it was being resolved silently in favour of the letter.
+        // A negative zero would have slipped the value test as well, since
+        // -0.0 is not less than 0.0, so "l-0" was read as centre.
+        //
+        // Past the leading whitespace rather than at the front of the string,
+        // because `strtod` skips that whitespace itself and "L 50" is a form
+        // this header accepts for exactly that reason. A check on `s.front()`
+        // alone would have read "L +50" as half left, which is the same fault
+        // one space along. The set is C's own, since `strtod` is what the
+        // check has to agree with.
+        if (side != 0)
+        {
+            std::size_t signAt = 0;
+
+            while (signAt < s.size()
+                   && (s[signAt] == ' ' || s[signAt] == '\t' || s[signAt] == '\n'
+                       || s[signAt] == '\v' || s[signAt] == '\f' || s[signAt] == '\r'))
+                ++signAt;
+
+            if (signAt < s.size() && (s[signAt] == '+' || s[signAt] == '-'))
+                return std::nullopt;
+        }
+
         // No guard on an empty string and no skipping of the space between a
         // marker and its number, which is what "L 50" is. `strtod` skips
         // leading whitespace itself, over a wider set of characters than a
@@ -563,12 +648,6 @@ namespace ControlText
             return std::nullopt;
 
         if (! std::isfinite (parsed))
-            return std::nullopt;
-
-        // A side letter and a sign are two ways of saying the same thing, and
-        // when they disagree there is no safe reading: the two candidates are
-        // on opposite sides of the mix.
-        if (side != 0 && parsed < 0.0)
             return std::nullopt;
 
         const double magnitude = std::min (std::abs (parsed), 100.0) / 100.0;

@@ -618,6 +618,18 @@ int main()
         panIs ("50%",   0.5, "a trailing per cent sign");
         panIs ("L50%", -0.5, "a side letter and a per cent sign");
 
+        // The per cent sign on the OTHER side of the letter, which the header
+        // claimed to accept while the code refused it: the sign was taken off
+        // before the markers, so in "50%L" the last character is the letter
+        // and the '%' survived into the number, which then failed to be the
+        // whole remainder. An audit found the comment and the code disagreeing
+        // and proved nothing here could tell which was right. The sign is now
+        // taken off on either side of the letter, and exactly one of them.
+        panIs ("50%L", -0.5, "a per cent sign in front of a trailing side letter");
+        panIs ("50%r",  0.5, "the same on the right, in lower case");
+        panIs ("50%<", -0.5, "a per cent sign in front of a trailing chevron");
+        panIs ("c%",    0.0, "centre with a per cent sign, which the reorder must not lose");
+
         // A space AFTER the per cent sign, which looks like a seventh spelling
         // of the same thing and is the only case that needs the outer trim at
         // all. Everywhere else the parser has a second trailing space strip
@@ -656,6 +668,32 @@ int main()
         panRefused ("<-50",  "a chevron contradicted by a sign");
         panRefused ("-50>",  "a trailing chevron contradicted by a sign");
 
+        // AND THE POSITIVE HALF OF THE SAME RULE, which the header documented
+        // and the code did not keep. The test was on the parsed value, `parsed
+        // < 0.0`, so "L-50" was refused and "L+50" was accepted as HALF LEFT,
+        // while this table's own line above makes a bare "+50" half right. An
+        // audit found it, and found that a mutant making the code match its
+        // comment survived the whole of this file: the rule was documented,
+        // half implemented and entirely unpinned. A sign is now refused
+        // alongside a marker by the character rather than by the value, which
+        // is also what catches the negative zero: -0.0 is not less than 0.0,
+        // so "l-0" came back as centre from a string that contradicts itself.
+        panRefused ("L+50",  "a side letter contradicted by a plus");
+        panRefused ("R+50",  "the other side letter contradicted by a plus");
+        panRefused ("+50L",  "a trailing side letter contradicted by a plus");
+        panRefused ("+50R",  "the other trailing side letter contradicted by a plus");
+        panRefused ("<+50",  "a chevron contradicted by a plus");
+        panRefused ("+50>",  "a trailing chevron contradicted by a plus");
+        panRefused ("l-0",   "a side letter contradicted by a negative zero");
+        panRefused ("l+0",   "a side letter contradicted by a positive zero");
+
+        // The sign guard has to look past the space strtod skips, or it is the
+        // same fault one character along. "L 50" is accepted on the line
+        // above, so the guard cannot simply read the front of the string.
+        panRefused ("L +50", "a plus behind the space between a letter and its number");
+        panRefused ("L -50", "a minus behind the same space");
+        panRefused ("<\t+50", "a plus behind a tab");
+
         // inf and nan are refused HERE where parseDb lets them clamp, and the
         // asymmetry is deliberate: a level has a bottom of travel that -inf is
         // the printed name of, so it has to come back. A pan has no such name,
@@ -673,6 +711,8 @@ int main()
         panRefused ("50 L", "a space before a trailing side letter");
         panRefused ("5 0",  "a space inside the figure");
         panRefused ("50LR", "two trailing side letters");
+        panRefused ("50%%", "two per cent signs, which is a typo");
+        panRefused ("50% L", "a space between a per cent sign and a trailing letter");
     }
 
     // -----------------------------------------------------------------------
@@ -850,9 +890,11 @@ int main()
             // tolerance: a position a hair above silence prints -90.0, and
             // -90.0 typed back sets silence, because FaderLaw sends anything at
             // or below its floor to the bottom of the fader. The two differ by
-            // a gain of 3.2e-5, a third of a least significant bit of a 16 bit
-            // file, and the alternative is a position that reads as silent and
-            // is not.
+            // a gain of 3.1623e-5, which is 1.036 least significant bits of a
+            // 16 bit file and not a third of one: FaderLawTest.cpp asserts the
+            // 1.036 and this comment had copied the figure FaderLaw.h records
+            // having had wrong. The alternative is a position that reads as
+            // silent and is not.
             if (printed == "-90.0" && again == "-inf")
             {
                 ++exceptions;
@@ -1371,6 +1413,160 @@ int main()
 
         check (accepted > 1000, "the parseDb fuzz accepted almost nothing, so it is asserting nothing");
         std::printf ("  %d of 300000 generated strings were accepted as decibel figures\n", accepted);
+    }
+
+    // -----------------------------------------------------------------------
+    // 21. THE STEP MUST NOT BE FINER THAN THE FIGURE.
+    //
+    //     A JUCE slider quantises a typed value to its own interval AFTER the
+    //     parser has returned it, and then reprints the quantised figure, so a
+    //     control whose step is finer than its readout's own quantum replaces
+    //     what somebody typed with something else and shows them that instead.
+    //
+    //     This is not a formula check. It is the property the three steps in
+    //     ControlText.h exist to satisfy, asserted the way the control
+    //     actually behaves: print a figure, parse it, snap it the way JUCE
+    //     snaps it, print it again, and require the text not to have moved.
+    //
+    //     An audit found the fader carrying a 0.001 step from the days when it
+    //     had no text box at all. 351 of the 1001 figures its readout can
+    //     print came back changed, by up to 0.24 dB, because FaderLaw is
+    //     piecewise linear in decibels and 0.001 of travel is 0.48 dB in the
+    //     bottom segment: typing -72.0 showed -71.8, and typing -89.9 showed
+    //     -inf. Nothing in this repository could see it, because the step was
+    //     a number beside a slider in a file that needs JUCE. It is a constant
+    //     in the header now so that this check can reach it, which is the
+    //     whole reason it moved.
+    {
+        // JUCE's own, read at 9.0.3 rather than remembered:
+        // NormalisableRange::snapToLegalValue is
+        // `start + interval * floor ((v - start) / interval + 0.5)`, clamped,
+        // and an interval of zero means no snapping at all.
+        auto snap = [] (double v, double start, double end, double interval)
+        {
+            if (interval > 0.0)
+                v = start + interval * std::floor ((v - start) / interval + 0.5);
+
+            return std::min (std::max (v, start), end);
+        };
+
+        // The fader, over every figure its readout can print.
+        {
+            int moved = 0;
+            std::string worst;
+
+            for (int i = 0; i <= 2000; ++i)
+            {
+                const double position = FaderLaw::minPosition
+                                      + (FaderLaw::maxPosition - FaderLaw::minPosition) * (double) i / 2000.0;
+                const auto printed = ControlText::formatLevel (position);
+                const auto typed   = ControlText::parseLevel (printed);
+
+                if (! typed.has_value())
+                {
+                    fail ("the fader's own readout \"" + printed + "\" is refused by its parser");
+                    continue;
+                }
+
+                const auto landed = snap (*typed, FaderLaw::minPosition, FaderLaw::maxPosition,
+                                          ControlText::levelStep);
+
+                if (const auto again = ControlText::formatLevel (landed); again != printed)
+                {
+                    ++moved;
+
+                    if (worst.empty())
+                        worst = printed + " -> " + again;
+                }
+            }
+
+            check (moved == 0,
+                   "the fader's step moves a typed figure: " + std::to_string (moved)
+                       + " of 2001 change, worst " + worst);
+            std::printf ("  fader: 2001 printable figures survive its step of %g\n",
+                         ControlText::levelStep);
+        }
+
+        // The pan, over every one of the 201 strings it can print.
+        {
+            int moved = 0;
+
+            for (int i = -200; i <= 200; ++i)
+            {
+                const double position = (double) i / 200.0;
+                const auto printed = ControlText::formatPan (position);
+                const auto typed   = ControlText::parsePan (printed);
+
+                if (! typed.has_value())
+                {
+                    fail ("the pan's own readout \"" + printed + "\" is refused by its parser");
+                    continue;
+                }
+
+                const auto landed = snap (*typed, -1.0, 1.0, ControlText::panStep);
+
+                if (ControlText::formatPan (landed) != printed)
+                    ++moved;
+            }
+
+            check (moved == 0, "the pan's step moves a typed figure: " + std::to_string (moved) + " of 401");
+            std::printf ("  pan:   401 positions survive its step of %g\n", ControlText::panStep);
+        }
+
+        // The trim, over its whole range at the resolution it prints.
+        {
+            const double range = StripInput::trimRangeDb;
+            int moved = 0;
+
+            for (int i = 0; i <= 4800; ++i)
+            {
+                const double db = -range + 2.0 * range * (double) i / 4800.0;
+                const auto printed = ControlText::formatTrimDb (db);
+                const auto typed   = ControlText::parseTrimDb (printed, range);
+
+                if (! typed.has_value())
+                {
+                    fail ("the trim's own readout \"" + printed + "\" is refused by its parser");
+                    continue;
+                }
+
+                const auto landed = snap (*typed, -range, range, ControlText::trimStepDb);
+
+                if (ControlText::formatTrimDb (landed) != printed)
+                    ++moved;
+            }
+
+            check (moved == 0, "the trim's step moves a typed figure: " + std::to_string (moved) + " of 4801");
+            std::printf ("  trim:  4801 figures survive its step of %g\n", ControlText::trimStepDb);
+        }
+
+        // And the check that this check is worth having: the step the fader
+        // actually shipped with has to be caught by it. Without this, a step
+        // of zero passes trivially and nobody learns whether the sweep above
+        // can see anything at all.
+        {
+            int moved = 0;
+
+            for (int i = 0; i <= 2000; ++i)
+            {
+                const double position = FaderLaw::minPosition
+                                      + (FaderLaw::maxPosition - FaderLaw::minPosition) * (double) i / 2000.0;
+                const auto printed = ControlText::formatLevel (position);
+                const auto typed   = ControlText::parseLevel (printed);
+
+                if (! typed.has_value())
+                    continue;
+
+                const auto landed = snap (*typed, FaderLaw::minPosition, FaderLaw::maxPosition, 0.001);
+
+                if (ControlText::formatLevel (landed) != printed)
+                    ++moved;
+            }
+
+            check (moved > 100,
+                   "the step sweep cannot see the 0.001 step the fader shipped with, so it is asserting nothing");
+            std::printf ("  the 0.001 step an audit removed moves %d of 2001 figures\n", moved);
+        }
     }
 
     if (failures == 0)

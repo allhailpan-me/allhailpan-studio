@@ -624,6 +624,16 @@ private:
         it. */
     static constexpr int readoutH = 18;
 
+    /** And the width, which is the send's 42 rather than 40. The longest
+        string any of these prints is five glyphs, `-90.0` on the fader and
+        `+24.0` on the trim, and a `Label` spends 5 pixels of its own border on
+        each side (`juce_Label.cpp`, read at 9.0.3), so 40 leaves 30 pixels for
+        something that wants about 33 and `drawFittedText` condenses it. An
+        audit flagged the width as the dimension nobody had checked, which was
+        fair: only the height had an argument behind it. Two more pixels is
+        what the send next to these already takes for the same content. */
+    static constexpr int readoutW = 42;
+
     /** The readout colours, which are the send's, so that a figure under a
         fader and a figure beside a send are plainly the same kind of thing. */
     static void styleReadout (juce::Slider& slider)
@@ -701,9 +711,28 @@ private:
             // What is new is that it can be typed into, which is what lets two
             // strips be matched exactly rather than by eye, and that the figure
             // comes through the same printer as the send beside it.
-            fader.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 40, readoutH);
+            fader.setTextBoxStyle (juce::Slider::TextBoxBelow, false, readoutW, readoutH);
             styleReadout (fader);
-            fader.setRange (FaderLaw::minPosition, FaderLaw::maxPosition, 0.001);
+
+            // No step, which is a change the readout forced and which an audit
+            // caught this change not making. JUCE quantises a typed value
+            // after the parser has returned it: `Slider::textChanged` snaps
+            // what `getValueFromText` gave back and then reprints the snapped
+            // figure. With the 0.001 step this fader carried while it had no
+            // text box, 351 of the 1001 figures the readout can print came
+            // back as a different figure, because the law is piecewise linear
+            // in decibels and 0.001 of travel is 0.04 dB at the top of it and
+            // 0.48 dB in the bottom segment: typing -72.0 showed -71.8, and
+            // typing -89.9 showed -inf.
+            //
+            // That is the fault the send beside it already names ten lines
+            // above, in the same words this project uses for it: a number that
+            // is present, plausible and wrong. The step also rounded what the
+            // readout displayed, so a position loaded from an older project or
+            // written by automation was shown up to 0.24 dB away from the gain
+            // actually in use. Dragging is pixel bound either way, so nothing
+            // is lost by removing it.
+            fader.setRange (FaderLaw::minPosition, FaderLaw::maxPosition, ControlText::levelStep);
             fader.setValue (ctl.volume.load(), juce::dontSendNotification);
             // Back to exactly unity, which is what Logic's option click and
             // Ardour's set_default_value both do. Deliberately not a snap or a
@@ -721,9 +750,9 @@ private:
             };
 
             pan.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-            pan.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 40, readoutH);
+            pan.setTextBoxStyle (juce::Slider::TextBoxBelow, false, readoutW, readoutH);
             styleReadout (pan);
-            pan.setRange (-1.0, 1.0, 0.01);
+            pan.setRange (-1.0, 1.0, ControlText::panStep);
             pan.setValue (ctl.pan.load(), juce::dontSendNotification);
             pan.setDoubleClickReturnValue (true, 0.0);
             pan.setColour (juce::Slider::rotarySliderFillColourId, Ahp::bone);
@@ -747,9 +776,9 @@ private:
             if (index > 0)
             {
                 trim.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-                trim.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 40, readoutH);
+                trim.setTextBoxStyle (juce::Slider::TextBoxBelow, false, readoutW, readoutH);
                 styleReadout (trim);
-                trim.setRange (-StripInput::trimRangeDb, StripInput::trimRangeDb, 0.1);
+                trim.setRange (-StripInput::trimRangeDb, StripInput::trimRangeDb, ControlText::trimStepDb);
                 trim.setValue (owner.engine.getInsertTrimDb (index), juce::dontSendNotification);
 
                 // Back to exactly 0 dB on a double click, which is where the
@@ -1476,7 +1505,7 @@ private:
 
                 // Above the pan knob, which puts the strip's controls in the
                 // order the signal meets them.
-                trim.setBounds (r.removeFromTop (26 + readoutH).withSizeKeepingCentre (44, 26 + readoutH));
+                trim.setBounds (r.removeFromTop (26 + readoutH).withSizeKeepingCentre (readoutW + 2, 26 + readoutH));
                 r.removeFromTop (2);
 
                 // Side by side rather than stacked, which is the opposite of
@@ -1492,11 +1521,12 @@ private:
                 r.removeFromTop (4);
             }
 
-            // Wider than the knob, because the readout under it is 40 pixels
+            // Wider than the knob, because the readout under it is `readoutW`
             // and the knob is drawn at the smaller of the two dimensions above
-            // it, so the circle stays 30 across while the text gets the room
-            // it needs. The strip is 56 pixels inside its margins.
-            pan.setBounds (r.removeFromTop (30 + readoutH).withSizeKeepingCentre (44, 30 + readoutH));
+            // it, so the knob's bounds stay 30 across while the text gets the
+            // room it needs. The strip is 56 pixels inside its margins, so
+            // this is centred with 6 either side.
+            pan.setBounds (r.removeFromTop (30 + readoutH).withSizeKeepingCentre (readoutW + 2, 30 + readoutH));
             r.removeFromTop (4);
             // Stacked rather than side by side, and the strip is taller by
             // the difference. A strip is 66 pixels wide and 56 after its

@@ -34,11 +34,23 @@ became tests of this code when the code moved, which is the whole argument for
 the move, and running them proves the delegation rather than asserting it.
 
 WHAT THIS HARNESS CANNOT REACH, said here rather than left to be inferred: the
-call sites in Source/MixerComponent.h and Source/PreferencesWindow.h, where a
-readout is drawn and a typed string is pushed back into a control. Those need
-JUCE and JUCE cannot be compiled here. Passing a position where a gain was
-wanted at one of those call sites is a fault no test in this repository would
-catch, and it is named in the pull request for the auditor.
+call sites, which are all in Source/MixerComponent.h. They need JUCE and JUCE
+cannot be compiled here. Passing a position where a gain was wanted at one of
+them is a fault no test in this repository would catch, and it is named in the
+pull request for the auditor.
+
+An earlier version of this docstring also named Source/PreferencesWindow.h.
+That file does not include this header and does not call it: it has two decibel
+readouts of its own, parsed with getDoubleValue, which reads garbage as zero.
+An audit caught the claim, which was sending the next reader to a call site
+that is not one. It is left noted rather than deleted because those two
+readouts are a real thing for a later night, and this harness covers neither.
+
+And a second thing it cannot reach, which the same audit found by hand: JUCE
+quantises a typed value to the slider's own interval AFTER the parser has
+returned it, so a control whose step is finer than its readout's own quantum
+discards part of what was typed. That is a property of the wiring rather than
+of this header, and it is why the fader's step was removed.
 
     python3 Research/control-text-mutations.py            all of them
     python3 Research/control-text-mutations.py 3 11       just those two

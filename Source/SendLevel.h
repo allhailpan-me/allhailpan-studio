@@ -225,8 +225,16 @@ namespace SendLevel
     //==========================================================================
     // The readout, and what it accepts.
 
-    /** The text a position is shown as, which is now the text every level in
-        this mixer is shown as.
+    /** The text a position is shown as, which is now the text every level on
+        a mixer strip is shown as.
+
+        On a strip, which is narrower than "in this mixer" and is the claim
+        that is true: the control room panel below the master still prints its
+        dim figures with format strings of its own, and `PreferencesWindow.h`
+        has two decibel readouts that parse with `getDoubleValue`, which reads
+        garbage as zero. Neither is a strip control and neither is in the way
+        of anything here, but an audit was right that the broader sentence
+        invited a reader to check and find two.
 
         **The printer moved to `ControlText.h` on 2026-12-17 and this is a
         delegation**, not a second copy. That header carries the reasoning: one
@@ -300,8 +308,13 @@ namespace SendLevel
         not come back.** A position a hair above silence reads as -90.0, and
         typing -90.0 sets silence, because the law sends anything at or below
         its floor to the bottom of the fader. The two differ by a gain of
-        3.2e-5, which is a third of a least significant bit of a 16 bit file,
-        and the alternative is a position that reads as silent and is not.
+        3.1623e-5, which is 1.036 least significant bits of a 16 bit file and
+        not a third of one, as this comment said until an audit checked it
+        against `FaderLaw.h`, which has the figure right and records having had
+        it wrong once itself. The argument survives being stated correctly: one
+        bit at the bottom of a 16 bit file is below what any converter
+        resolves. The alternative is a position that reads as silent and is
+        not.
         `SendLevelTest.cpp` pins this rather than letting it look like an
         oversight.
     */
