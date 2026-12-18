@@ -1,5 +1,65 @@
 # Research backlog
 
+## Standing question: deferred on 2026-12-18, for the third time, with the evidence and the condition restated
+
+**v0.14.0 is overdue and is still not cut.** The last tag is **v0.13.0**, cut on
+2026-12-11. `main` has reached **eighteen** commits past it over **seven days**,
+counted with `git rev-list --count v0.13.0..HEAD` rather than from what this
+session remembered merging, which is the discipline the 12-08 entry added. This
+is the longest span since v0.8.0 and the third deferral running, which is one
+more than the 12-09 entry said should ever happen.
+
+**Five of the eighteen are things the owner would notice**, and three of them
+are the mixer:
+
+- `fad9101`, moving and reordering an effect in a rack.
+- `b3c1dc2`, noticing a plugin that changes its own latency.
+- `ca8996a`, a send's level in decibels on the fader's law, with a readout that
+  takes a typed figure and a ceiling of +10 dB.
+- `97ce943`, every SMPTE timed MIDI file read at the wrong frame rate, which is
+  a fifth of the length of a film scored part.
+- `7aff1d1` tonight, a readout on the fader, the pan and the trim that can be
+  read and typed into, where the pan had no figure anywhere at all.
+
+The rest are hardening pull requests and prose.
+
+**Why it is deferred rather than cut, which is the same reason as the last two
+and is not getting better.** The condition is all four jobs green on the tree
+that would ship. What is known at the time of writing:
+
+- `main` at **`97ce943`** is green on **all four**, read off the run rather than
+  inferred. That satisfies the 12-16 entry's condition as that entry worded it,
+  which was "`ca8996a` or later".
+- The tree that would actually ship is two commits later, `360f7cc`. Its run is
+  **queued** behind `7aff1d1`'s, which is at `tests in_progress`. The push
+  concurrency group does not cancel in progress runs, so they go one after the
+  other.
+- The branch that became `7aff1d1`, on an identical tree, is green on `tests`,
+  `windows-latest` and `ubuntu-latest`, with `macos-latest` **in progress after
+  about forty minutes**. That is the merge bar and it is why the merge went in.
+
+So two platforms and the suite are proved on tonight's content and macOS is not,
+on any commit that contains it. This entry is not going to claim the shape of a
+green run it has not seen, which is the whole of the reason, twice over now.
+
+**The condition for the next run, stated so it is not a judgement call, and
+narrowed because the last wording was satisfiable by a commit that is no longer
+the tip.** Cut v0.14.0 when a run on `main` at **`360f7cc` or later** is green
+on all four jobs. Read it off the run. If `macos-latest` is red rather than
+slow, that is a build failure on the tree that would ship and it is the thing to
+fix before anything else is built: `build-doctor` exists for telling one from
+the other.
+
+**And a note for whoever reads this third deferral.** Three runs have now each
+had a good local reason and the aggregate is a studio that has not shipped a
+user visible fix in a week, including one that silently mangles every film timed
+MIDI file it opens. If the next run finds macOS still unreported rather than
+red, the honest move is probably to cut it on the three platforms that are
+proved and say so in the release, rather than to defer a fourth time on the
+slowest runner in the matrix.
+
+---
+
 ## Standing question: deferred on 2026-12-16, with the span named and the condition stated
 
 **v0.14.0 is due and is not cut tonight.** The last tag is **v0.13.0**, cut on
