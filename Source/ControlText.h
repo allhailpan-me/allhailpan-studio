@@ -72,13 +72,30 @@
       reset it to the centered (0) position."
 
     **The sharp end is what a bare unsigned number means, and nothing agrees.**
-    `50` is 50 per cent right under Steinberg, 50 per cent left in Ardour's own
-    "Left" spin box (`gtk2_ardour/mono_panner_editor.cc:45`), and 50 per cent
-    right in Ardour's stereo "Position" box (`stereo_panner_editor.cc:93`),
-    which is one program disagreeing with itself through two dialogs over one
-    underlying 0 to 1 azimuth. A field that guesses puts a track on the wrong
-    side of a mix and nothing on screen says so, which is the exact shape of
-    failure this project keeps a record of.
+    Under Steinberg's documented `-100 to 100`, `50` is half right. In Ardour's
+    two pan dialogs it is **dead centre**, in both of them:
+    `MonoPannerEditor::left_changed` is `v = 1 - _left.get_value () / 100`
+    (`gtk2_ardour/mono_panner_editor.cc:100`) over a range set to 0 .. 100 at
+    `:59`, so 100 in that box is hard left, 75 is half left and 50 is the
+    middle, which is the `L75R25` scale of the table above; and
+    `StereoPannerEditor::position_changed` is `v = _position.get_value() / 100`
+    (`stereo_panner_editor.cc:106`) on the same azimuth, so 50 is the middle
+    there too.
+
+    **The first version of this header said something else**, and it is left
+    here rather than quietly replaced because the correction is the useful
+    part. It said Ardour's "Left" box read `50` as half left and that Ardour's
+    two dialogs therefore disagreed with each other. An audit read the source:
+    they agree exactly, and differ only in which end they count from. So the
+    two documented readings of a bare `50` are not two sides of the mix, they
+    are "half right" and **"do not move this at all"**, which is a worse
+    disagreement than the one that was described, and it is the same one this
+    header refuses `L50R50` for.
+
+    A field that guesses at it moves a track and nothing on screen says so,
+    which is the exact shape of failure this project keeps a record of. What
+    follows from that is in `parsePan`, which chooses one reading and says what
+    it costs.
 
     **Three citable absences, which are worth more than gaps:**
 
@@ -473,10 +490,30 @@ namespace ControlText
         place in this header where a convention is chosen over a conflict
         rather than a consensus reported. Steinberg's signed range is the only
         convention any vendor documents for a bare number, and it is the only
-        reading that makes `0` mean centre rather than hard left. Somebody
-        arriving from Ardour's "Left" box will expect `50` to mean half left
-        and will be wrong, so the conflict is named here rather than left for
-        them to discover in a mix.
+        reading that makes `0` mean centre.
+
+        **What it costs, stated correctly at the second attempt.** This
+        paragraph used to say that somebody arriving from Ardour's "Left" box
+        would expect `50` to mean half left. They will not: they will expect it
+        to mean **centre**, because that box runs 0 to 100 across the whole
+        field rather than off centre, and this field will put their track half
+        right instead. So the residual risk is not a side error, it is a track
+        moved by a string that meant it should not move, which is exactly what
+        `L50R50` is refused for below. The reading was corrected against the
+        Ardour source after an audit; the decision was not changed with it, and
+        that is a judgement rather than an oversight:
+
+        - Steinberg documents a bare figure for a pan position and Ardour does
+          not. Those two spin boxes are labelled "Left" and "Right" with a per
+          cent sign beside each, and neither is a position field.
+        - The tooltip on the knob says what a figure means and names the
+          forms, so the convention is on screen beside the control rather than
+          in this file only.
+        - Refusing a bare figure outright is the other defensible answer, and
+          `Research/BACKLOG.md` carries it as an open option with this
+          argument, so a later night can take it without doing the reading
+          again. What is not defensible is keeping the convention and
+          justifying it with the claim that was checked and found false.
 
         **The chevron reads as the side it points to, at either end.** Pro
         Tools only ever prints `<100` and `100>`, so `>50` and `50<` are a

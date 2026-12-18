@@ -526,11 +526,39 @@ text on any axis**, and the disagreement is the thing worth recording.
 | **Logic** | not sourced | `0` | not sourced | centre is 0, nothing else sourced |
 
 **The sharp end is what a bare unsigned number means, and there is no agreement
-at all.** `50` is 50 per cent right under Steinberg, 50 per cent left in
-Ardour's own "Left" spin box, and 50 per cent right in Ardour's stereo
-"Position" box, which is one program disagreeing with itself. A field that
-guesses puts a track on the wrong side of a mix with nothing on screen to say
-so.
+at all.** Under Steinberg's documented `-100 to 100`, `50` is half right. In
+both of Ardour's pan dialogs it is **dead centre**:
+`MonoPannerEditor::left_changed` is `v = 1 - _left.get_value () / 100`
+(`gtk2_ardour/mono_panner_editor.cc:100`) over a range of 0 .. 100, so 100 is
+hard left and 50 the middle, and `StereoPannerEditor::position_changed` is
+`v = _position.get_value() / 100` (`stereo_panner_editor.cc:106`), so 50 is the
+middle there too.
+
+**This entry had that wrong when it was written**, and the correction is worth
+more than the sentence. It said Ardour's "Left" box read `50` as half left and
+that Ardour's two dialogs disagreed with each other. They agree exactly and
+differ only in which end they count from, which an audit found and a sparse
+clone of Ardour at tag 9.11 confirmed line by line. The consequence is worse
+than what was described: the two documented readings of a bare `50` are not two
+sides of the mix, they are "half right" and "do not move this at all", so a
+field that guesses does not put a track on the wrong side, it moves a track
+that was meant to stay put. That is the same fault `L50R50` is refused for,
+which makes the choice below a closer call than this entry first made it look.
+
+**So it stays an open option**, with the argument written down so that a later
+night does not do the reading again:
+
+> **Refusing a bare unsigned figure in `parsePan`.** It was kept as "the right"
+> because Steinberg documents a bare figure for a pan position and Ardour does
+> not: Ardour's two boxes are labelled "Left" and "Right" with a per cent sign
+> beside each and neither is a position field, and the knob's own tooltip names
+> the forms. Against that: this header's rule for a string with two readings on
+> different sides of the mix is to refuse it, and one of these two readings is
+> no movement at all. Requiring a letter, a chevron or a sign on anything
+> non-zero would cost one character and close it. Not taken on 2026-12-18,
+> because the correction arrived on a pull request another session had already
+> audited and marked ready, and a silent behaviour change at that point is
+> worth less than a correct comment.
 
 **Three findings are citable absences, which are stronger than gaps:**
 
