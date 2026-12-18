@@ -266,10 +266,55 @@ MUTATIONS = [
      '        if (endOfNumber == begin)'),
 
     ('a side letter contradicted by a sign is accepted',
-     'L-50 is read as a position, and the two possible readings are on opposite sides of the mix',
+     'L-50 and L+50 are read as positions, and the two possible readings are on opposite sides of the mix',
      'ControlText.h',
-     '        if (side != 0 && parsed < 0.0)\n            return std::nullopt;',
-     '        if (false)\n            return std::nullopt;'),
+     "            if (signAt < s.size() && (s[signAt] == '+' || s[signAt] == '-'))\n                return std::nullopt;",
+     "            if (false)\n                return std::nullopt;"),
+
+    ('only the minus is refused beside a side letter, which is what shipped to the audit',
+     'L+50 is accepted as half left while a bare +50 is half right, so the contradiction the rule exists to refuse is resolved silently in favour of the letter',
+     'ControlText.h',
+     "            if (signAt < s.size() && (s[signAt] == '+' || s[signAt] == '-'))\n                return std::nullopt;",
+     "            if (signAt < s.size() && s[signAt] == '-')\n                return std::nullopt;"),
+
+    ('the sign guard reads the front of the string rather than past the space',
+     'L +50 is accepted as half left, because strtod skips the space the guard stopped at: the same fault one character along',
+     'ControlText.h',
+     """            while (signAt < s.size()
+                   && (s[signAt] == ' ' || s[signAt] == '\\t' || s[signAt] == '\\n'
+                       || s[signAt] == '\\v' || s[signAt] == '\\f' || s[signAt] == '\\r'))
+                ++signAt;""",
+     '            while (false)\n                ++signAt;'),
+
+    ('the per cent is taken off in front of the side letter only',
+     '50%L is refused while L50% is accepted, which is the comment claiming both orders and the code keeping one',
+     'ControlText.h',
+     "        if (side != 0 && ! s.empty() && s.back() == '%')\n            s.pop_back();",
+     "        if (false)\n            s.pop_back();"),
+
+    ('the per cent is taken off behind the letter unconditionally',
+     'two per cent signs are accepted, and a trailing space strip here would take 50 L as well, which this header refuses',
+     'ControlText.h',
+     "        if (side != 0 && ! s.empty() && s.back() == '%')\n            s.pop_back();",
+     "        if (! s.empty() && s.back() == '%')\n            s.pop_back();"),
+
+    ('the fader is given a step finer than the figure it prints',
+     'JUCE snaps a typed value after the parser returns it and reprints the snapped figure, so part of what was typed is thrown away: the step the fader shipped with until an audit found it',
+     'ControlText.h',
+     '    static constexpr double levelStep  = 0.0;',
+     '    static constexpr double levelStep  = 0.001;'),
+
+    ('the pan is given a step coarser than the figure it prints',
+     'a typed L33 comes back as L35, because the control cannot hold the position its own readout printed',
+     'ControlText.h',
+     '    static constexpr double panStep    = 0.01;',
+     '    static constexpr double panStep    = 0.05;'),
+
+    ('the trim is given a step coarser than the figure it prints',
+     'a typed +6.5 comes back as +6.0',
+     'ControlText.h',
+     '    static constexpr double trimStepDb = 0.1;',
+     '    static constexpr double trimStepDb = 0.5;'),
 
     ('the chevrons point the other way',
      "Pro Tools' <100, which is full left, is read as full right",
@@ -342,6 +387,26 @@ MUTATIONS = [
      'ControlText.h',
      "        while (first < last && (text[first] == ' ' || text[first] == '\\t'))\n            ++first;",
      "        while (false)\n            ++first;"),
+
+    ('the pan parser does not trim the space the per cent sign hides',
+     '"50 %" is refused, because the space the per cent was sitting in front of is never taken off',
+     'ControlText.h',
+     """        if (! s.empty() && s.back() == '%')
+            s.pop_back();
+
+        while (! s.empty() && (s.back() == ' ' || s.back() == '\\t'))
+            s.pop_back();
+
+        if (s.empty())
+            return std::nullopt;""",
+     """        if (! s.empty() && s.back() == '%')
+            s.pop_back();
+
+        while (false)
+            s.pop_back();
+
+        if (s.empty())
+            return std::nullopt;"""),
 
     ('the pan parser does not trim trailing space',
      'a field whose text arrives with a space after it is refused',

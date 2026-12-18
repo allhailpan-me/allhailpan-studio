@@ -630,16 +630,34 @@ int main()
         panIs ("50%<", -0.5, "a per cent sign in front of a trailing chevron");
         panIs ("c%",    0.0, "centre with a per cent sign, which the reorder must not lose");
 
-        // A space AFTER the per cent sign, which looks like a seventh spelling
-        // of the same thing and is the only case that needs the outer trim at
-        // all. Everywhere else the parser has a second trailing space strip
-        // further down, and strtod skips leading space of its own, so the outer
-        // one is doing nothing; here the '%' is not the last character until
-        // the outer trim has run, so without it the sign is never stripped and
-        // the figure is refused. Found by a mutation that survived the first
-        // version of this table.
+        // Space either side of the per cent sign, which looks like two more
+        // spellings of the same thing and is what keeps two separate trailing
+        // space strips in the parser honest. They were measured rather than
+        // argued, by running every string up to five characters over the
+        // alphabet that can matter through the parser with each strip disabled
+        // in turn: 1652 strings change without the outer one and 2068 without
+        // the inner one, so neither is the dead line the other makes it look.
+        //
+        //   "50% " needs the OUTER strip. Without it the '%' is not the last
+        //   character when the per cent is taken off, so it survives into the
+        //   number and the whole remainder then fails to be one.
+        //
+        //   "50 %" needs the INNER strip, which runs after the per cent comes
+        //   off and takes the space the per cent was hiding.
+        //
+        // A marker makes the outer one look dead, because the second per cent
+        // strip behind the marker covers for it, which is why these cases are
+        // written WITHOUT a side letter as well as with one. The bare form is
+        // the one that found the gap: a mutation removing the outer strip
+        // survived this table while it held only "R50% ".
         panIs ("R50% ",   0.5, "a per cent sign with a space after it");
         panIs ("L50%\t", -0.5, "a per cent sign with a tab after it");
+        panIs ("50% ",    0.5, "a bare figure, a per cent sign and a space after it");
+        panIs ("50%\t",   0.5, "the same with a tab");
+        panIs ("0% ",     0.0, "centre spelled with a per cent sign and a space");
+        panIs ("50 %",    0.5, "a space in front of the per cent sign");
+        panIs ("50\t%",   0.5, "a tab in front of the per cent sign");
+        panIs ("R50 %",   0.5, "a side letter and a space in front of the per cent sign");
 
         // Space, where it is allowed and where it is not.
         panIs ("L 50",   -0.5, "a space between a side letter and its number");
