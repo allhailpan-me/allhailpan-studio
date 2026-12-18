@@ -2,6 +2,52 @@ Your meters hold the loudest level they saw on a line across the bar, and a red 
 
 ## Since v0.13.0
 
+**You can read what a pan knob is set to, and type a figure into a fader.**
+
+Three of the four controls on a mixer strip had no number on them. The pan knob
+had none anywhere, not even in a tooltip, so the only way to tell where a strip
+sat was to look at the angle of a knob thirty pixels across: no way to match two
+tracks, no way to tell a nudge from a shove, no way to write a position down and
+come back to it. The fader printed a figure and would not take one. The trim
+printed its figure in a tooltip, with a third set of rules for how a number gets
+printed in the same mixer.
+
+All three now have a readout under them that you can read and click into. The
+pan reads **C** in the middle and **L** or **R** and the per cent off centre
+either side, so a vocal sitting a little right of centre is R12 rather than a
+guess. Type **L50**, **50L** or **-50** for half left, **R50**, **50R** or
+**+50** for half right, and **C** or **0** for the middle. A figure with no side
+on it, a bare 50, is read as half right, which is what Steinberg's studios mean
+by it; the one thing worth knowing is that Ardour means the middle by the same
+number, so if you have come from there, put a letter or a sign on it. The fader
+and the trim read in decibels, and you can type into both, which is what lets
+you set a trim to exactly -3.5 to match two takes instead of easing a knob round
+and hoping.
+
+The strips are a little taller to make room, and the grid scrolls, so nothing
+has gone missing. The master strip paid for its readout out of fader travel,
+about twenty pixels, which is the one place in this change something got smaller
+rather than larger.
+
+Two faults turned up while this was built and both are worth knowing about,
+because they are the kind that do not announce themselves.
+
+The fader quietly rewrote figures you typed. The control had a step on it from
+when it was drag only, and the studio snapped a typed figure to that step before
+printing it back, so three hundred and fifty one of the thousand figures the
+readout can show came back as a different figure: type -72.0 and it showed
+-71.8, type -89.9 and it showed -inf. The send beside it had already had exactly
+this fixed the day before, in the same file, with a comment explaining why. The
+fader had been left out. The step is gone, and there is now a test that no
+control in the mixer may have a step finer than the figure it prints.
+
+And a figure on this very page was wrong twice before it was right. The pan
+convention was justified by a reading of how Ardour's own pan dialogs behave,
+and the reading was wrong; the correction says plainly what they do, which
+matters because it makes the remaining risk a track that was meant to stay put
+moving, rather than a track moving to the wrong side. The decision was kept and
+the reasoning was fixed, which is the way round that keeps a studio honest.
+
 **A MIDI file that carries film or video timing now imports at the right
 speed.**
 
