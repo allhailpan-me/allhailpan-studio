@@ -198,6 +198,17 @@ public:
         breaks that and brings the even harmonics in, which is the difference
         between a hollow sound and a full one, and is the control that is
         missing from most software folders.
+
+        The offset is on the signal and not on the curve, so a nonzero symmetry
+        leaves a constant at the output: measured at a drive of three with
+        silence going in, 0.3827 at a symmetry of 0.25 and 0.7071 at a half.
+        `Fx/Saturator.h` deliberately does the opposite with its bias, and its
+        comment gives the reason in terms that apply here too. Which of the two
+        is right for a folder is an open question rather than an oversight, and
+        `Research/BACKLOG.md` carries it with the measurement and the argument
+        both ways. It is written down here because the next person to read
+        these two headers together will otherwise read the difference as a
+        mistake in one of them.
     */
     void setSymmetry (double offset) noexcept
     {

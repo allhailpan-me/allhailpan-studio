@@ -1,5 +1,63 @@
 # Research backlog
 
+## Open question: the folder's symmetry leaves a large DC offset, and the saturator beside it deliberately does not
+
+Found while auditing `Source/Fx/WaveFolder.h` on 2026-12-18. **Not fixed**,
+because fixing it changes the sound of shipped presets, which is a decision
+about the instrument rather than a hardening fix. It is recorded with the
+measurement and the argument on both sides so that whoever takes it has both.
+
+`WaveFolder::foldSample` puts the symmetry on the signal:
+
+```
+const double x = input * drive + symmetry;
+```
+
+`Fx/Saturator.h`, next door, deliberately puts its bias on the curve instead,
+`g(u) = f(u + bias) - f(bias)`, and its class comment says why in terms that
+apply word for word to the folder: "A DC offset into a filter wastes its
+headroom and into a gate it is a thump at every note."
+
+Measured on the folder at a drive of three, silence going in, reading the
+steady output:
+
+| symmetry | output at silence |
+|---|---|
+| 0.10 | 0.1564 |
+| 0.20 | 0.3090 |
+| 0.25 | 0.3827 |
+| -0.35 | -0.5225 |
+| 0.50 | 0.7071 |
+| 0.80 | 0.9511 |
+
+0.25 and -0.35 are not hypothetical: they are what two shipped presets in
+`PanOneParams.h` set. And `Synth/Voice.h` puts the folder **before** the gate on
+purpose, so this offset goes into exactly the place the saturator's comment
+names.
+
+**The case for changing it.** Subtracting `foldOnce (symmetry)` would remove the
+constant and change no harmonic at all, because DC is not a harmonic: the even
+harmonics the control exists to bring in are untouched by it. The folder would
+then pass through the origin at every symmetry, the way the saturator does, and
+the two sibling headers would stop disagreeing about the same question.
+
+**The case for leaving it.** A wavefolder is a memoryless nonlinearity and an
+offset into one really does produce an offset out of it, which is what the
+hardware does; analogue modules are AC coupled downstream and this studio is
+not. The header claims only "an offset added before folding", which is exactly
+what it does, so nothing here is a comment disagreeing with its code.
+
+**What would decide it.** Whether a note with a nonzero symmetry has an audible
+thump at its attack and release, which is the saturator's stated reason and is
+measurable on a rendered note rather than arguable. Note that the voice's
+amplitude envelope scales the offset along with everything else, so the offset
+does not appear as steady DC in a bounce: it appears as the envelope's own shape
+at the output, which is the thump.
+
+It is deliberately not given a test that pins the present behaviour. A test that
+pins a number nobody has decided about turns an open question into a settled
+one, and this one is not settled.
+
 ## Standing question: what verifying v0.14.0 found, including a macOS runner that never arrived
 
 **v0.14.0 is published and every check it is meant to pass, it passes**, but it
