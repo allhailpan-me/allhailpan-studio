@@ -1,5 +1,90 @@
 # Research backlog
 
+## Standing question: what verifying v0.14.0 found, including a macOS runner that never arrived
+
+**v0.14.0 is published and every check it is meant to pass, it passes**, but it
+did not on the first attempt and the fault is worth writing down because it will
+happen again.
+
+Run **50291338228**, dispatched on `main` at `3cc2847e`:
+
+- The tag `v0.14.0` points at **`3cc2847e`**, which is `main`'s head carrying the
+  decision entry, and the release is neither a draft nor a pre-release. There is
+  exactly one `v0.14.0` release and exactly one dispatch today, checked before
+  dispatching and after.
+- All three archives are attached and all three are real: Windows 6,444,807
+  bytes holding `ALLHAILPAN Studio.exe`, Linux 8,383,522 holding
+  `ALLHAILPAN Studio`, macOS 11,081,788 holding an `.app` whose executable is a
+  fat binary with both an x86_64 and an arm64 slice, which is what the Downloads
+  table claims. Each was fetched and opened rather than read off the release
+  page.
+- `releases/latest` has moved: all three fetch **200** through the redirect and
+  it resolves to `v0.14.0`, so the website's download links reach this version.
+- The Windows job is green and printed
+  `-- ASIO support enabled from .../asiosdk/ASIOSDK` **in this run**, at
+  12:21:42Z, rather than in an earlier one.
+- The body is an exact prefix of `RELEASE_NOTES.md`, so it is the notes rather
+  than an empty string or a commit list, and `## Since v0.13.0` is whole inside
+  it.
+
+**The macOS job was cancelled on the first attempt, and the release was live for
+49 minutes with a download link that returned 404.** That is the part that would
+have been missed by reading the run's own summary, which says only "cancelled".
+The job record names the fault: `runner_name` empty, `steps` an empty list,
+started 12:19:18Z and cancelled 12:34:20Z without ever beginning step one. It
+never got a macOS runner. Nothing was wrong with the code, which the same commit
+had already proved green on macOS twice, and re-running the failed job got a
+runner at 12:53:59Z and finished green at 13:23:49Z. Measured directly, the
+macOS download through `releases/latest` returned **404** at 12:43Z and 200 at
+13:24Z.
+
+Three things follow from it.
+
+**A cancelled job is not a failed job and not a slow one, and the three are told
+apart by the job record rather than by the word.** An empty `runner_name` with
+zero steps is a runner that never arrived. A real build failure has steps with a
+red one among them, and that is `build-doctor`'s work; this is a re-run.
+
+**The failing mode of this workflow is a partial release rather than no
+release.** Each platform job attaches its own archive to the same tag, so the
+tag, the release and the body are created by whichever job finishes first and
+the page goes live complete except for the missing platform. A release with a
+platform missing is worse than no release, and this one was exactly that for
+49 minutes. Nothing announced it: the run's conclusion was `failure` while the
+release page looked finished to anybody who did not count the archives.
+**Count the archives, and fetch each one through the redirect.**
+
+**And re-running the failed job is the right remedy rather than a second
+dispatch.** It builds the same commit, attaches the one missing archive, and
+leaves the tag and the body alone. A second dispatch of the same tag would
+rebuild all three and race the existing release.
+
+**The body is still truncated, now by 23,756 characters**, which is the defect
+the 12-11 entry found and measured at 10,312. `RELEASE_NOTES.md` is 148,755
+characters and the cap is 125,000. What `e5c1496` changed is what the cut
+reaches: `## Downloads`, `## Before you run it` and `## Known limitations` are
+above the version history now and are all three present in the published body,
+where at v0.13.0 they were gone. The cut lands mid sentence inside
+`## Since v0.4.0` and takes the tail of it, `## Since v0.3.1`, `## Since v0.3.0`,
+`## Since v0.2.0`, `## Fixed in this release` and `## Before this release`. All
+old history, nothing this release is about, and nothing a new reader needs.
+
+One detail for whoever measures this next, because it moved between the two
+attaches and could be read as the cap moving. The first attach stored the body
+with CRLF line endings and 124,999 characters of them, which is 123,154
+characters of the file, so 1,845 fewer than the cap suggests got through. The
+re-attach stored LF and 124,999 characters of the file. So the budget is
+125,000 characters of whatever GitHub decides to store, and measuring the
+published body against the file is the only honest check: counting the file
+alone would have been wrong by the number of lines in it.
+
+**The length check still does not exist in CI**, and it has now shipped four
+releases running. It is one comparison of the file's length against the
+published body's, and every verification so far has checked that the body is
+the notes without checking how much of them arrived.
+
+---
+
 ## Standing question: answered on 2026-12-18 by cutting v0.14.0, as three deferrals running said it had to be
 
 **v0.14.0 is going out.** The last tag is **v0.13.0**, cut on 2026-12-11, and
