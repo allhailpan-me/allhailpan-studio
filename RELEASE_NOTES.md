@@ -29,6 +29,52 @@ Not code-signed, so every operating system will complain. Nothing is wrong with 
 
 Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
+## Since v0.14.0
+
+**VCA masters: one fader over several strips, and it cannot lose the balance
+underneath it.**
+
+Getting a rough mix meant moving faders one at a time. Four strips of drums are
+four drags to pull the kit down 2 dB, and the moment you do it by hand the
+balance you spent twenty minutes setting inside the kit has moved, because no
+two drags are the same size. There was nothing in the mixer that moved a group
+of strips together at all.
+
+There are four VCA masters now, in a column beside the mixer. Right click any
+strip and pick one under **Scaled by**, and that master scales it. Pull the
+master down 3 dB and every strip under it goes down 3 dB: not three and a bit,
+exactly 3, so the balance you set inside the group is exactly where you left it.
+Each master says how many strips are under it, so a fader that is doing nothing
+looks like one, and unity is marked by double clicking, which puts it back to no
+change at all.
+
+The reason it holds the balance is that a master does not touch your faders. It
+is a second gain stage sitting after them, so your own fader positions are never
+rewritten and there is nothing to drift. That also means a master can take a
+group above the +10 dB a fader stops at: a strip at +6 dB under a master at
++6 dB really is at +12 dB, because the master is a separate gain and not a
+remote control for your fader.
+
+Taking a master away keeps the level you were hearing rather than jumping. The
+master's contribution is folded into that strip's own fader, so choosing **No
+VCA master** on a strip held 6 dB down leaves it where it was instead of
+throwing it 6 dB louder mid mix. The one case it cannot keep is a strip that was
+above +10 dB with its master, since no fader reaches there, and when that
+happens the studio says so and says by how much rather than quietly dropping it.
+
+A post fader send follows the master, so a reverb stays in proportion when you
+ride a group. A pre fader send does not, which is what you want from a send
+whose level is meant to stay put. The master reaches a bounce exactly as it
+reaches the speakers: it is applied in the one place the fader, the pan and solo
+already meet, so a mix cannot come out of an export different from the one you
+heard.
+
+A project saved before this opens exactly as it was, with nothing grouped and
+every master at no change. A project saved with this will not open in v0.14.0 or
+earlier, and that is deliberate: an older build would drop the masters and bring
+a mix that was being held 6 dB down back 6 dB up on every strip in the group,
+which is not something you would want it to do quietly.
+
 ## Since v0.13.0
 
 **You can read what a pan knob is set to, and type a figure into a fader.**
