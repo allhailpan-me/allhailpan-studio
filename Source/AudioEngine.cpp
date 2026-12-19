@@ -1163,6 +1163,36 @@ double AudioEngine::getVcaPosition (int vca) const noexcept
     return (double) vcaPositions[(size_t) vca].load();
 }
 
+void AudioEngine::setInsertVolumeAndVca (int index, double position, int vca) noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    // Both stores under the graph lock, because `insertTargets` reads the
+    // fader and the assignment in one expression and a block that caught them
+    // half applied would be heard. The declaration has the figures, measured
+    // in Tests/VcaProbe.cpp: a dip reaching 50 dB one way round and a jump
+    // reaching 70 dB the other, and a strip sitting 9.5 dB above where it was
+    // while an alert box tells the reader it got quieter. The audio thread
+    // only tries this lock, so a block either sees both of these or neither.
+    //
+    // Nothing here allocates, and the arithmetic stays outside: the caller
+    // hands in a position already worked out, so what runs under the lock is
+    // two atomic stores and a clamp.
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+
+    controls[(size_t) index].volume.store ((float) std::clamp (position,
+                                                               FaderLaw::minPosition,
+                                                               FaderLaw::maxPosition));
+
+    controls[(size_t) index].vca.store (Vca::resolveAssignment (index, vca, kNumInserts));
+
+    // Still no updateLatency, for the reason setInsertVca gives: a VCA has no
+    // inputs, outputs, inserts or sends, and a fader position has never been
+    // in the compensation graph either. The lock here is about two writes
+    // being seen together, not about the graph changing shape.
+}
+
 void AudioEngine::setInsertMeterPoint (int index, MeterTap::Point point) noexcept
 {
     // Insert 0 is refused rather than clamped to the default, so that a caller

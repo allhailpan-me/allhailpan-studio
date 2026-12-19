@@ -451,6 +451,45 @@ public:
     void   setVcaPosition (int vca, double position) noexcept;
     double getVcaPosition (int vca) const noexcept;
 
+    /** A strip's own fader position and its VCA assignment, changed together
+        as one thing the audio thread cannot see half done.
+
+        **This exists because those two are read in one expression.**
+        `insertTargets` multiplies the strip's own gain by its master's, so a
+        caller that writes one and then the other leaves a window in which the
+        audio thread latches the new fader position against the old master.
+        Both orders are wrong and neither is wrong safely. Baking the fader
+        before clearing the assignment applies the master twice, which is a dip
+        reaching 50 dB. Clearing the assignment first drops the master's
+        contribution for that block, which is a jump reaching 70 dB. Both
+        figures are measured over the whole of both travels, for strips that
+        were audible to begin with, by `Tests/VcaProbe.cpp`.
+
+        The window is not hypothetical and it is widest where it does the most
+        harm. Unassigning a strip whose composite was over the ceiling puts up
+        an alert box between the two writes, and building a window takes longer
+        than a block lasts, so there the intermediate is certain to be heard
+        rather than merely possible. The probe's worked case: a strip at
+        +0.5 dB under a master at +10 dB is heard at +10.5 dB, sits at +20 dB
+        for as long as the box takes to appear, and settles at +10 dB, while
+        the box says it lost 0.5 dB. That is 9.5 dB into the master chain on a
+        strip already near full scale, with a dialog on screen stating the
+        opposite. Resetting a strip to its defaults had six lock taking engine
+        calls between the two writes, which guarantees the same thing on any
+        buffer size.
+
+        So the pair goes under `graphLock`, which is the engine's existing
+        answer for a change the audio thread must see whole: the device
+        callback only ever tries that lock and skips the block if it cannot
+        have it, so a block either sees both writes or neither. It is held for
+        two stores and one `Vca::bakeIn` at the call site, which is less work
+        than `updateLatency` already does under it.
+
+        `position` is clamped to the travel, like every other way into this
+        atomic. `vca` is resolved rather than trusted, exactly as
+        `setInsertVca` resolves it and for the same reason. */
+    void setInsertVolumeAndVca (int insert, double position, int vca) noexcept;
+
     /** Where one strip's meter reads. See MeterTap.h.
 
         THIS MUST NEVER REACH THE COMPENSATION GRAPH, and it is the same rule

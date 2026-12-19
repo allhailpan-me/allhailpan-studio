@@ -2031,6 +2031,30 @@ private:
                     // un-assigning we apply the master-value permanently", and
                     // Avid's coalescing is the same idea.
                     //
+                    // **Except on a strip whose own fader is being automated,
+                    // where it does not hold and cannot be made to from here.**
+                    // Said plainly because the sentence above is in capitals
+                    // and would otherwise be read as covering every strip. The
+                    // bake in writes the fader position, and a volume lane
+                    // writes the same atomic once a block from the audio
+                    // thread, in playback and in renderOffline alike
+                    // (AudioEngine::applyCurve, the insertVolume case). So on
+                    // a strip with a volume lane under the play head the baked
+                    // position survives less than a block: the fader shows the
+                    // right answer, the next refresh snaps it back to the
+                    // curve, and the level jumps by what the master was
+                    // contributing after all.
+                    //
+                    // Not fixed here, because every way of fixing it is a
+                    // decision about what automation means rather than a
+                    // repair: offsetting the whole lane, refusing the bake in
+                    // and saying so, or letting the lane win silently are
+                    // three different studios' answers and the references do
+                    // not settle it. An automated fader behaving as the lane
+                    // says is also the established behaviour everywhere else
+                    // in this studio, including when somebody drags the fader
+                    // itself. It is in Research/BACKLOG.md with the figures.
+                    //
                     // An audit caught this missing. `Vca::bakeIn` was written,
                     // documented at length and tested over forty thousand
                     // cases, and nothing called it, so three comments and the
@@ -2056,13 +2080,26 @@ private:
                     // does not copy.
                     if (wanted == Vca::none && Vca::isVca (had))
                     {
-                        auto& ctl = safe->owner.engine.insert (safe->index);
-
                         const auto baked = Vca::bakeIn (
                             (double) ctl.volume.load(),
                             safe->owner.engine.getVcaPosition (had));
 
-                        ctl.volume.store ((float) baked.position);
+                        // The new fader position and the cleared assignment go
+                        // in together, because the audio thread multiplies
+                        // them in one expression. Written as two stores, a
+                        // block landing between them latches the baked fader
+                        // against the master that is still assigned, which is
+                        // the master's contribution applied twice. An audit
+                        // measured it at a dip reaching 50 dB, and found this
+                        // branch to be the worst case rather than the rare
+                        // one: the box below takes longer to build than a
+                        // block lasts, so on exactly these strips the
+                        // intermediate was certain to be heard. A strip at
+                        // +0.5 dB under a master at +10 dB sat at +20 dB while
+                        // the box said it had lost 0.5 dB. See
+                        // AudioEngine::setInsertVolumeAndVca.
+                        safe->owner.engine.setInsertVolumeAndVca (
+                            safe->index, baked.position, Vca::none);
 
                         // What the ceiling cost, said out loud. It is the one
                         // case where what you hear cannot be preserved: a
@@ -2087,8 +2124,13 @@ private:
                                     + juce::String (baked.lostDb, 1)
                                     + " dB quieter than it was. Nothing else moved.");
                     }
-
-                    safe->owner.engine.setInsertVca (safe->index, wanted);
+                    else
+                    {
+                        // Assigning, or swapping one master for another, is a
+                        // single store and needs nothing holding it together:
+                        // the fader is not being written at all.
+                        safe->owner.engine.setInsertVca (safe->index, wanted);
+                    }
 
                     // The whole mixer, not this strip. The VCA column counts
                     // its members off the strips, so assigning one changes a
@@ -2197,7 +2239,13 @@ private:
 
                 if (result == 2)
                 {
-                    ctl.volume.store ((float) FaderLaw::unityPosition);
+                    // Insert 0 takes no VCA, so its fader is the only one here
+                    // that can be put back on its own. Every other strip's
+                    // goes back through the engine together with its
+                    // assignment, below, for the reason that comment gives.
+                    if (safe->index == 0)
+                        ctl.volume.store ((float) FaderLaw::unityPosition);
+
                     ctl.pan.store (0.0f);
 
                     // Through the engine, and taking the solo state with it: a
@@ -2239,7 +2287,19 @@ private:
                         // where a reset puts it. Preserving what you hear is
                         // the right answer when somebody removes a master and
                         // the wrong one when they ask for the strip's defaults.
-                        safe->owner.engine.setInsertVca (safe->index, Vca::none);
+                        //
+                        // The fader goes back to unity in this same call rather
+                        // than at the top of the branch, and that is not
+                        // tidiness. The two are read in one expression on the
+                        // audio thread, and six lock taking engine calls used
+                        // to sit between them, so a block landing in that gap
+                        // latched a fader already at unity against a master
+                        // still assigned: resetting a quiet strip under a
+                        // master at +10 dB swelled it toward +10 dB before it
+                        // settled at unity. An audit found it. See
+                        // AudioEngine::setInsertVolumeAndVca.
+                        safe->owner.engine.setInsertVolumeAndVca (
+                            safe->index, FaderLaw::unityPosition, Vca::none);
 
                         // And the monitoring override, by the same argument
                         // again. The audit that found the input stage missing
