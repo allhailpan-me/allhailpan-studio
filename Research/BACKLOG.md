@@ -928,6 +928,96 @@ case does, and to ship it with no authority behind it.
 - Four VCA faders and a per strip assignment menu in `MixerComponent.h`.
 - `Tests/VcaGroupTest.cpp`.
 
+### What the audit found, which was a fault of exactly this project's shape
+
+The `auditor` agent was given the diff and `CLAUDE.md`. It compiled and ran the
+test, mutation tested the header fifteen ways under the real sanitizer flags,
+read both mixing loops end to end, and cloned Ardour at the pinned commit to
+check every citation. Four findings, and the first is the one worth keeping.
+
+**`Vca::bakeIn` had no caller.** It was written, documented at forty lines and
+swept over forty thousand randomised cases, and nothing in the studio reached
+it. So unassigning a strip did the exact thing the header says was rejected: a
+strip under a master 6 dB down jumped 6 dB louder the moment the menu closed,
+slewed over the gain ramp so it did not even click to announce itself, and a
+strip under a master at the bottom of its travel went from silent to full
+level. Three comments, this backlog entry and the longest section of the test
+all described the behaviour that was missing.
+
+**That is worse in a test than in a comment, and it is worth being precise
+about why.** The test passed and was right to pass: the property it asserts is
+true of the function. The function was reachable from nothing. So the suite
+reported `bake in: 30829 exact, 2205 clamped at the ceiling, 4805 silent` and a
+reader concluded the studio did what the header said. A property that holds of
+a function nothing calls is the strongest available form of a test that would
+still pass if the code were wrong, and **it cannot be seen from inside the test
+at all**: no amount of strengthening the assertions would have found it. What
+finds it is asking who calls the thing, which is what a reader who has not
+spent the last hour convincing themselves it is right does first. The mutation
+harness reported every breakage of `bakeIn` caught while it was wired to
+nothing, which is the clearest demonstration yet that a mutation harness over a
+header says nothing about whether the header is connected. `vca-mutations.py`
+now says so in its own preamble.
+
+**An unreadable assignment landed on the first master.** `getIntAttribute` is
+`String::getIntValue`, which gives 0 for text that is not a number, and 0 was a
+valid VCA, so a file carrying `vca="drums"` opened with that strip under VCA 1
+while the comment above the line claimed it prevented exactly that. This is the
+rule CLAUDE.md already records costing this project a month in
+`PanOne::setStateInformation`, where the remedy is to order every choice list
+so its first entry is the safe fallback. That remedy was unavailable, because
+`none` is deliberately -1 so an assignment is one atomic with no flag beside
+it, so the file's numbering is shifted instead: `Vca::toStored` and
+`fromStored` make the file one based, and zero, which is where a parse failure
+lands, is none.
+
+**The VCA column made eight strips unreachable.** It takes 196 pixels off the
+strip grid, and the mixer window's minimum was still 700. At that width the
+grid is left 82 pixels while its own layout floors at two 66 pixel columns, and
+the viewport shows no horizontal scrollbar, so half the inserts were a ten
+pixel sliver nothing could click. The minimum is 756 now. The justification
+written into the width constant, that the grid simply scrolls sooner, holds
+everywhere except at that floor, which is exactly where the minimum sat.
+
+**"A factor of twelve" was a factor of four**, in the test's own comment, while
+the test's own output had been printing 0.01875 against 0.07500 all along. A
+number that is present, plausible and wrong, in the direction that flattered
+the check beside it.
+
+The audit also confirmed, so a later night does not redo it: `positionToGain`
+is called in exactly three places in `Source` outside its own header, the
+engine's only reader of a strip's fader position is `insertTargets`, and its
+only readers are `processInsert` and `latchGainRamps`, both of which the export
+path goes through, so there is no playback against export divergence. A pre
+fader send does not follow a VCA and a post fader one does, at both taps and in
+both paths. Nothing allocates, locks or logs on the audio thread, and `ctl.vca`
+is gated by `isVca` before it indexes, so a torn pair cannot go out of range.
+And it verified every Ardour citation against the pinned commit, including the
+reproduction, to the digit.
+
+### The probe, which the audit asked for by its absence
+
+The rejection of a route group rests on a claim about somebody else's code, and
+there was nothing in the tree that rechecked it. `Tests/VcaProbe.cpp`
+reimplements `GainControlGroup::set_group_value` from the pinned Ardour commit
+and measures it. It reproduces the figures quoted above exactly: 0, +3 and
++5 dB dragged to +4 land on 4.000, 4.021 and 6.021, and dragged back to 0 give
+0.000, 0.021 and 2.021, so the offsets are gone for good. It then runs the same
+three strips under this studio's VCA and shows the offsets held at 0, +3 and
++5 at every master position, including the one whose composite is +15 dB, which
+is five decibels past anything a fader here can reach. And it shows the second,
+inconsistent behaviour: a group with one member already on the rail refuses the
+whole move, dragged fader included.
+
+### Mutation testing
+
+`Research/vca-mutations.py`, eighteen mutations, **18 caught, 0 survived**,
+compiled with the sanitizers exactly as `Tests/run.sh` has them. The load
+bearing one is the first: the arithmetic done in fader travel rather than in
+decibels, which is the version somebody would most likely write and which
+passes every "they all moved together" check. It fails four separate checks in
+the test, so that claim is verified rather than asserted.
+
 ### What is deliberately not in it
 
 - **No clamp on the composite.** A track at +6 dB under a VCA at +6 dB really is
