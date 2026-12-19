@@ -7,6 +7,25 @@ Newest first.
 
 ---
 
+## 2026-12-19: the VCA master, merged the same day
+
+### What is being looked at
+
+`Source/VcaGroup.h`, `Tests/VcaGroupTest.cpp`, and the engine, mixer and
+project IO changes that came with them in #122, merged this morning. It is the
+newest merged work in the tree, it touches mixer gain, the audio thread and the
+file format, and no night has audited it. The brief's first heading is
+exhausted: `Fx/Unit.h` is still the only JUCE free header in `Source` with no
+test, and seven previous nights have recorded the same reason for setting it
+aside, so this run takes the brief's third heading instead.
+
+### In progress
+
+Reading the header, the test and the engine and loader diffs. Mutation results
+to follow.
+
+---
+
 ## 2026-12-18: the folder's clean range, and the voice that multiplies it
 
 ### What is being looked at
