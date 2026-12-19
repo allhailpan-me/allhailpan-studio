@@ -1018,6 +1018,23 @@ decibels, which is the version somebody would most likely write and which
 passes every "they all moved together" check. It fails four separate checks in
 the test, so that claim is verified rather than asserted.
 
+### How it came out
+
+Merged as #122. CI green on the suite, `windows-latest` and `ubuntu-latest`,
+both on the pull request head and on `main` after the squash. `macos-latest`
+was still `in_progress` more than an hour after it started, on both commits,
+which is the same runner behaviour the 12-18 verification entry recorded.
+
+The local suite ran in full: **68 test programs, all passed**, which is what
+says the new header did not break anything already here.
+
+**No release cut**, and the reason is the macOS runner rather than the change.
+v0.14.0 shipped on 2026-12-18, so this would be the first user visible change
+since it, and the rule is not to publish unless all three platforms built. Two
+did. The condition for a later night: if the macOS runner is producing builds
+again, this is worth shipping on its own, because it is a mixing feature
+somebody notices the first time they pull a group down.
+
 ### What is deliberately not in it
 
 - **No clamp on the composite.** A track at +6 dB under a VCA at +6 dB really is
