@@ -788,6 +788,163 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-19: a VCA master, which is the one grouping model with no undefined edge
+
+### What was looked at
+
+Nine pull requests are open, every one of them the hardening lane's, and not one
+has been touched since 2026-11-13 while `main` has reached #121 with that lane's
+newer work merged under different numbers. Between them they still hold
+`RELEASE_NOTES.md`, `Project.h`, `MainComponent.cpp`, `PlaylistComponent.cpp`,
+`PianoRollComponent.cpp`, `Meter.h`, `SongLength.h`, `LoudnessMeter.h`,
+`TruePeak.h`, `Punch.h`, `NoteSelection.h`, `LatencyGraph.h`, `Envelope.h`,
+`Spectrogram.h`, `Fx/Svf.h` and `Fx/BellMatch.h`. `Source/Synth` and `Source/Fx`
+are built by hand and out of bounds whatever the pull requests say.
+
+**That hold is now the single biggest thing standing in this lane's way, and it
+is worth stating plainly rather than recording for a seventh night.** The two
+files it costs most are `Project.h` and `MainComponent.cpp`, which between them
+are where every new piece of saved state and every piece of menu wiring has to
+go. Five weeks of nights have each picked the best thing reachable without them.
+Automation recording has been named "the strongest candidate in the whole
+project" by three separate nights and deferred by all three on those two files.
+Loudness normalisation on export has now been deferred nine nights on one
+constructor call in `MainComponent.cpp`. This is a decision for the owner and
+not for this lane: closing nine abandoned pull requests is the hardening lane's
+work, and overriding a stated rule on its own initiative is not something an
+unattended session should do. It is in tonight's summary to him.
+
+| Candidate | Verdict |
+|---|---|
+| **A VCA master, with Pro Tools' and REAPER's dB summing** | **Chosen.** Named free on files and "real on merit" by the 12-10 entry and left listed rather than rejected ever since. The research then reversed what was going to be built: a grouping model was going to be a route group, and it is a VCA instead, for the reasons below. It needs `AudioEngine`, `MixerComponent.h`, `ProjectIO.cpp` and a new header, and every one of those is free. |
+| A route group with relative gain linking | **Researched in full and rejected tonight on the strength of what the research found.** This is the thing that was going to be built. No manufacturer documents what happens when a group move pushes a member past the end of its travel, and Ardour, the only readable reference implementation, destroys the members' offsets permanently when it happens and cannot restore them by moving back down. Building it would have meant inventing the load bearing rule and shipping it as though it were established. The detail is below, because a rejection this specific is worth keeping. |
+| Automation recording, with Pro Tools' Touch and Latch modes | **Still the strongest candidate in the project, blocked twice over for a sixth night.** `AutoLane` is `Project.h`, the commit discipline is `MainComponent::changeListenerCallback`. |
+| Loudness normalisation on export | **Deferred, tenth night, on the same single file hold.** `ExportJob` still takes its depth and dither as constructor arguments written in `MainComponent.cpp`. The meter it would need is already built and verified. |
+| A per strip delay to time align two microphones | **Deferred, tenth night.** Still `LatencyGraph.h`, still held by #72. Worth saying that this is the one on the list that would matter most to this owner's own tracking, since he mics a cab and takes a DI. |
+| Markers and a tempo map | Still `Project.h`, and still bigger than one night each. |
+| A compressor | Still the largest single missing effect, still out of lane while `Fx` is built by hand. |
+| More than two sends per insert | Still `Project.h`: `kNumSends` reaches the project file and the undo capture. |
+| A per send panner | Deferred, fourth night. A send's state is `Project.h`. |
+
+### What the research found, and why it reversed the plan
+
+`dsp-researcher` read the Ardour source at tag 9.11, commit
+`4f6d47efb69fe3f3a9508084530af16869fd7c98`, with Ardour's own manual from its
+`manual` repository, Avid's Pro Tools Reference Guide, PreSonus' Studio One
+manual, Cockos' REAPER User Guide 7.26c, Steinberg's Cubase help, Apple's Logic
+Pro guide and Lawo's mc²56 console documentation.
+
+**Three findings, and the second one is the one that changed the design.**
+
+**Relative linking means a constant offset in decibels, and nothing works in
+fader travel.** This is unanimous and it is the one part of the whole subject
+with no disagreement in it. Ardour converts travel to gain in the GUI before the
+group arithmetic ever sees it, and says so in its own type system:
+`ParameterDescriptor::is_linear()` returns false for `GainAutomation`, so
+`compute_delta` returns a ratio rather than a difference. REAPER states it in
+words, "VCA follow tracks will have their volume dBs added to that of the VCA
+lead track". Studio One states it in words, "maintaining the correct dB value
+relationships among the faders". Ardour's manual states it in numbers: two
+tracks at -3 and -1 dB, move the first to -6 and the second goes to -4. This
+studio's fader has unity at three quarters of its travel and a +10 dB ceiling,
+so equal travel is emphatically not equal decibels, and an implementation
+written in travel would be this project's favourite shape of fault: everything
+would move together, every number would look plausible, and the relationships
+somebody had set up would drift a little every time they touched the control.
+
+**Nobody documents what happens at the ends of the travel, and the one readable
+implementation gets it wrong.** Avid, Steinberg, PreSonus, Apple, Harrison and
+Lawo are all silent on it. Ardour's `GainControlGroup::set_group_value` in
+`libs/ardour/control_group.cc` clamps the followers to the group's remaining
+headroom and then passes the dragged control the full unclamped request anyway,
+two lines apart: line 361 sets the primary to `val`, line 373 moves the rest by
+the clamped `factor`. The agent reproduced the algorithm numerically. Three
+members at 0, +3 and +5 dB, drag the first to +4, and they land on +4.000,
++4.021 and +6.021, so offsets of 0, +3 and +5 have become 0, +0.02 and +2.02.
+Dragging back to 0 gives 0.000, +0.021 and +2.021. **The offsets are gone for
+good, and the invariant Ardour's own manual states in words is the exact thing
+its code does not hold.** There is a second, separate behaviour for a member
+already sitting on the rail, where the whole move including the dragged fader is
+refused outright, so the model is not even internally consistent. And
+`GainControl::inc_gain` resurrects a member sitting at silence to -120 dB, under
+a comment its own author wrote as `// really?! what's the idea here?`.
+
+**A VCA cannot have that fault, because it never writes a member's gain.** It is
+a second gain stage that multiplies what the member's own fader is already
+doing, so every member's own value stays exactly where its owner left it, and
+there is no rail to hit and no offset to lose. Avid: "they do not have inputs,
+outputs, inserts or sends". Ardour's `VCA` class returns null for every one of
+them. **So a VCA adds nothing to the signal graph**: no node in the mixer pass,
+no routing, nothing for `updateLatency` to recompute, and no interaction at all
+with the rule that a send may only feed a higher numbered insert. In a studio
+whose own notes say the compensation graph is the calculation least able to
+announce that it is wrong, a feature that cannot touch it is worth a great deal.
+
+So the rejection is the finding. A route group is a user interface gesture over
+the same gains and can be added later on top of a VCA. Built first, it would
+have required this project to invent the rule that decides what its load bearing
+case does, and to ship it with no authority behind it.
+
+### Where the references disagree, which is kept rather than resolved
+
+- **Whether a VCA's position applies on assignment or only its movement after
+  it.** REAPER and Pro Tools add the VCA's decibels, so a VCA sitting at -6 dB
+  pulls a newly assigned track down by 6 dB at once. Ardour instead snapshots
+  the master's value at the moment of assignment, `_val_master` in
+  `add_master`, and contributes only the ratio by which it has moved since, so
+  assigning any Ardour VCA, wherever it sits, is inaudible. **This takes
+  REAPER's and Avid's reading**, because Ardour's makes the meaning of the
+  control depend on when each member happened to join, which is a thing a
+  project file would have to store per member and a thing nobody could read off
+  the front panel. A VCA here starts at unity, where the two models agree.
+- **Whether the member faders move.** REAPER says explicitly that they do not.
+  Avid says explicitly that they do, "to show the composite level", and
+  Ardour's widget agrees with Avid while its stored value agrees with REAPER.
+  The model is identical in all three; only the drawing differs.
+- **Whether unassigning preserves what you hear.** Ardour bakes the master's
+  contribution into the member's own gain and clamps the result to the fader
+  ceiling, so anything above it is quietly lost. Avid states that coalesced
+  tracks "play back exactly as they did", which cannot be true if a composite
+  ever exceeded the ceiling, and does not say how it is resolved. **This bakes
+  in, clamps, and reports when the clamp lost something** rather than losing it
+  silently, which is the one thing neither reference does.
+- **Whether a group links pan.** Ardour does not link pan at all and has no
+  property for it; Pro Tools and Studio One make it an opt-in attribute. Not
+  reached tonight, since a VCA is a gain stage, but recorded for the night that
+  adds a route group.
+
+### What is being built
+
+- `Source/VcaGroup.h`, with no JUCE in it: the assignment table, the rule about
+  which inserts may be assigned, the composite gain, and the bake in that
+  unassigning performs along with whether it was exact.
+- The composite is applied in `AudioEngine::insertTargets`, which is the one
+  place the fader, the pan and solo already meet, and whose own comment says
+  that both the mixer and a bounce read it "so the mixer and a bounce cannot
+  disagree about where a gain is going". That is the whole of the engine
+  change: playback and export get it from one line, and it travels through the
+  existing gain ramp, so a VCA move cannot step.
+- Saved and loaded in `ProjectIO.cpp` behind a format version bump.
+- Four VCA faders and a per strip assignment menu in `MixerComponent.h`.
+- `Tests/VcaGroupTest.cpp`.
+
+### What is deliberately not in it
+
+- **No clamp on the composite.** A track at +6 dB under a VCA at +6 dB really is
+  at +12 dB, because a VCA is a second gain stage and not a remote control for
+  the first one. Ardour does not clamp its running composite either.
+- **No pre fader send involvement.** The composite multiplies at the fader, and
+  this engine copies the pre fader scratch before that multiply, so a pre fader
+  send is untouched by a VCA and a post fader send follows it. That is what
+  Apple documents for Logic, and here it falls out of where the multiply
+  already is rather than needing a rule.
+- **No VCA on insert 0.** The master is what every other insert is summed into,
+  which is the same argument this studio already made for the monitoring
+  exemption and for the pan law. Ardour refuses the master bus from a group in
+  `RouteGroup::add` for the same reason.
+- **No nesting.** Ardour multiplies several masters together; one VCA per
+  insert is what Avid documents and is enough to be worth having.
+
 ## 2026-12-17: reading a pan, and typing a figure into a fader
 
 ### What was looked at
