@@ -28,6 +28,10 @@ public:
         for (int i = 1; i < kNumInserts; ++i)
             grid.addAndMakeVisible (strips.add (new Strip (*this, i)));
 
+        // Beside the master rather than in the grid: a VCA is not an insert.
+        vcaPanel = std::make_unique<VcaPanel> (*this);
+        addAndMakeVisible (*vcaPanel);
+
         viewport.setViewedComponent (&grid, false);
         viewport.setScrollBarsShown (true, false);
         addAndMakeVisible (viewport);
@@ -251,6 +255,12 @@ public:
     {
         auto& ctl = engine.insert (selected);
         rackTitle.setText (ctl.name + "   effects", juce::dontSendNotification);
+
+        // The VCA column too, which has to follow a project being loaded as
+        // well as an assignment being changed: its member counts are read off
+        // the strips, so nothing else recomputes them.
+        if (vcaPanel != nullptr)
+            vcaPanel->refresh();
 
         for (int k = 0; k < kNumFxSlots; ++k)
         {
@@ -537,6 +547,11 @@ public:
             column.removeFromBottom (6);
             master->setBounds (column);
         }
+        r.removeFromLeft (6);
+
+        // Between the master and the strips, because a VCA belongs with the
+        // things that control other strips rather than with the strips.
+        vcaPanel->setBounds (r.removeFromLeft (vcaW));
         r.removeFromLeft (6);
 
         viewport.setBounds (r);
@@ -1936,6 +1951,32 @@ private:
             // action and in eight.
             const int channels = owner.engine.getInputChannelCount();
 
+            // Which VCA master scales this strip.
+            //
+            // On the strip's own menu, which is where Ardour, Avid and
+            // PreSonus all put a group assignment: it is a property of the
+            // strip, and the master does not know who is under it. A list on
+            // the master would be a second representation of the same fact.
+            //
+            // Not offered on insert 0, and the engine refuses it there too.
+            // The master is what every other insert is summed into, so there
+            // is no group of strips there to scale: a VCA on it would move the
+            // level of the whole mix, which is what its own fader already is.
+            // Ardour refuses the master bus from a group in the same place and
+            // for the same reason. This is the half that stops it being
+            // offered, exactly as with the pan control and the metering point.
+            if (index > 0)
+            {
+                const int assigned = owner.engine.getInsertVca (index);
+
+                m.addSeparator();
+                m.addSectionHeader ("Scaled by");
+                m.addItem (100, "No VCA master", true, ! Vca::isVca (assigned));
+
+                for (int v = 0; v < Vca::numVcas; ++v)
+                    m.addItem (101 + v, "VCA " + juce::String (v + 1), true, assigned == v);
+            }
+
             if (index > 0 && channels > 0)
             {
                 m.addSeparator();
@@ -1965,6 +2006,97 @@ private:
                 if (result == 10 || result == 11 || result == 12)
                 {
                     safe->owner.mapInputsFrom (safe->index, result == 11, result == 12);
+                    return;
+                }
+
+                if (result >= 100 && result <= 100 + Vca::numVcas && safe->index > 0)
+                {
+                    // 100 is none and 101 upward are the masters, so the
+                    // offset is subtracted rather than the id cast: which
+                    // number a master has stays something only this menu and
+                    // VcaGroup.h agree on, the same discipline the monitoring
+                    // items above keep with overrideAt and mediaAt.
+                    const int wanted = result == 100 ? Vca::none : result - 101;
+                    const int had    = safe->owner.engine.getInsertVca (safe->index);
+
+                    // TAKING A MASTER AWAY BAKES ITS CONTRIBUTION INTO THIS
+                    // STRIP'S OWN FADER, so what you hear does not change.
+                    //
+                    // Without this, unassigning a strip from a master that is
+                    // 6 dB down makes it 6 dB louder the instant the menu
+                    // closes, slewed over the ramp so it does not even click
+                    // to announce itself, and a strip under a master at the
+                    // bottom of its travel goes from silent to full level.
+                    // Ardour does the same thing in remove_master, "when
+                    // un-assigning we apply the master-value permanently", and
+                    // Avid's coalescing is the same idea.
+                    //
+                    // An audit caught this missing. `Vca::bakeIn` was written,
+                    // documented at length and tested over forty thousand
+                    // cases, and nothing called it, so three comments and the
+                    // longest section of the test described a behaviour the
+                    // studio did not have. That is precisely the fault
+                    // CLAUDE.md keeps warning about, and it is worse in a test
+                    // than in a comment: the test passed, because the property
+                    // was true of the function and the function was reachable
+                    // from nothing.
+                    //
+                    // Only when a master is being taken away, not when one is
+                    // being swapped for another. Moving a strip from one group
+                    // to the next is choosing a different group, and baking
+                    // the old master's figure into the fader on the way would
+                    // mean the strip never sounds like the group it has just
+                    // joined. The asymmetry that leaves is worth saying
+                    // plainly rather than hiding: assigning a strip to a
+                    // master that is not at unity IS audible, because this
+                    // studio takes Avid's and Cockos' reading where a master's
+                    // position applies at once, and unassigning is not.
+                    // Ardour buys symmetry here by snapshotting the master's
+                    // value per member, which VcaGroup.h explains why this
+                    // does not copy.
+                    if (wanted == Vca::none && Vca::isVca (had))
+                    {
+                        auto& ctl = safe->owner.engine.insert (safe->index);
+
+                        const auto baked = Vca::bakeIn (
+                            (double) ctl.volume.load(),
+                            safe->owner.engine.getVcaPosition (had));
+
+                        ctl.volume.store ((float) baked.position);
+
+                        // What the ceiling cost, said out loud. It is the one
+                        // case where what you hear cannot be preserved: a
+                        // strip at +6 dB under a master at +6 dB is at +12 dB
+                        // and no fader here reaches it. Ardour clamps there and
+                        // says nothing, and Avid state that coalesced tracks
+                        // play back exactly as they did, which cannot hold.
+                        // Rare enough to be worth a box rather than a line
+                        // somebody has to go looking for, and a silent 2 dB
+                        // drop is exactly the present, plausible and wrong
+                        // number this project keeps meeting.
+                        if (baked.lostDb > 0.0)
+                            juce::AlertWindow::showMessageBoxAsync (
+                                juce::MessageBoxIconType::InfoIcon,
+                                "This strip was louder than a fader can go",
+                                ctl.name + " was at "
+                                    + juce::String (FaderLaw::ceilingDb + baked.lostDb, 1)
+                                    + " dB with its VCA master, which is past the +"
+                                    + juce::String (FaderLaw::ceilingDb, 0)
+                                    + " dB a fader stops at. Its own fader is now at the top, "
+                                      "so it is "
+                                    + juce::String (baked.lostDb, 1)
+                                    + " dB quieter than it was. Nothing else moved.");
+                    }
+
+                    safe->owner.engine.setInsertVca (safe->index, wanted);
+
+                    // The whole mixer, not this strip. The VCA column counts
+                    // its members off the strips, so assigning one changes a
+                    // label that is not on this strip, and the bake in above
+                    // moves this strip's own fader, which its own refresh is
+                    // what redraws.
+                    safe->owner.refresh();
+                    safe->owner.edited();
                     return;
                 }
 
@@ -2089,6 +2221,25 @@ private:
 
                         for (int c = 0; c < StripInput::numChannels; ++c)
                             safe->owner.engine.setInsertPolarity (safe->index, c, false);
+
+                        // And the VCA assignment, by the same argument again
+                        // and one step further still. A strip reset to its
+                        // defaults and left under a master that is 6 dB down
+                        // is quieter than unity with nothing anywhere on the
+                        // strip to say why: the control doing it is not on
+                        // this strip at all, which makes it the one setting
+                        // here that cannot be found by looking at the strip
+                        // that has it.
+                        //
+                        // Deliberately NOT baked in, unlike taking the master
+                        // away from the menu above. A reset has just put this
+                        // fader back to unity on purpose, and baking the old
+                        // master's figure into it would leave the one control
+                        // a reset is named for sitting somewhere other than
+                        // where a reset puts it. Preserving what you hear is
+                        // the right answer when somebody removes a master and
+                        // the wrong one when they ask for the strip's defaults.
+                        safe->owner.engine.setInsertVca (safe->index, Vca::none);
 
                         // And the monitoring override, by the same argument
                         // again. The audit that found the input stage missing
@@ -2721,6 +2872,163 @@ private:
         });
     }
 
+    /** The VCA masters: four faders, each scaling whichever strips are
+        assigned to it. See VcaGroup.h for what a VCA is and why it is a VCA
+        rather than a route group.
+
+        It sits beside the master rather than in the scrolling grid, because it
+        is not an insert: it has no effects, no sends, no input and no meter,
+        and putting it in the grid would make it look like one of the sixteen
+        strips while behaving like none of them.
+
+        **The fader is the strip's own `LevelSlider`**, which is the same law,
+        the same printer and the same parser. A mixer with one gain law is the
+        point, and it means a figure typed into a VCA means exactly what the
+        same figure means on the fader of the strip it is scaling.
+
+        Each column says how many strips are under it. Without that there is no
+        way to tell a master that is doing something from one that is doing
+        nothing, and a fader that silently affects nothing is a control that
+        invites somebody to wonder why the mix did not change. */
+    struct VcaPanel  : public juce::Component
+    {
+        VcaPanel (MixerComponent& o) : owner (o)
+        {
+            title.setText ("VCA masters", juce::dontSendNotification);
+            title.setColour (juce::Label::textColourId, Ahp::muted);
+            title.setFont (juce::FontOptions (11.5f));
+            title.setJustificationType (juce::Justification::centred);
+            addAndMakeVisible (title);
+
+            for (int v = 0; v < Vca::numVcas; ++v)
+            {
+                auto* name = names.add (new juce::Label());
+                name->setText ("VCA " + juce::String (v + 1), juce::dontSendNotification);
+                name->setColour (juce::Label::textColourId, Ahp::bone);
+                name->setFont (juce::FontOptions (11.5f, juce::Font::bold));
+                name->setJustificationType (juce::Justification::centred);
+                addAndMakeVisible (name);
+
+                auto* count = counts.add (new juce::Label());
+                count->setColour (juce::Label::textColourId, Ahp::muted);
+                count->setFont (juce::FontOptions (10.0f));
+                count->setJustificationType (juce::Justification::centred);
+                addAndMakeVisible (count);
+
+                auto* fader = faders.add (new LevelSlider());
+                fader->setSliderStyle (juce::Slider::LinearVertical);
+                fader->setTextBoxStyle (juce::Slider::TextBoxBelow, false, readoutW, readoutH);
+                styleReadout (*fader);
+
+                // No step, for the reason the strip's fader gives at length:
+                // JUCE quantises a typed value after the parser returns it, and
+                // with a step on a law that is piecewise linear in decibels a
+                // third of the figures the readout can print come back as a
+                // different figure.
+                fader->setRange (FaderLaw::minPosition, FaderLaw::maxPosition, ControlText::levelStep);
+                fader->setValue (owner.engine.getVcaPosition (v), juce::dontSendNotification);
+
+                // Back to exactly unity, where a VCA multiplies by exactly
+                // one, which is the same gesture the strip's fader offers and
+                // the same one Logic's option click and Ardour's
+                // set_default_value both perform.
+                fader->setDoubleClickReturnValue (true, Vca::unityPosition);
+                fader->setColour (juce::Slider::trackColourId, Ahp::panel3);
+                fader->setColour (juce::Slider::thumbColourId, Ahp::bone);
+                fader->onValueChange = [this, v]
+                {
+                    owner.engine.setVcaPosition (v, faders[v]->getValue());
+                    owner.edited();
+                };
+
+                addAndMakeVisible (fader);
+            }
+
+            refresh();
+        }
+
+        void refresh()
+        {
+            for (int v = 0; v < Vca::numVcas; ++v)
+            {
+                faders[v]->setValue (owner.engine.getVcaPosition (v), juce::dontSendNotification);
+
+                // Counted off the strips rather than held anywhere. A list on
+                // the master would be a second representation of the same
+                // fact, free to disagree with the assignment on the strip,
+                // which is the shape of fault this project keeps meeting.
+                int members = 0;
+                for (int i = 1; i < kNumInserts; ++i)
+                    if (owner.engine.getInsertVca (i) == v)
+                        ++members;
+
+                juce::String label ("no strips");
+
+                if (members > 0)
+                {
+                    label = juce::String (members);
+                    label += members == 1 ? " strip" : " strips";
+                }
+
+                counts[v]->setText (label, juce::dontSendNotification);
+
+                // Greyed when nothing is under it, so a master that cannot do
+                // anything looks like one. Still movable, because its position
+                // is saved and somebody may be setting it up before assigning.
+                faders[v]->setColour (juce::Slider::thumbColourId,
+                                      members == 0 ? Ahp::muted : Ahp::bone);
+
+                // Built as a String from the start rather than relying on an
+                // operator between a literal and a String, since this file
+                // cannot be compiled here to find out which overload applies.
+                juce::String tip ("A VCA master. It scales every strip assigned to it without "
+                                  "moving their own faders, so the balance you set inside the "
+                                  "group is untouched. Assign a strip to it from that strip's "
+                                  "right click menu. Unity is exactly no change, and double "
+                                  "clicking returns it there.");
+
+                if (members == 0)
+                    tip += " Nothing is assigned to this one yet, so it is doing nothing.";
+
+                faders[v]->setTooltip (tip);
+            }
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (6, 10);
+
+            title.setBounds (r.removeFromTop (16));
+            r.removeFromTop (4);
+
+            const int columnW = r.getWidth() / Vca::numVcas;
+
+            for (int v = 0; v < Vca::numVcas; ++v)
+            {
+                auto column = r.removeFromLeft (v == Vca::numVcas - 1 ? r.getWidth() : columnW);
+                column = column.reduced (2, 0);
+
+                names[v]->setBounds (column.removeFromTop (14));
+                counts[v]->setBounds (column.removeFromTop (12));
+                column.removeFromTop (4);
+                faders[v]->setBounds (column);
+            }
+        }
+
+        void paint (juce::Graphics& g) override
+        {
+            g.setColour (Ahp::panel2);
+            g.fillRoundedRectangle (getLocalBounds().toFloat(), 4.0f);
+            g.setColour (Ahp::line);
+            g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 4.0f, 1.0f);
+        }
+
+        MixerComponent& owner;
+        juce::Label title;
+        juce::OwnedArray<juce::Label>  names, counts;
+        juce::OwnedArray<LevelSlider>  faders;
+    };
+
     // Set by the main window so the strip menu can clear a rack
     friend class MainComponent;
     std::function<void (int insert, int slot)> removeFxCallback;
@@ -2764,12 +3072,20 @@ private:
     // room sits under it and its buttons go in pairs.
     static constexpr int masterW = 112, controlRoomH = 104;
 
+    // The VCA column. Four faders, each needing the `readoutW` its typed
+    // readout needs, plus the gaps between them and the panel's own inset:
+    // 4 * (42 + 4) + 12 comes to 196. It is not in the scrolling grid, so this
+    // width comes off the grid's and the grid scrolls sooner, which is the same
+    // trade the strip height already makes.
+    static constexpr int vcaW = 196;
+
     AudioEngine& engine;
     Project&     project;
     int selected = 0;
 
     std::unique_ptr<Strip>  master;
     std::unique_ptr<ControlRoomPanel> controlRoom;
+    std::unique_ptr<VcaPanel> vcaPanel;
     juce::Viewport          viewport;
     juce::Component         grid;
     juce::OwnedArray<Strip> strips;
@@ -2833,7 +3149,28 @@ public:
         setUsingNativeTitleBar (true);
         setContentNonOwned (&mixer, false);
         setResizable (true, false);
-        setResizeLimits (700, 420, 4000, 2400);
+        // Wide enough that the strip grid still holds the two columns its own
+        // layout floors at, which is what stops a strip being drawn where
+        // nothing can reach it.
+        //
+        // An audit measured the failure the VCA column introduced. At 700, the
+        // old minimum, `resized` takes 10 of inset, 240 for the effect rack
+        // and its gap, 128 for the master and its gap and 196 for the VCA
+        // column and its gap, which leaves a 94 pixel viewport and 82 pixels
+        // of usable grid. `columns` floors at 2, so the second column is laid
+        // out at x = 72 with a width of 66 and the grid is 82 wide: JUCE clips
+        // it, and the viewport shows no horizontal scrollbar, so eight of the
+        // sixteen inserts were a ten pixel sliver that could not be clicked.
+        // The strip height's own argument, that the grid simply scrolls
+        // sooner, holds everywhere except at that floor, which is exactly
+        // where the window's minimum sat.
+        //
+        // 756 is where two columns fit again: 138 pixels of grid, plus the 8
+        // the scrollbar takes and the 4 the layout holds back, plus the 606
+        // the rack, the master, the VCA column and the four gaps take off the
+        // top. Checked by adding it up rather than by looking, which is the
+        // discipline the strip's own height comment asks for.
+        setResizeLimits (756, 420, 4000, 2400);
         centreWithSize (1080, 560);
         setVisible (true);
     }
