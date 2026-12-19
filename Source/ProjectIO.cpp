@@ -908,12 +908,20 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
             // point: the master is what every other insert is summed into, so
             // there is no group of strips there to scale.
             //
-            // Written only when there is one, so a project with no grouping in
-            // it is byte for byte what it would have been before VCAs existed.
-            // An attribute reading "none" on all sixteen strips would be
-            // sixteen lines saying nothing.
+            // Written only when there is one, so a strip under no master
+            // carries no attribute at all rather than sixteen strips each
+            // carrying a "none". Said precisely, because an audit caught the
+            // first version of this sentence overstating it: the strips are
+            // unchanged, the file is not, since the root carries the four
+            // master positions and the version unconditionally.
+            // One based on the way out, so that nothing in the file is zero
+            // and zero means none. VcaGroup.h has why: getIntAttribute gives 0
+            // for text that is not a number, so an unshifted numbering would
+            // open a corrupted file with that strip under the first master
+            // rather than unassigned, which is the one thing the load side
+            // says it prevents.
             if (const int vca = engine.getInsertVca (i); Vca::isVca (vca))
-                e->setAttribute ("vca", vca);
+                e->setAttribute ("vca", Vca::toStored (vca));
         }
 
         // Which socket feeds this strip, and whether it records. Saved with
@@ -1432,7 +1440,14 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                 // for the same reason: losing a grouping is a mix that is
                 // less than it was, and redirecting one is a mix that is
                 // wrong with nothing about it that looks broken.
-                engine.setInsertVca (i, e->getIntAttribute ("vca", Vca::none));
+                // Through fromStored, which is what makes an unreadable
+                // attribute land on none rather than on the first master:
+                // getIntAttribute gives 0 for text that is not a number, and 0
+                // is what the file writes for "no master". An audit found the
+                // first version of this line reading a typo as VCA 1 while the
+                // comment above it claimed the opposite, which is the shape of
+                // fault this project keeps meeting.
+                engine.setInsertVca (i, Vca::fromStored (e->getIntAttribute ("vca", 0)));
             }
 
             // Routed through the engine so the delay compensation is

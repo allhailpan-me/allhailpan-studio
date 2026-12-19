@@ -42,6 +42,14 @@
 //     under a VCA, a VCA this build does not have resolves to none rather than
 //     to a neighbour, and nothing in between is accepted.
 //   * **Unassigning preserves what was heard, and says what the ceiling cost.**
+//     Worth knowing where this one is reached from, because an audit found it
+//     reached from nowhere: `Vca::bakeIn` was written, documented at length
+//     and swept over forty thousand cases while nothing in the studio called
+//     it, so this section passed and the behaviour it describes did not
+//     happen. `MixerComponent`'s strip menu calls it now, on the one gesture
+//     that takes a master away. A property that is true of a function nothing
+//     calls is the strongest form of a test that would still pass if the code
+//     were wrong, and it cannot be seen from inside the test at all.
 //     The bake in is checked against the composite it is meant to reproduce,
 //     and where the ceiling truncates it the loss reported is checked to be
 //     exactly the amount that did not fit. A bake in that silently drops 2 dB
@@ -141,8 +149,17 @@ int main()
     // fails outright.
     // -----------------------------------------------------------------------
     {
-        // -40 dB and +8 dB: one deep in the law's coarse region, one above
-        // unity. Their travel per decibel differs by a factor of twelve.
+        // -40 dB and +8 dB: one in the law's third segment, which runs at 160
+        // dB per full travel, and one in the top segment, which runs at 40. So
+        // their travel per decibel differs by a factor of four, which the
+        // printed figures below come out at exactly.
+        //
+        // The first version of this comment said twelve, which is the ratio
+        // against the bottom segment's 480 and would need the quiet strip
+        // below -60 dB. An audit caught it, and the test's own output had been
+        // printing 0.01875 against 0.07500 all along, which is four. A number
+        // that is present, plausible and wrong, in the direction that flatters
+        // the check sitting next to it.
         const double quiet = FaderLaw::dbToPosition (-40.0);
         const double loud  = FaderLaw::dbToPosition (8.0);
 
@@ -343,6 +360,45 @@ int main()
                    "a valid assignment survives the loader");
 
         check (! isVca (none), "none is not a VCA");
+    }
+
+    // -----------------------------------------------------------------------
+    // What a saved assignment is, and what an unreadable one becomes.
+    //
+    // The property that matters is NOT that the numbering round trips, which
+    // any shift satisfies. It is that **zero is none**, because zero is what a
+    // parser hands back for text that is not a number, and an audit caught the
+    // first version of the loader opening `vca="drums"` as VCA 1 while the
+    // comment above it said it prevented exactly that. CLAUDE.md records the
+    // same rule costing this project a month in PanOne.
+    // -----------------------------------------------------------------------
+    {
+        check (fromStored (0) == none,
+               "zero is none, which is where a parser's failure lands");
+
+        for (int v = 0; v < numVcas; ++v)
+        {
+            check (toStored (v) != 0,
+                   "a real master is never stored as zero");
+            check (fromStored (toStored (v)) == v,
+                   "a stored assignment comes back as itself");
+        }
+
+        check (toStored (none) == 0, "none is stored as zero");
+        check (fromStored (toStored (none)) == none, "none round trips");
+
+        // Anything the file could carry that is not one of the five valid
+        // numbers has to land on none rather than on a master.
+        for (int stored : { -5, -1, numVcas + 1, numVcas + 2, 99, 1000 })
+            check (fromStored (stored) == none,
+                   "a stored " + std::to_string (stored) + " is not a master");
+
+        // And the numbering is fixed for ever, because it is what is in the
+        // file. Pinned by value so that changing it has to be a decision
+        // somebody takes here rather than a refactor nobody notices.
+        check (toStored (0) == 1 && toStored (1) == 2
+               && toStored (2) == 3 && toStored (3) == 4,
+               "the stored numbers are 1 to 4, one based, and fixed");
     }
 
     // -----------------------------------------------------------------------

@@ -2016,12 +2016,85 @@ private:
                     // number a master has stays something only this menu and
                     // VcaGroup.h agree on, the same discipline the monitoring
                     // items above keep with overrideAt and mediaAt.
-                    safe->owner.engine.setInsertVca (safe->index,
-                                                     result == 100 ? Vca::none : result - 101);
+                    const int wanted = result == 100 ? Vca::none : result - 101;
+                    const int had    = safe->owner.engine.getInsertVca (safe->index);
+
+                    // TAKING A MASTER AWAY BAKES ITS CONTRIBUTION INTO THIS
+                    // STRIP'S OWN FADER, so what you hear does not change.
+                    //
+                    // Without this, unassigning a strip from a master that is
+                    // 6 dB down makes it 6 dB louder the instant the menu
+                    // closes, slewed over the ramp so it does not even click
+                    // to announce itself, and a strip under a master at the
+                    // bottom of its travel goes from silent to full level.
+                    // Ardour does the same thing in remove_master, "when
+                    // un-assigning we apply the master-value permanently", and
+                    // Avid's coalescing is the same idea.
+                    //
+                    // An audit caught this missing. `Vca::bakeIn` was written,
+                    // documented at length and tested over forty thousand
+                    // cases, and nothing called it, so three comments and the
+                    // longest section of the test described a behaviour the
+                    // studio did not have. That is precisely the fault
+                    // CLAUDE.md keeps warning about, and it is worse in a test
+                    // than in a comment: the test passed, because the property
+                    // was true of the function and the function was reachable
+                    // from nothing.
+                    //
+                    // Only when a master is being taken away, not when one is
+                    // being swapped for another. Moving a strip from one group
+                    // to the next is choosing a different group, and baking
+                    // the old master's figure into the fader on the way would
+                    // mean the strip never sounds like the group it has just
+                    // joined. The asymmetry that leaves is worth saying
+                    // plainly rather than hiding: assigning a strip to a
+                    // master that is not at unity IS audible, because this
+                    // studio takes Avid's and Cockos' reading where a master's
+                    // position applies at once, and unassigning is not.
+                    // Ardour buys symmetry here by snapshotting the master's
+                    // value per member, which VcaGroup.h explains why this
+                    // does not copy.
+                    if (wanted == Vca::none && Vca::isVca (had))
+                    {
+                        auto& ctl = safe->owner.engine.insert (safe->index);
+
+                        const auto baked = Vca::bakeIn (
+                            (double) ctl.volume.load(),
+                            safe->owner.engine.getVcaPosition (had));
+
+                        ctl.volume.store ((float) baked.position);
+
+                        // What the ceiling cost, said out loud. It is the one
+                        // case where what you hear cannot be preserved: a
+                        // strip at +6 dB under a master at +6 dB is at +12 dB
+                        // and no fader here reaches it. Ardour clamps there and
+                        // says nothing, and Avid state that coalesced tracks
+                        // play back exactly as they did, which cannot hold.
+                        // Rare enough to be worth a box rather than a line
+                        // somebody has to go looking for, and a silent 2 dB
+                        // drop is exactly the present, plausible and wrong
+                        // number this project keeps meeting.
+                        if (baked.lostDb > 0.0)
+                            juce::AlertWindow::showMessageBoxAsync (
+                                juce::MessageBoxIconType::InfoIcon,
+                                "This strip was louder than a fader can go",
+                                ctl.name + " was at "
+                                    + juce::String (FaderLaw::ceilingDb + baked.lostDb, 1)
+                                    + " dB with its VCA master, which is past the +"
+                                    + juce::String (FaderLaw::ceilingDb, 0)
+                                    + " dB a fader stops at. Its own fader is now at the top, "
+                                      "so it is "
+                                    + juce::String (baked.lostDb, 1)
+                                    + " dB quieter than it was. Nothing else moved.");
+                    }
+
+                    safe->owner.engine.setInsertVca (safe->index, wanted);
 
                     // The whole mixer, not this strip. The VCA column counts
                     // its members off the strips, so assigning one changes a
-                    // label that is not on this strip.
+                    // label that is not on this strip, and the bake in above
+                    // moves this strip's own fader, which its own refresh is
+                    // what redraws.
                     safe->owner.refresh();
                     safe->owner.edited();
                     return;
@@ -2157,6 +2230,15 @@ private:
                         // this strip at all, which makes it the one setting
                         // here that cannot be found by looking at the strip
                         // that has it.
+                        //
+                        // Deliberately NOT baked in, unlike taking the master
+                        // away from the menu above. A reset has just put this
+                        // fader back to unity on purpose, and baking the old
+                        // master's figure into it would leave the one control
+                        // a reset is named for sitting somewhere other than
+                        // where a reset puts it. Preserving what you hear is
+                        // the right answer when somebody removes a master and
+                        // the wrong one when they ask for the strip's defaults.
                         safe->owner.engine.setInsertVca (safe->index, Vca::none);
 
                         // And the monitoring override, by the same argument
@@ -3067,7 +3149,28 @@ public:
         setUsingNativeTitleBar (true);
         setContentNonOwned (&mixer, false);
         setResizable (true, false);
-        setResizeLimits (700, 420, 4000, 2400);
+        // Wide enough that the strip grid still holds the two columns its own
+        // layout floors at, which is what stops a strip being drawn where
+        // nothing can reach it.
+        //
+        // An audit measured the failure the VCA column introduced. At 700, the
+        // old minimum, `resized` takes 10 of inset, 240 for the effect rack
+        // and its gap, 128 for the master and its gap and 196 for the VCA
+        // column and its gap, which leaves a 94 pixel viewport and 82 pixels
+        // of usable grid. `columns` floors at 2, so the second column is laid
+        // out at x = 72 with a width of 66 and the grid is 82 wide: JUCE clips
+        // it, and the viewport shows no horizontal scrollbar, so eight of the
+        // sixteen inserts were a ten pixel sliver that could not be clicked.
+        // The strip height's own argument, that the grid simply scrolls
+        // sooner, holds everywhere except at that floor, which is exactly
+        // where the window's minimum sat.
+        //
+        // 756 is where two columns fit again: 138 pixels of grid, plus the 8
+        // the scrollbar takes and the 4 the layout holds back, plus the 606
+        // the rack, the master, the VCA column and the four gaps take off the
+        // top. Checked by adding it up rather than by looking, which is the
+        // discipline the strip's own height comment asks for.
+        setResizeLimits (756, 420, 4000, 2400);
         centreWithSize (1080, 560);
         setVisible (true);
     }

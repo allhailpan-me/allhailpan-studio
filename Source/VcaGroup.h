@@ -247,6 +247,43 @@ namespace Vca
         return vca;
     }
 
+    /** The number an assignment is saved as, and what a saved number means.
+
+        **One based, so that nothing is zero and zero is none**, and that is
+        the whole reason these two functions exist rather than the index being
+        written straight out.
+
+        `juce::XmlElement::getIntAttribute` is `String::getIntValue`, which
+        returns **0** for text that is not a number. So a hand edited or
+        corrupted file carrying `vca="none"`, `vca=""` or `vca="drums"` hands
+        the loader a 0, and if 0 were a VCA that strip would open **under the
+        first master** rather than unassigned. That is the exact failure the
+        loader is supposed to prevent, and it is the rule CLAUDE.md already
+        records for `PanOne::setStateInformation`: "getIntValue gives zero for
+        text that is not one. Zero is the first entry."
+
+        The remedy there is to order every choice list so its first entry is
+        the one that is safe to fall back to. That is not available here,
+        because `none` is deliberately -1 rather than 0 so that an assignment
+        is one atomic with no flag beside it. So the file's numbering is
+        shifted instead, which puts the safe fallback where the parser's
+        failure lands. An audit found the unshifted version doing exactly what
+        the comment above it said it prevented.
+
+        Fixed for ever, like `MonitorRule::mediaToStored`'s numbers: these are
+        what is in the file, so changing one would move every assignment in
+        every project already saved.
+    */
+    inline constexpr int toStored (int vca) noexcept
+    {
+        return isVca (vca) ? vca + 1 : 0;
+    }
+
+    inline constexpr int fromStored (int stored) noexcept
+    {
+        return isVca (stored - 1) ? stored - 1 : none;
+    }
+
     /** What a VCA at this position multiplies its members by.
 
         Exactly `FaderLaw::positionToGain`, and it has a name of its own for
@@ -277,9 +314,11 @@ namespace Vca
         position 0 exactly zero by its own branch.
 
         For an unassigned insert the caller passes `unityPosition`, which gives
-        back the strip's own gain exactly. The engine does that rather than
-        branching, so that the assigned and unassigned paths are one line and
-        cannot drift apart.
+        back the strip's own gain exactly. The engine chooses that position
+        rather than branching around the multiply, so the assigned and
+        unassigned paths are one line of arithmetic and cannot drift apart. It
+        costs an unassigned strip one extra `std::pow` a block, which next to a
+        block of audio is nothing.
     */
     inline double composite (double ownPosition, double vcaPosition) noexcept
     {

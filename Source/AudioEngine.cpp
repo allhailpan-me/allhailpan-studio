@@ -911,9 +911,11 @@ GainRamp::Targets AudioEngine::insertTargets (int index, PanLaw::Law law) const 
     // chain at whatever level the mix is sitting at, and a VCA does it to up
     // to sixteen strips at once.
     //
-    // An unassigned strip is multiplied by unity rather than taking a branch,
-    // so the assigned and unassigned paths are one line and cannot drift
-    // apart. `Vca::unityPosition` is exactly `FaderLaw::unityPosition`, whose
+    // An unassigned strip is multiplied by unity rather than branching around
+    // the multiply, so the assigned and unassigned paths are one line and
+    // cannot drift apart. There is a ternary, and it chooses a position rather
+    // than choosing whether a VCA applies at all, which is the distinction: the
+    // arithmetic below it is the same either way. `Vca::unityPosition` is exactly `FaderLaw::unityPosition`, whose
     // gain is exactly 1.0, so this is not an approximation of leaving the
     // strip alone: it is bit identical to it, which the test asserts over the
     // whole travel.
@@ -3915,7 +3917,9 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     // The targets are worked out once per block rather than cached anywhere.
     // In balance mode the pan is a comparison; in pan mode it is three sines
     // and two divisions, and three square roots on top under the -4.5 dB law,
-    // and the fader is one std::pow. Next to a whole block of audio that is
+    // and the fader is two std::pow, one for the strip's own position and one
+    // for its VCA master's, which an unassigned strip pays as well because the
+    // two paths are deliberately one line. Next to a whole block of audio that is
     // nothing, and a cached copy would be a second version of the pan position
     // and the fader position, updated from the message thread, free to
     // disagree with the atomics they came from.
