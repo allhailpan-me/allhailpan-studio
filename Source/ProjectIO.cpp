@@ -193,7 +193,44 @@ namespace
     // wrong one to set a recording level by, so an older build does take
     // something real away. It takes away a better view of the same signal, not
     // a change to the signal, and that is the distinction this list is for.
-    constexpr int formatVersion = 15;
+    // Version 16 adds the VCA masters: four of them, each with a fader
+    // position, and on each strip the master that scales it. See VcaGroup.h.
+    //
+    // Old projects open exactly as they were. No strip carries an assignment,
+    // so every strip is under no master, and the four masters themselves
+    // default to unity, which is a factor of exactly one rather than nearly
+    // one. So a file written before this version mixes to the same numbers it
+    // always did, which matters more here than in most of this list: a VCA
+    // multiplies the fader, so a default a fraction off unity would move every
+    // strip of every mix anybody has ever saved, by an amount nothing in the
+    // file would explain.
+    //
+    // Both halves are saved and neither is derived. The assignment alone would
+    // not be enough, and the masters alone would not be either: a file holding
+    // one without the other opens as a mix whose balance is right and whose
+    // group levels are not, which is the kind of wrong that sounds like a
+    // mixing decision.
+    //
+    // What an older build does with it is the thing to be clear about, and it
+    // is the worst case in this list rather than the mildest. It drops both
+    // attributes, so every strip comes back unassigned and every master comes
+    // back at unity, and **a mix that was being held 6 dB down by a VCA comes
+    // back 6 dB up on every strip that master was scaling.** That is not a
+    // preference being lost, as in 14 and 15: it is a balance change, and it
+    // is audible. The bump is what stops it, by refusing the file in the
+    // previous release rather than opening it and sounding wrong.
+    //
+    // Not stored per strip as a baked gain, which would survive an older
+    // build, and that is a deliberate refusal rather than an oversight. Baking
+    // the master into each strip's own fader is exactly what `Vca::bakeIn`
+    // does when somebody unassigns a strip on purpose, and doing it on save
+    // would mean a file that cannot be reopened as the group it was: the
+    // grouping would be gone and only its effect would remain, so the next
+    // session could no longer move the four strips together. A file should
+    // hold what was set up, not what it added up to, which is the same reason
+    // the solo note above gives for saving the two instructions and not their
+    // answer.
+    constexpr int formatVersion = 16;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -500,6 +537,15 @@ void ProjectIO::resetEngine (AudioEngine& engine)
     // project a moment later, so nothing leaks today. The third will.
     engine.setTimeSignature (Meter::kDefault);
 
+    // The VCA masters, back to unity. Outside the per insert loop because
+    // there are four of them and sixteen inserts, and because an assignment
+    // and a master's position are two different pieces of state: resetting
+    // only the assignments would leave a project whose strips are all
+    // unassigned and whose masters are all pulled down, which is harmless
+    // today and stops being harmless the moment somebody assigns one.
+    for (int v = 0; v < Vca::numVcas; ++v)
+        engine.setVcaPosition (v, Vca::unityPosition);
+
     for (int c = 0; c < kNumChannels; ++c)
     {
         engine.setChannelPlugin (c, nullptr);
@@ -548,6 +594,13 @@ void ProjectIO::resetEngine (AudioEngine& engine)
             // session is exactly that: the next project's meter on that strip
             // would read an input nothing in it has.
             engine.setInsertMeterPoint (i, MeterTap::defaultPoint);
+
+            // The VCA assignment, and it is the same leak again. A strip left
+            // under a master that the new project has never heard of, with
+            // that master's fader still 6 dB down from the last session, is a
+            // strip that is quiet for a reason nobody can find: the control
+            // doing it is not on the strip.
+            engine.setInsertVca (i, Vca::none);
         }
 
         for (int k = 0; k < kNumSends; ++k)
@@ -651,6 +704,23 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
     // The punch is saved with the range it is taken from, because the two are
     // one setting from the player's point of view. See Project::punchEnabled.
     root.setAttribute ("punch", project.punchEnabled);
+
+    // ---- VCA masters ----
+    // Where each of the four masters sits, as a position on the fader's own
+    // law. See VcaGroup.h.
+    //
+    // Written as attributes on the root rather than as four elements, because
+    // a position is one number and an element per number is a shape this file
+    // uses for things that have more than one. The strips' assignments are
+    // written on the strips, since that is where they belong: a master does
+    // not know who is under it, and a list on the master would be a second
+    // representation of the same fact, free to disagree with the first.
+    //
+    // Written unconditionally, unlike a strip's assignment, because a master
+    // pulled down with nothing under it is still a position somebody set and
+    // will expect to find where they left it.
+    for (int v = 0; v < Vca::numVcas; ++v)
+        root.setAttribute ("vca" + juce::String (v), num (engine.getVcaPosition (v)));
 
     // ---- channel rack ----
     root.setAttribute ("rackStart", project.rackStart);
@@ -832,6 +902,18 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
             // attribute, the way it carries neither solo instruction.
             e->setAttribute ("meterPoint",
                              MeterTap::pointToStored (engine.getInsertMeterPoint (i)));
+
+            // Which VCA master scales this strip. Insert 0 never carries it,
+            // the way it carries neither solo instruction and no metering
+            // point: the master is what every other insert is summed into, so
+            // there is no group of strips there to scale.
+            //
+            // Written only when there is one, so a project with no grouping in
+            // it is byte for byte what it would have been before VCAs existed.
+            // An attribute reading "none" on all sixteen strips would be
+            // sixteen lines saying nothing.
+            if (const int vca = engine.getInsertVca (i); Vca::isVca (vca))
+                e->setAttribute ("vca", vca);
         }
 
         // Which socket feeds this strip, and whether it records. Saved with
@@ -1102,6 +1184,18 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
     // button meaning what it has always meant.
     project.punchEnabled = root->getBoolAttribute ("punch", false);
 
+    // The VCA masters. No attribute is unity, which is a factor of exactly
+    // one, so a project from any earlier version mixes to the numbers it
+    // always did. See the note on formatVersion for why that exactness is
+    // worth stating: a default a fraction off unity would move every strip of
+    // every mix anybody has saved.
+    //
+    // Clamped by the setter rather than here, which is also what keeps a
+    // hand edited file off the end of a fader that has two physical ends.
+    for (int v = 0; v < Vca::numVcas; ++v)
+        engine.setVcaPosition (v, root->getDoubleAttribute ("vca" + juce::String (v),
+                                                            Vca::unityPosition));
+
     project.rackStart       = std::max (0.0, root->getDoubleAttribute ("rackStart", 0.0));
     project.rackBars        = juce::jlimit (1, 4, root->getIntAttribute ("rackBars", 1));
     project.rackStepsPerBar = juce::jlimit (1, 32, root->getIntAttribute ("rackStepsPerBar", 16));
@@ -1325,6 +1419,20 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                     i, MeterTap::pointFromStored (
                            e->getIntAttribute ("meterPoint",
                                MeterTap::pointToStored (MeterTap::defaultPoint))));
+
+                // Which VCA master scales this strip. No attribute is no
+                // master, which is what every version up to 15 did to every
+                // strip, so an older project opens with nothing grouped and
+                // mixes exactly as it did.
+                //
+                // Through the setter, which resolves the figure rather than
+                // trusting it, so a file naming a master this build does not
+                // have opens unassigned instead of landing on a neighbouring
+                // one. That is the same rule as the metering point above and
+                // for the same reason: losing a grouping is a mix that is
+                // less than it was, and redirecting one is a mix that is
+                // wrong with nothing about it that looks broken.
+                engine.setInsertVca (i, e->getIntAttribute ("vca", Vca::none));
             }
 
             // Routed through the engine so the delay compensation is

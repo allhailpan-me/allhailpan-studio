@@ -16,6 +16,7 @@
 #include "RecordAlign.h"
 #include "PanLaw.h"
 #include "FaderLaw.h"
+#include "VcaGroup.h"
 #include "ControlRoom.h"
 #include "GainRamp.h"
 #include "SoloGraph.h"
@@ -250,6 +251,15 @@ public:
         std::atomic<float> volume { (float) FaderLaw::unityPosition };
         std::atomic<float> pan    { 0.0f };     // -1..1
 
+        // Which VCA master scales this strip, or Vca::none. See VcaGroup.h.
+        //
+        // One atomic rather than an index and a flag beside it, so the audio
+        // thread reads the whole answer at once and cannot catch a strip half
+        // assigned. Insert 0 never holds anything but none: the master is what
+        // every other insert is summed into, so a VCA on it would move the
+        // level of the whole mix, which is what its own fader already is.
+        std::atomic<int> vca { Vca::none };
+
         // Whether that pan control is a balance control or a panner. Balance
         // is the default because it is what every version of this studio has
         // done, so no project already mixed in it moves. PanLaw.h has the
@@ -408,6 +418,38 @@ public:
 
     void setInsertPolarity (int insert, int channel, bool shouldInvert) noexcept;
     StripInput::Polarity getInsertPolarity (int insert) const noexcept;
+
+    /** The VCA masters: which one scales a strip, and where each one sits.
+
+        A VCA is a second gain stage that multiplies what a strip's own fader
+        is already doing, and never writes the strip's own control. What that
+        means, which references it came from and why it is a VCA rather than a
+        route group are all in VcaGroup.h.
+
+        **None of these four functions takes the graph lock or calls
+        updateLatency, and that is the heart of why this feature is cheap.** A
+        VCA is not a bus: it has no inputs, no outputs, no inserts and no
+        sends, so assigning one or moving one changes no signal route, adds no
+        latency, and cannot make a bounce differ from what was heard. Avid
+        state the same of their own VCA master, and Ardour's `VCA` class
+        returns null for every one of those. The rule SendTap.h states for a
+        send's tap point applies here word for word: a recompute that cannot
+        change its own answer is work taken under the lock the audio thread is
+        trying for.
+
+        An assignment goes through `Vca::resolveAssignment` rather than being
+        trusted, because the project loader comes through this function too, so
+        a file naming a VCA this build does not have, or putting the master
+        under one, loads as unassigned rather than reaching the audio thread.
+
+        A VCA's position travels under the fader's own law, so the figure a
+        reader sets it to means what the same figure means on the fader beside
+        it. A mixer with one gain law is the point. */
+    void setInsertVca (int insert, int vca) noexcept;
+    int  getInsertVca (int insert) const noexcept;
+
+    void   setVcaPosition (int vca, double position) noexcept;
+    double getVcaPosition (int vca) const noexcept;
 
     /** Where one strip's meter reads. See MeterTap.h.
 
@@ -1448,6 +1490,20 @@ private:
         Not default initialised, because the default for an atomic<float> is
         zero and zero here is silence. Set in the constructor. */
     std::array<std::atomic<float>, kNumInserts> soloGain;
+
+    /** Where each VCA master's fader sits, as a position on the fader's own
+        law. See VcaGroup.h.
+
+        Unity, so a studio that has never touched a VCA is multiplying every
+        strip by exactly one. That has to be exact rather than close: a default
+        a fraction off would make every mix in every project quietly different
+        from the day it was saved, with nothing anywhere to say why.
+
+        Read on the audio thread once per block per insert, through
+        `insertTargets`, which is also where the strip's own fader is read. No
+        lock, because an assignment and a position are each one atomic and a
+        VCA changes no routing: see setInsertVca. */
+    std::array<std::atomic<float>, Vca::numVcas> vcaPositions;
 
     /** Per insert: what a **pre fader** send's copy of it is multiplied by.
 

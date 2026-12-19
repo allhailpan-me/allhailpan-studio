@@ -38,6 +38,16 @@ AudioEngine::AudioEngine()
     for (auto& g : preFaderSendGain)
         g.store (1.0f);
 
+    // The VCA masters start at unity, which is a factor of exactly one, so a
+    // studio that has never touched one is mixing exactly as it did before
+    // they existed. Not for the reason above: an atomic<float> of zero would
+    // make this silence too, but the default that matters here is the musical
+    // one. Every project saved before this version loads with no strip
+    // assigned and every master at unity, so no mix anybody already has moves
+    // by so much as a fraction of a decibel.
+    for (auto& p : vcaPositions)
+        p.store ((float) Vca::unityPosition);
+
     // Derived in Tuner.h rather than written down here, because the ring's
     // capacity requirement is a correctness requirement and the two numbers it
     // relates used to meet in this file, which no test can compile. It comes
@@ -881,8 +891,40 @@ GainRamp::Targets AudioEngine::insertTargets (int index, PanLaw::Law law) const 
     // not crackle and looks entirely normal on a meter.
     const auto pan = PanLaw::gains (ctl.panMode.load(), law, (double) ctl.pan.load());
 
+    // The fader and its VCA, as one number, because they are one multiply on
+    // the way to the same place. VcaGroup.h has what a VCA is and why it is
+    // not a route group; what matters here is where this line sits.
+    //
+    // **This is the only place in the engine a VCA is read, and it is the
+    // reason playback and a bounce cannot disagree about one.** The comment
+    // over this function's caller says that the fader, the pan and solo "meet
+    // in insertTargets, which both this and the latch read, so the mixer and a
+    // bounce cannot disagree about where a gain is going". A VCA applied
+    // anywhere else would be exactly the divergence CLAUDE.md warns about:
+    // anything added to playback and not to the export makes a bounce sound
+    // different from what was heard, and a VCA pulling four strips down 3 dB
+    // is not a subtle difference to find later in a finished file.
+    //
+    // It also means a VCA move travels through the gain ramp that is already
+    // here, like the fader it is multiplied into, so moving one cannot step.
+    // A gain that steps between blocks puts a broadband click into the master
+    // chain at whatever level the mix is sitting at, and a VCA does it to up
+    // to sixteen strips at once.
+    //
+    // An unassigned strip is multiplied by unity rather than taking a branch,
+    // so the assigned and unassigned paths are one line and cannot drift
+    // apart. `Vca::unityPosition` is exactly `FaderLaw::unityPosition`, whose
+    // gain is exactly 1.0, so this is not an approximation of leaving the
+    // strip alone: it is bit identical to it, which the test asserts over the
+    // whole travel.
+    const int vca = ctl.vca.load();
+
+    const double vcaPosition = Vca::isVca (vca)
+        ? (double) vcaPositions[(size_t) vca].load()
+        : Vca::unityPosition;
+
     return { (double) soloGain[(size_t) index].load(),
-             FaderLaw::positionToGain ((double) ctl.volume.load()),
+             Vca::composite ((double) ctl.volume.load(), vcaPosition),
              pan.left,
              pan.right };
 }
@@ -1066,6 +1108,57 @@ void AudioEngine::setInsertTrimDb (int index, double db) noexcept
     // holds a figure outside the control's range. The reading side clamps too,
     // because it is also the loading path.
     controls[(size_t) index].trimDb.store ((float) StripInput::clampTrimDb (db));
+}
+
+void AudioEngine::setInsertVca (int index, int vca) noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return;
+
+    // Resolved rather than trusted, because the project loader comes through
+    // here too. A file naming a VCA this build does not have becomes
+    // unassigned rather than landing on a neighbouring master: losing a
+    // grouping is a mix that is less than it was, while putting a strip under
+    // the wrong master is a mix that is wrong, and nothing about the second
+    // looks broken. VcaGroup.h has that argument and where else this studio
+    // makes it.
+    controls[(size_t) index].vca.store (Vca::resolveAssignment (index, vca, kNumInserts));
+
+    // No graph lock and no updateLatency, and this is the whole reason a VCA
+    // is cheap rather than a second mixer pass. A VCA has no inputs, no
+    // outputs, no inserts and no sends, so assigning one moves no signal, adds
+    // no latency and changes nothing solo depends on. A recompute here could
+    // not change its own answer, and it would be taken under the lock the audio
+    // thread is only ever trying for. See the declaration.
+}
+
+int AudioEngine::getInsertVca (int index) const noexcept
+{
+    if (index <= 0 || index >= kNumInserts)
+        return Vca::none;
+
+    return controls[(size_t) index].vca.load();
+}
+
+void AudioEngine::setVcaPosition (int vca, double position) noexcept
+{
+    if (! Vca::isVca (vca))
+        return;
+
+    // Clamped to the travel on the way in, so the atomic never holds a
+    // position off the end of a fader that has two physical ends. This is the
+    // loading path as well as the control's, same as the trim.
+    vcaPositions[(size_t) vca].store ((float) std::clamp (position,
+                                                          FaderLaw::minPosition,
+                                                          FaderLaw::maxPosition));
+}
+
+double AudioEngine::getVcaPosition (int vca) const noexcept
+{
+    if (! Vca::isVca (vca))
+        return Vca::unityPosition;
+
+    return (double) vcaPositions[(size_t) vca].load();
 }
 
 void AudioEngine::setInsertMeterPoint (int index, MeterTap::Point point) noexcept
