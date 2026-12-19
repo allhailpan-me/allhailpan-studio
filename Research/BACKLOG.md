@@ -1,5 +1,59 @@
 # Research backlog
 
+## Open question: unassigning a VCA does not preserve the level on an automated strip
+
+Found while auditing `Source/VcaGroup.h` and the mixer wiring on 2026-12-19.
+**Not fixed**, because every way of fixing it is a decision about what
+automation means rather than a repair, and the references do not settle it.
+Recorded with the figures so that whoever takes it starts from here.
+
+Taking a VCA master away bakes what it was contributing into the strip's own
+fader, so that what you hear does not change. `Vca::bakeIn` does the
+arithmetic, `AudioEngine::setInsertVolumeAndVca` applies it, and the test
+covers it over forty thousand cases.
+
+**It does not hold on a strip whose own fader is being automated**, and it
+cannot be made to hold from the mixer. An insert's fader position is an
+automation target: `AudioEngine::applyCurve`, the `insertVolume` case, writes
+the same atomic once a block from the audio thread, and the lane is offered in
+the playlist's automation menu under the mixer submenu. So with a volume clip
+whose span contains the play head, and the transport running:
+
+```
+strip at unity (0 dB) under a master at -6 dB, heard at -6 dB
+  bake in writes the fader to -6 dB
+  within one block, the lane writes it back to 0 dB
+  the strip is now 6 dB louder than it was
+```
+
+The fader even shows the baked figure until the next refresh, so the right
+answer flashes past. It is the same in a bounce, because `renderOffline` runs
+`applyAutomation` too, and the save reads the same atomic, so the bake in is
+gone from the project as well.
+
+The three answers, none of which is obviously right:
+
+- **Offset the whole lane** by what the master was contributing. Preserves what
+  you hear exactly, and rewrites a curve somebody drew, which is the one thing
+  a VCA was chosen over a route group to avoid. It also cannot be done where
+  the curve reaches the end of the travel, which is the clamping problem that
+  sank the route group in the first place: see the 2026-12-19 entry in
+  `HARDENING.md` and `Tests/VcaProbe.cpp`.
+- **Refuse the bake in and say so**, leaving the lane in charge and telling the
+  reader the level will jump. Honest, does nothing somebody did not ask for,
+  and makes the menu item mean two different things depending on a lane the
+  strip does not show.
+- **Let the lane win silently**, which is what happens today. Consistent with
+  every other control in this studio, including the fader itself when dragged,
+  and the one that leaves a capitalised promise in the code only mostly true.
+  The comment at the call site now says so plainly rather than implying the
+  promise is general.
+
+What is NOT in doubt: an automated fader following its lane rather than a
+control somebody just moved is correct and established. The question is only
+what unassigning a master should mean on such a strip, and whether the menu
+should say.
+
 ## Open question: the folder's symmetry leaves a large DC offset, and the saturator beside it deliberately does not
 
 Found while auditing `Source/Fx/WaveFolder.h` on 2026-12-18. **Not fixed**,

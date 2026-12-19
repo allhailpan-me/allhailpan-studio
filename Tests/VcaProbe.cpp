@@ -239,6 +239,120 @@ int main()
                      "  offsets. Two different answers to the same question.\n\n");
     }
 
+    // ---------------------------------------------------------------------
+    // Why the fader and the assignment are written under one lock, which is a
+    // decision this probe exists to keep recheckable in its own right.
+    //
+    // Unassigning a strip writes two things the audio thread reads in one
+    // expression: the strip's own fader, baked, and the assignment, cleared.
+    // An audit found them written as two separate stores, so a block landing
+    // between them latched the baked fader against the master that was still
+    // assigned, applying that master's contribution twice.
+    //
+    // The figures below are what decided that `AudioEngine` should take the
+    // graph lock across the pair rather than reorder the two stores. Both
+    // orders are measured, because the obvious reading is that one of them
+    // must be safe.
+    // ---------------------------------------------------------------------
+    {
+        std::printf ("The two writes an unassign makes, taken one at a time.\n\n");
+
+        struct Worst { double excursion = 0.0, own = 0.0, vca = 0.0; };
+        Worst bakedFirst, clearedFirst;
+
+        // Read against the fader's own floor rather than as a bare ratio, and
+        // restricted to strips that were audible to begin with. Both halves of
+        // that are the difference between a figure and a number.
+        //
+        // The first version of this sweep reported the worst excursion as
+        // `inf`, at a strip and a master both a thousandth off the bottom of
+        // their travels. That is the measurement's floor and not the code's
+        // fault: the composite there is below -90 dB, so the bake in correctly
+        // returns silence, and the ratio between silence and anything is
+        // infinite. A probe that reports infinity has measured its own units.
+        //
+        // The restriction to -60 dB and above is the second half. Without it
+        // the worst case is always a pair of nearly silent controls, where
+        // every ratio is enormous and nothing is audible, and the figure the
+        // decision actually rests on is buried under it.
+        const auto level = [] (double gain)
+        {
+            return gain <= 0.0 ? FaderLaw::floorDb
+                               : std::max (FaderLaw::floorDb, toDb (gain));
+        };
+
+        // Over the whole of both travels, a thousand steps each, which is finer
+        // than a fader can be dragged and costs nothing here.
+        for (int i = 0; i <= 1000; ++i)
+        {
+            const double own = (double) i / 1000.0;
+
+            for (int j = 0; j <= 1000; ++j)
+            {
+                const double vca = (double) j / 1000.0;
+
+                const double heard = Vca::composite (own, vca);
+
+                if (level (heard) <= -60.0)
+                    continue;           // nothing audible was being heard
+
+                const double baked = Vca::bakeIn (own, vca).position;
+
+                // Order one: the fader is baked, the assignment still stands.
+                // The master is then applied to a position that already
+                // contains it.
+                const double withBoth = Vca::composite (baked, vca);
+
+                // Order two: the assignment is cleared, the fader has not
+                // moved yet. The master's contribution is simply gone for
+                // that block, which is the jump the bake in exists to avoid.
+                const double withNeither = Vca::composite (own, Vca::unityPosition);
+
+                const double a = std::abs (level (withBoth)    - level (heard));
+                const double b = std::abs (level (withNeither) - level (heard));
+
+                if (a > bakedFirst.excursion)   bakedFirst   = { a, own, vca };
+                if (b > clearedFirst.excursion) clearedFirst = { b, own, vca };
+            }
+        }
+
+        std::printf ("  Worst case over both travels, for strips heard above -60 dB.\n\n");
+        std::printf ("  fader baked first, assignment still assigned:\n");
+        std::printf ("    worst excursion %.2f dB, at own %.3f under a master at %.3f\n",
+                     bakedFirst.excursion, bakedFirst.own, bakedFirst.vca);
+        std::printf ("  assignment cleared first, fader not yet moved:\n");
+        std::printf ("    worst excursion %.2f dB, at own %.3f under a master at %.3f\n\n",
+                     clearedFirst.excursion, clearedFirst.own, clearedFirst.vca);
+
+        // The one that decided it. A composite over the ceiling puts an alert
+        // box between the two writes, and building a window takes longer than
+        // a block lasts, so on exactly those strips the intermediate is certain
+        // to be heard rather than merely possible.
+        {
+            const double own = FaderLaw::dbToPosition (0.5);
+            const double vca = FaderLaw::maxPosition;
+
+            const auto baked = Vca::bakeIn (own, vca);
+
+            std::printf ("  the case that decided it, because this one puts a box on screen\n"
+                         "  between the two writes: a strip at %.1f dB under a master at %.1f dB.\n",
+                         FaderLaw::positionToDb (own), FaderLaw::positionToDb (vca));
+            std::printf ("    heard before:      %+.2f dB\n",
+                         toDb (Vca::composite (own, vca)));
+            std::printf ("    between the two:   %+.2f dB   <-- for as long as the box takes\n",
+                         toDb (Vca::composite (baked.position, vca)));
+            std::printf ("    after both:        %+.2f dB   (the box says it lost %.1f dB)\n\n",
+                         toDb (Vca::composite (baked.position, Vca::unityPosition)),
+                         baked.lostDb);
+
+            std::printf ("  So neither order is safe: one dips below the level and one\n"
+                         "  jumps above it, and the jump lands on a strip that was already\n"
+                         "  near full scale. The pair goes under the graph lock instead,\n"
+                         "  which the audio thread only tries, so a block sees both or\n"
+                         "  neither. See AudioEngine::setInsertVolumeAndVca.\n\n");
+        }
+    }
+
     std::printf ("Conclusion, which is why this studio built a VCA:\n"
                  "  A route group's load bearing case has no published specification and\n"
                  "  the one readable implementation of it is internally inconsistent. A VCA\n"
