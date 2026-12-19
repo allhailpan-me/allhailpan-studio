@@ -3038,9 +3038,15 @@ private:
                 faders[v]->setColour (juce::Slider::thumbColourId,
                                       members == 0 ? Ahp::muted : Ahp::bone);
 
-                // Built as a String from the start rather than relying on an
-                // operator between a literal and a String, since this file
-                // cannot be compiled here to find out which overload applies.
+                // Built as a String from the start because the text is long
+                // enough to want appending to, not because the operator is in
+                // doubt. An earlier version of this comment said the file
+                // cannot be compiled here to find out which overload applies,
+                // which an audit disproved twice over: 9.0.3 declares
+                // `operator+ (const char*, const String&)` at juce_String.h
+                // line 1407, and this same panel relies on it twenty lines
+                // above. A stated reason the code beside it disregards is how
+                // the next person deletes the wrong one of the two.
                 juce::String tip ("A VCA master. It scales every strip assigned to it without "
                                   "moving their own faders, so the balance you set inside the "
                                   "group is untouched. Assign a strip to it from that strip's "
@@ -3214,10 +3220,18 @@ public:
         // nothing can reach it.
         //
         // An audit measured the failure the VCA column introduced. At 700, the
-        // old minimum, `resized` takes 10 of inset, 240 for the effect rack
-        // and its gap, 128 for the master and its gap and 196 for the VCA
-        // column and its gap, which leaves a 94 pixel viewport and 82 pixels
-        // of usable grid. `columns` floors at 2, so the second column is laid
+        // old minimum, `resized` takes 20 of inset, since `reduced (10)` takes
+        // 10 from each side, then 240 for the effect rack and 10 for its gap,
+        // 128 for the master, which is `masterW + 16`, and 6 for its gap, and
+        // 196 for the VCA column and 6 for its gap. That is 606, which leaves
+        // a 94 pixel viewport and 82 pixels of usable grid.
+        //
+        // Itemised that carefully because a second audit found this list
+        // summing to 574 while the paragraph below used 606, each term wrong
+        // in a direction that cancelled: the inset counted once rather than
+        // twice, and each "and its gap" naming a figure that excludes it. The
+        // conclusions were right and the working was not, which is the
+        // arithmetic a reader rechecking 606 would have been handed. `columns` floors at 2, so the second column is laid
         // out at x = 72 with a width of 66 and the grid is 82 wide: JUCE clips
         // it, and the viewport shows no horizontal scrollbar, so eight of the
         // sixteen inserts were a ten pixel sliver that could not be clicked.
@@ -3227,8 +3241,8 @@ public:
         //
         // 756 is where two columns fit again: 138 pixels of grid, plus the 8
         // the scrollbar takes and the 4 the layout holds back, plus the 606
-        // the rack, the master, the VCA column and the four gaps take off the
-        // top. Checked by adding it up rather than by looking, which is the
+        // the rack, the master, the VCA column, the three gaps between them
+        // and the two insets take off the top. Checked by adding it up rather than by looking, which is the
         // discipline the strip's own height comment asks for.
         setResizeLimits (756, 420, 4000, 2400);
         centreWithSize (1080, 560);

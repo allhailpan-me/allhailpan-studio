@@ -19,10 +19,208 @@ exhausted: `Fx/Unit.h` is still the only JUCE free header in `Source` with no
 test, and seven previous nights have recorded the same reason for setting it
 aside, so this run takes the brief's third heading instead.
 
-### In progress
+### Why this target
 
-Reading the header, the test and the engine and loader diffs. Mutation results
-to follow.
+The brief's first heading is exhausted. `Fx/Unit.h` is still the only JUCE free
+header in `Source` with no test, and seven nights have now recorded the same
+reason for setting it aside: nothing in the tree includes it and `Fx/Plugin.h`
+has not been written. So this run took the third heading, an audit of recently
+merged work, and #122 is the newest merge in the tree: it landed at 10:24 this
+morning, it touches mixer gain, the audio thread and the file format, which is
+the exact list `.claude/agents/auditor.md` says to review before merging, and
+nothing in this log covers it.
+
+### The fault: a strip's fader and its VCA assignment were written separately
+
+**Unassigning a strip from a VCA master applied that master's contribution
+twice, for as long as it took the next thing on the message thread to finish.**
+
+`AudioEngine::insertTargets` reads the strip's own fader and its assignment in
+one expression, `Vca::composite (ctl.volume.load(), vcaPosition)`. The mixer
+wrote them as two separate stores: the baked fader position first, then the
+cleared assignment. A block latched between the two sees a fader that already
+contains the master's decibels against a master that is still assigned.
+
+Two call sites had it, and the second is worse than the first:
+
+- `MixerComponent.h`, the "No VCA master" menu item. Between the two stores sat
+  the `AlertWindow::showMessageBoxAsync` that reports what the ceiling cost. So
+  on exactly the strips that branch is about, the gap is the time it takes to
+  build a window, which is longer than a block lasts at any buffer size. The
+  intermediate was certain to be heard rather than merely possible.
+- `MixerComponent.h`, the strip's "Reset to defaults" item. Between the two
+  stores sat six engine calls that each take the graph lock, which guarantees
+  the audio thread runs blocks in between.
+
+`Tests/VcaProbe.cpp` now measures it over the whole of both travels, for strips
+that were audible to begin with:
+
+| order | worst excursion | where |
+|---|---|---|
+| fader baked first, master still assigned | 50.00 dB dip | own at 1.000, master at 0.125 |
+| master cleared first, fader not yet moved | 69.84 dB jump | own at 0.997, master at 0.042 |
+
+**Neither order is safe, which is why the fix is a lock and not a reorder.**
+That was worth measuring rather than reasoning about: the obvious reading is
+that one of the two orders must be the careful one.
+
+The worked case that decided it, which is the deterministic one above:
+
+```
+a strip at +0.5 dB under a master at +10 dB
+  heard before:      +10.50 dB
+  between the two:   +20.00 dB   <-- for as long as the box takes
+  after both:        +10.00 dB   (the box says it lost 0.5 dB)
+```
+
+9.5 dB into the master chain on a strip that was already near full scale, with
+a dialog on screen stating the opposite. That is the shape this project keeps
+meeting, in the one place it had just finished warning about itself: the commit
+message for #122 says an audit found `Vca::bakeIn` reached by nothing at all,
+and the fix for that wired it up with the two writes a block apart.
+
+**Fixed** by `AudioEngine::setInsertVolumeAndVca`, which does both stores under
+`graphLock`. The device callback only ever tries that lock and skips the block
+if it cannot have it, so a block sees both writes or neither. It is the engine's
+existing answer for a change the audio thread must see whole, the one
+`setSend` uses, and it holds the lock for two atomic stores and a clamp, which
+is less work than `updateLatency` already does under it. Both call sites go
+through it. Assigning a master, or swapping one for another, still goes through
+`setInsertVca`: that writes one atomic and needs nothing holding it together.
+
+Note for whoever reads this next: the regression guard is the probe and the
+comments, not a test. The fault is in the engine, which has JUCE in it and
+cannot be compiled here, and no mutation of `VcaGroup.h` can reach it.
+
+### The claim that does not hold: a bake in on an automated strip
+
+`MixerComponent.h` said, in capitals, that taking a master away bakes its
+contribution into the fader "so what you hear does not change". It does change,
+on any strip whose own fader is being automated.
+
+An insert's fader position is an automation target. `AudioEngine::applyCurve`,
+the `insertVolume` case, writes the same atomic once a block from the audio
+thread, in playback and in `renderOffline` alike, and the lane is offered in the
+playlist's automation menu. So with a volume clip under the play head the baked
+position survives less than a block: the fader shows the right answer, the next
+refresh snaps it back to the curve, and the level jumps by whatever the master
+was contributing. The save reads the same atomic, so the bake in is gone from
+the project too.
+
+**Not fixed, deliberately, and the comment corrected instead.** Every way of
+fixing it is a decision about what automation means rather than a repair:
+offsetting the whole lane, refusing the bake in and saying so, or letting the
+lane win are three different studios' answers and the references do not settle
+it. A lane winning over a control somebody just moved is also the established
+behaviour everywhere else in this studio, including when the fader itself is
+dragged. It is in `Research/BACKLOG.md` with the figures, for the night that
+decides it. A hardening run correcting an overstated sentence is the right
+outcome here; a hardening run inventing the answer is not.
+
+### Two comments whose working was wrong where their conclusions were right
+
+Both are the Tuner shape: a figure that is present, plausible and wrong in the
+argument rather than in the signal, left where the next reader would recheck
+against it.
+
+- **The mixer window's minimum width.** The itemised breakdown at 700 pixels
+  summed to 574 while the paragraph below it correctly used 606, each term
+  wrong in a direction that cancelled: the inset counted once rather than
+  twice, and each "and its gap" naming a figure that excludes its gap. Verified
+  against `resized()` a term at a time: 20 of inset, 240 rack, 10 gap, 128
+  master, 6 gap, 196 VCA column, 6 gap, which is 606, and 700 - 606 = 94. The
+  conclusions, the 94 pixel viewport and the 756 minimum, are right. Corrected,
+  with the correction's own reason written beside it, because the comment ends
+  by telling the reader to add it up.
+- **A stated reason that the code beside it disregards.** The VCA panel's
+  tooltip is built as a `juce::String` from the start, said to be because the
+  file cannot be compiled here to find out which overload applies. 9.0.3
+  declares `operator+ (const char*, const String&)` at `juce_String.h:1407`,
+  read out of a sparse clone, and the same panel relies on it twenty lines
+  above. Corrected to the real reason.
+
+### Mutation testing
+
+21 new mutations, in `Research/vca-audit-mutations.py`, with the sanitizers on
+exactly as `Tests/run.sh` has them. **16 caught, 5 survived.**
+
+The author's own set, `Research/vca-mutations.py`, reports 18 of 18 and still
+does. This set exists because that number was produced by the person who wrote
+the test, aimed at the mistakes they had in mind, so it aims elsewhere: the two
+guards inside `resolveAssignment` taken one at a time rather than together, the
+off by one on `canBeAssigned` rather than on `isVca`, the stored numbering
+shifted the other way and guarded on the unshifted number, `bakeIn` calling the
+forward map where the inverse belongs, and the loss read off the position
+rather than off the figure.
+
+All 16 of the real mistakes were caught, including every one aimed at a line the
+first set left alone. `Tests/VcaGroupTest.cpp` is a strong test of the header.
+
+**Four of the five survivors are predicted no-ops, and their survival is the
+result rather than a gap.** The header argues in three places that something is
+redundant, and nothing checked any of those claims until now:
+
+- `bakeIn` clamping the figure before converting it changes nothing, which is
+  what says `dbToPosition` saturates as the header claims.
+- Taking unity out of the decibel sum changes nothing, which is what says unity
+  is exactly 0 dB.
+- Dividing `factor` by unity's own gain changes nothing, which is what says
+  unity gain is exactly 1.0, the exactness the header rests on when it claims an
+  assigned strip is bit identical to an unassigned one.
+- Multiplying the composite the other way round changes nothing, which is
+  known in advance and kept so the list contains a survivor whose verdict is
+  not in doubt.
+
+**The fifth survivor is a judgement, and it is a note rather than a fault.**
+Raising `numVcas` from 4 to 5 is not noticed, because the test derives its
+bounds from the constant and the header is genuinely indifferent to the count,
+which is what the header says it is: "four, which is a choice and not a
+standard". Everything in `Source` follows the constant except one figure.
+`MixerComponent::vcaW` is a fixed 196 pixels, which is four columns of 46, and
+`columnW` divides it by `Vca::numVcas`. At five the columns come out 36 wide
+against a `readoutW` of 42, so the typed readouts clip. Left alone, since
+nothing today asks for a fifth master, and recorded here so that whoever raises
+the count knows the one place that does not follow it.
+
+### What was checked and found clean
+
+So the next reader knows what has already been looked at:
+
+- **Playback and export cannot disagree about a VCA.** The engine reads it in
+  exactly one place, `insertTargets`, which the device callback and
+  `renderOffline` both reach through `latchGainRamps` and `processInsert`.
+  Checked by following both paths rather than by reading the claim.
+- **The four things new state needs.** Saved on the root and the strip, loaded
+  through the resolving setters, reset in `ProjectIO::resetEngine` with both
+  halves reset separately, and correctly outside the undo capture, which is
+  where every other mixer control sits.
+- **The loader is not trusted.** The one based numbering puts the safe fallback
+  where `getIntAttribute`'s failure lands, which is the `PanOne` rule, and both
+  directions of it are tested.
+- **The audio thread.** Nothing in the change allocates, locks or logs on it.
+  `insertTargets` reads three atomics and does two `std::pow`, and the comment
+  claiming exactly that is accurate. `ctl.vca` is gated by `Vca::isVca` before
+  it indexes `vcaPositions`. The new setter holds the lock on the message
+  thread side only.
+- **`updateLatency` is correctly not called.** A VCA has no inputs, outputs,
+  inserts or sends, so it adds nothing to the graph, and a fader position has
+  never been in the compensation graph either. The lock the fix adds is about
+  two writes being seen together, not about the graph changing shape.
+- **The menu id space**, 100 to 104, collides with none of the nine other
+  ranges in that menu.
+- **Every JUCE signature the change uses**, read against a 9.0.3 sparse clone
+  rather than remembered.
+- **The reset path's refusal to bake in** is right, and its argument is right:
+  preserving what you hear is the correct answer when somebody removes a master
+  and the wrong one when they ask for the strip's defaults.
+
+### What this audit could not reach
+
+The user interface beyond the four VCA call sites, and anything that needs a
+click to happen. Noted because the previous audit's finding and this one's are
+both in that half: a mutation score over a header says nothing about whether
+the header is wired up correctly, and twice now the header has been perfect and
+the wiring has not.
 
 ---
 
