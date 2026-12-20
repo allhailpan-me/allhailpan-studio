@@ -842,6 +842,229 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-20: a width control, which is the cure for the one fault this studio can already show you and not fix
+
+### What was looked at
+
+The nine hardening pull requests are still open and still hold `Project.h`,
+`MainComponent.cpp`, `PlaylistComponent.cpp`, `PianoRollComponent.cpp`,
+`Meter.h`, `SongLength.h`, `LoudnessMeter.h`, `TruePeak.h`, `Punch.h`,
+`NoteSelection.h`, `LatencyGraph.h`, `Envelope.h`, `Spectrogram.h`, `Fx/Svf.h`
+and `Fx/BellMatch.h`. Nothing has moved on them since 2026-11-13. The 12-19
+entry put the cost of that hold to the owner and it is in tonight's summary
+again, because it decided tonight's choice as well.
+
+**Three candidates were killed by checking the code rather than the backlog,
+which is the discipline the 11-?? entry asked for after the stem export
+embarrassment.** Worth recording so a later night does not spend the time
+again:
+
+| Looked at | What the code said |
+|---|---|
+| Safe save and project backups | **Not a gap.** `ProjectIO::save` already writes through a `juce::TemporaryFile` and calls `overwriteTargetFileWithTemporary`, so a crash mid-write cannot destroy the previous file. Autosave and crash recovery are already in `MainComponent` and `Preferences`. This was going to be tonight's feature until the save function was read. |
+| Export at a sample rate other than the device's | **A real gap, and blocked.** Every studio researched offers it and this one writes at the device rate only. The resampler it would need is already here and already verified: `ClipResampler.h` is a Kaiser windowed sinc from Smith's CCRMA derivation. The block is one line: `ExportJob` takes its depth and dither as constructor arguments written in `MainComponent.cpp`, which is the same single file hold that has deferred loudness normalisation ten nights. **This is now the strongest reachable-tomorrow candidate in the project**, because the hard half is built. |
+| A per strip delay to time align two microphones | Deferred, eleventh night, still `LatencyGraph.h`, still #72. Still the one on the list that would matter most to this owner's own tracking. |
+| A channel equaliser | Out of lane. `Source/Fx` is built by hand and two of its headers are in open pull requests. Said plainly because it is the largest single thing this mixer is missing against every other mixer, and no night in this lane can take it. |
+
+### What was chosen, and the argument for it
+
+**A stereo width control on each mixer strip.** The case is not that it is a
+nice knob. It is that this studio can already *diagnose* a mix that collapses
+in mono and can do nothing whatever about it.
+
+`ControlRoom.h` folds the monitor path to mono, inverts a leg, and solos the
+side signal, all verified against the C|24, SSL and ATSC sources, and it is
+deliberately out of the bounce. So somebody can hear that their stereo
+material disappears when it is summed. And then: there is no built in effect in
+this studio other than its own instrument, so there is no utility, no imager,
+no mid/side plugin, no width knob and nothing in the strip that can narrow a
+source. In Live it is Utility, in Logic the Direction Mixer, in Studio One
+Binaural Pan, in Cubase the combined panner, in Ardour the stereo panner, in
+REAPER the second pan control. Here it is nothing at all. A studio that shows
+you a fault and offers no control that touches it is worse than one that does
+neither, and this is the same shape as the 12-03 entry, "the input stage of a
+mixer strip, which the studio diagnoses and cannot fix", which became the trim
+and the polarity invert.
+
+It is also reachable in full: `AudioEngine`, `MixerComponent.h`,
+`ProjectIO.cpp`, a new header and a new test, which is exactly the VCA's
+footprint and touches no file an open pull request holds.
+
+### What the research found
+
+`dsp-researcher` read the Ardour source at tag 9.9
+(`f438102f6d77109281ccdfb5ec4a5361ebd740e8`, the file byte identical at HEAD)
+with Ardour's own manual repository, Ableton's Live 12 manual, Apple's Direction
+Mixer page, Steinberg's Cubase manual, PreSonus' Studio One 5 reference, the
+REAPER user guide, EBU Tech 3343, and Michael Gerzon, "Stereo Shuffling: New
+Approach, Old Technique", Studio Sound, July 1986, read in full from the Gerzon
+archive scan.
+
+**There is no standards body specification for a width control.** Said plainly
+rather than implied: what exists is one published theoretical treatment
+(Gerzon), one readable reference implementation (Ardour), and a set of manuals
+that agree on the endpoints and disagree on everything else.
+
+**The finding that decided the design: the references split into two mechanisms
+that are not equivalent, and the difference is exactly 3.0206 dB of mid gain.**
+
+- **Ardour and Cubase build width out of two pan positions.** Ardour's
+  `Panner2in2out` derives two positions from a centre and a width and pans each
+  input leg through a quadratic constant power law
+  (`panner_2in2out.cc:167-208`, `scale = -0.831783138`, which is exactly
+  `2 - 4*10^(-3/20)`). The agent reduced that matrix to mid and side terms and
+  the result is exact rather than approximate: the side gain is the width, and
+  the mid gain is `1.415891569 - 0.415891569 * width^2`. So **Ardour's panner is
+  the plain matrix plus a mid boost rising to +3.0206 dB at mono**, and Cubase
+  says the same thing in words in its own manual: summing two channels to one
+  position "increases the volume of the signal".
+- **Live, Logic and Studio One's Binaural Pan scale the side signal on a mid
+  side matrix**, which leaves correlated content exactly alone and loses up to
+  3.0103 dB on decorrelated content. The same 3 dB, moved from one kind of
+  material to the other. That is the whole choice.
+
+**This takes the plain matrix, `S *= w`, and the reason is already written down
+in this tree.** `ControlRoom.h` chose `M = (L + R) / 2` and `S = (L - R) / 2`
+over the orthonormal convention, and refused BS.775's 0.7071 downmix row,
+because it "puts a correlated full scale mix 3.01 dB into clipping, which is a
+control room button that distorts the thing it is there to let you judge".
+Ardour's mechanism is that same 3 dB on the strip instead of the monitor path.
+Three consequences follow and each is worth more than the choice itself:
+
+- **A width of 0 gives, per leg, exactly what the control room's mono button
+  gives**, coefficient for coefficient, so the strip control and the monitor
+  button cannot drift apart. The test asserts it against
+  `ControlRoom::foldPerLeg` rather than against a written 0.5.
+- **The mono fold is invariant in width**: `0.5 * (outL + outR)` equals
+  `0.5 * (L + R)` for every width, exactly. Ardour's panner fails that by its
+  mid term, so the one property is simultaneously the correctness check and the
+  discriminator between the two mechanisms.
+- **A mono source is an exact no-op at every width**, including 0 and including
+  negative, because its side signal is identically zero. Not within a
+  tolerance: bit for bit.
+
+### The decisions, and the three the references would not make for us
+
+**Range 0 to 2, unity at 1.** Live ("0% yields a mono signal whereas values
+above 100% create a widened stereo panorama"), Logic (0 to 2, "at a value of 2
+you hear only the side signal") and Studio One ("0 (mono) to 200%") all publish
+that range. Ardour clamps width to 1 and **cannot widen at all**, which is the
+single largest divergence in the whole survey, and widening is most of the
+point of the control.
+
+**The overflow bound goes above 1 with the width, and that is stated rather
+than hidden**, because `ControlRoom.h` treats "cannot overflow" as load bearing
+and this is the honest comparison. The per leg bound is `|1+w|/2 + |1-w|/2`,
+which is exactly 1 for every `|w| <= 1`, so narrowing cannot overflow for the
+same structural reason the mono fold cannot. Above 1 the bound is exactly `w`,
+and the worst case is a full scale anticorrelated pair, `L = +1, R = -1`, which
+at `w = 2` gives +6.0206 dB over full scale with both inputs inside one. That is
+not a pathological signal: it is what a wide pad or a Haas doubled guitar looks
+like at its peaks. The bound is in the header with that worst case named, and
+the test pins the figure so it cannot drift from the code.
+
+**Offered on the master too.** `PanLaw.h`'s reason for making insert 0 always a
+balance control does not transfer: width on a master is not placing a source, it
+is adjusting the summed image, which is a standard mastering move and which
+every plugin based reference allows. The overflow argument is the one that does
+transfer, and the answer to it is that the strip already has a trim that can
+overflow and a fader with a +10 dB ceiling, the true peak meter and the over
+indicator are already built, and the alternative is withholding the one control
+that fixes what the mono button on that same bus reveals.
+
+**Before the pan, not after it, and the order is audible.** The agent's worked
+example is the one that settles it: anticorrelated content balanced half right
+and then narrowed to mono survives the collapse at -12.04 dB, while narrowing
+first and then balancing gives silence, because a balance control has already
+broken the symmetry that made the cancellation exact. If width is the cure for
+what the mono button reveals, it has to sit where the eventual fold will see it
+the same way. So the strip reads trim, inserts, fader, **width**, pan, sends,
+meter. Ardour and Cubase fuse width and pan into one operation and therefore do
+neither; that departure is recorded in the header rather than glossed.
+
+**Hidden on a strip whose pan is in panner mode**, which is this studio's
+spelling of "the source is mono". The arithmetic is an exact no-op there, and
+every reference researched hides or disables the control on a mono source:
+Ardour has no width parameter in its mono to stereo panner at all, Studio One
+prints "MONO CHANNEL", Cubase offers the panner only on stereo in and out
+channels, and Live states the control "has no function" in the degenerate case.
+A live knob that does nothing is the thing this project likes least. That it
+follows the pan mode is a choice and the header says so.
+
+**Negative width is not offered, and that is a choice against a reference.**
+Ardour allows -100% and it is exactly a channel swap at unity with no polarity
+change: with the mid untouched, `M - S = R` and `M + S = L`. So "invert the
+side" and "swap the legs" are not two behaviours to choose between, they are
+one operation, which is worth knowing. It is left out because no reference
+publishes a purpose for it, Live, Logic and Studio One all get along without
+it, and a swap is a wiring fault belonging to the input stage rather than to an
+image control. Recorded as the cheapest thing to add if a reversed stereo file
+ever turns up, since the arithmetic already handles it.
+
+### What width cannot fix, which belongs in the header rather than in a sales line
+
+Ardour's manual is the only reference that publishes the limit, and it is worth
+quoting at length because a user reaching for this control to fix what the mono
+button revealed will sometimes be reaching for the wrong tool. The stereo panner
+"assumes that the signals to distribute are either uncorrelated, or that they
+contain a stereo image which is mono-compatible, such as a co-incident
+microphone recording, or a sound stage that has been created with pan pots", and
+on material with a time difference between the channels, "such as A/B, ORTF or
+NOS microphone recordings, or delay-panned mixes", reducing the width sums two
+highly correlated signals with a delay between them "which will cause comb
+filtering". With the perceptual argument: "our hearing system is very good at
+eliminating comb filters in the real world, where their component signals are
+spatially separated. But once they are combined inside a signal chain, this
+spatial separation is lost and the brain will no longer be able to sort out the
+timbral mess."
+
+So: **width reduction fixes amplitude difference stereo and does not fix time
+difference stereo; on the latter it trades a cancellation for a comb filter.**
+The test demonstrates that case rather than only the cases that work, using
+Ardour's own ORTF figure of 350 microseconds, which is about 15 samples at
+44.1 kHz.
+
+**And mono compatibility has no standardised metric.** Checked and reported as
+absent rather than unfound: EBU Tech 3343 discusses downmix at length and gives
+no criterion, and there is nothing in ITU-R BS.775-4 or BS.1770 either. What
+exists is the correlation coefficient, whose reference implementation is
+Ardour's `DSP::StereoCorrelation`. Not built tonight. The quantity worth
+metering next to a mono button is not the correlation but the mono fold loss,
+`10*log10((1 + r)/2)` dB, because it answers how much of the mix disappears
+rather than how correlated it is. Recorded for the night that adds a meter.
+
+### What is being built
+
+- `Source/StereoWidth.h`, with no JUCE in it: the convention, the matrix, the
+  range, the overflow bound with its worst case, and the resolution of a stored
+  value that need not be a number at all.
+- Applied in `AudioEngine::processInsert`, before the strip's own gains and
+  through a ramp, because a width move is a gain move on the side component and
+  a step in it is a broadband click on up to sixteen strips. `processInsert` is
+  called by the device callback and by `renderOffline` alike, so playback and a
+  bounce get it from one line, which is the rule CLAUDE.md states about the two
+  code paths.
+- Saved and loaded in `ProjectIO.cpp` behind a format version bump.
+- A width control per strip in `MixerComponent.h`, shown in balance mode.
+- `Tests/StereoWidthTest.cpp`, asserting the eleven properties the research
+  derived, including Gerzon's 1986 crosstalk table, which is the best check in
+  the list: four numbers published forty years ago by somebody with no
+  connection to this code, exact, and symmetric in a way that catches a sign
+  error or a reciprocal.
+
+### Blocked sources, named rather than worked around
+
+The Waves S1 manual redirects to `assets.wavescdn.com`, which this session's
+network policy refuses, so S1's controls are **unverified and not reported**.
+REAPER's section 11.9, which is where its width control is actually described,
+could not be read: all three reaper.fm hosts are refused for download and the
+one readable path truncates its text extraction around chapter 7, so **REAPER is
+an unanswered reference here rather than one that agrees with anybody**. Apple
+publishes Spread's three endpoint behaviours and no equation. Ableton publishes
+no upper limit for Utility's Width and none has been asserted. Gerzon's 1994
+JAES paper is paywalled; the 1986 Studio Sound article carries the equations and
+was read in full.
+
 ## 2026-12-19: a VCA master, which is the one grouping model with no undefined edge
 
 ### What was looked at
