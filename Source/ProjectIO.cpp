@@ -230,7 +230,29 @@ namespace
     // hold what was set up, not what it added up to, which is the same reason
     // the solo note above gives for saving the two instructions and not their
     // answer.
-    constexpr int formatVersion = 16;
+    // 17 adds a width per mixer strip: how much of the difference between the
+    // two legs survives, from mono through unchanged to the difference signal
+    // alone. StereoWidth.h has the matrix.
+    //
+    // Unity by default, and exactly unity, which is the identity on both the
+    // mid and the side signal rather than nearly it, so a file written before
+    // this version mixes to the numbers it always did. The same argument as 16
+    // above and it matters for the same reason: this multiplies a signal
+    // component, so a default a fraction off would move the image of every
+    // mix anybody has ever saved.
+    //
+    // What an older build does with it, which is the question this list
+    // exists to answer: it drops the attribute, so every strip comes back at
+    // unity and a mix that was being held in mono on one strip comes back
+    // wide. That is a balance change and it is audible, like 16 and unlike 14
+    // and 15, so the bump is what stops the previous release opening the file
+    // and sounding wrong rather than refusing it.
+    //
+    // Written for every insert including the master, because unlike the trim
+    // and the polarity this control applies to insert 0: a width on a master
+    // is not placing a source, it is narrowing a summed image. See
+    // AudioEngine::setInsertWidth.
+    constexpr int formatVersion = 17;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -562,6 +584,14 @@ void ProjectIO::resetEngine (AudioEngine& engine)
         ctl.pan.store (0.0f);
         ctl.panMode.store (PanLaw::defaultMode);
 
+        // Reset, which CLAUDE.md names as the one of the four that survives
+        // testing and then leaks between projects. A strip left in mono to
+        // check one session's overheads, inherited by a project that has no
+        // overheads in it, is an image that has collapsed for no reason
+        // anybody can see, and the control that did it is on a strip nobody is
+        // looking at. Through the engine for the same reason the loader is.
+        engine.setInsertWidth (i, StereoWidth::unity);
+
         // The input stage too, and it is exactly the shape of leak CLAUDE.md
         // names as the one of the four that survives testing: a polarity left
         // inverted to fix one session's microphone, inherited by a project that
@@ -832,6 +862,7 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
         e->setAttribute ("volume", (double) ctl.volume.load());
         e->setAttribute ("pan", (double) ctl.pan.load());
         e->setAttribute ("panMode", PanLaw::modeToStored (ctl.panMode.load()));
+        e->setAttribute ("width", (double) ctl.width.load());
         e->setAttribute ("mute", ctl.mute.load());
 
         // The input stage. Written for every strip that has one rather than
@@ -1352,6 +1383,14 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                                       : PanLaw::modeFromStored (
                                             e->getIntAttribute ("panMode",
                                                 PanLaw::modeToStored (PanLaw::defaultMode))));
+
+            // The width, through the engine so that a file carrying one
+            // outside the range, or one that is not a number at all, is
+            // resolved by the one function that owns the range rather than
+            // clamped here with jlimit, which hands a NaN straight back. A
+            // file older than 17 carries no attribute and comes back at unity,
+            // which is what it meant: unchanged.
+            engine.setInsertWidth (i, e->getDoubleAttribute ("width", StereoWidth::unity));
 
             // The input stage, through the engine so that insert 0 is refused
             // here as well as in the menu, and so the trim is clamped by the

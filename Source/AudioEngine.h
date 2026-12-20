@@ -22,6 +22,7 @@
 #include "SoloGraph.h"
 #include "SendTap.h"
 #include "StripInput.h"
+#include "StereoWidth.h"
 #include "MeterTap.h"
 #include "FxMove.h"
 #include "MeterBallistics.h"
@@ -266,6 +267,25 @@ public:
         // reasoning and the arithmetic.
         std::atomic<PanLaw::Mode> panMode { PanLaw::defaultMode };
 
+        // How much of the difference between the two legs survives, from
+        // nothing, which is mono, through one, which is unchanged, to two,
+        // which is the difference signal alone. StereoWidth.h has the matrix,
+        // the convention it is written in, the two mechanisms the references
+        // split into and why this is the one of them that is here.
+        //
+        // Unity, and exactly unity, because a project saved before widths
+        // existed has to sound exactly as it did: this multiplies the mid
+        // signal by one and the side signal by one, which is the identity and
+        // not an approximation of it.
+        //
+        // Unlike the trim and the polarity above, this one **does** apply to
+        // insert 0. Their reason for refusing the master is that it carries no
+        // source to fix, and a width on a master is not fixing a source: it is
+        // narrowing a summed image, which is an ordinary mastering move and
+        // the one control that answers what the control room's mono button
+        // reveals about the mix as a whole. See setInsertWidth.
+        std::atomic<float> width { (float) StereoWidth::unity };
+
         // THE INPUT STAGE, which is in front of everything else on the strip:
         // before the effect slots, before the fader, before the sends and
         // before the meter. StripInput.h has why that is where it goes, which
@@ -418,6 +438,24 @@ public:
 
     void setInsertPolarity (int insert, int channel, bool shouldInvert) noexcept;
     StripInput::Polarity getInsertPolarity (int insert) const noexcept;
+
+    /** The width of one strip's stereo image. See StereoWidth.h.
+
+        Through the engine rather than by writing the atomic, for the same
+        reason as the trim: this one resolves rather than trusts, and the
+        project loader comes through here too. A file carrying a width outside
+        the range, or one that is not a number at all, becomes a width this
+        studio can mix rather than a NaN that silences the insert and
+        everything summed into it.
+
+        **Accepted on every insert including the master**, which is the one
+        place this strip control differs from the trim and the polarity beside
+        it. There is no graph lock and no `updateLatency` here, for the same
+        reason there is none in `setInsertVca`: a matrix on a pair of legs
+        moves no signal between inserts, adds no latency and changes nothing
+        solo depends on. */
+    void   setInsertWidth (int insert, double width) noexcept;
+    double getInsertWidth (int insert) const noexcept;
 
     /** The VCA masters: which one scales a strip, and where each one sits.
 
@@ -1543,6 +1581,36 @@ private:
         lock, because an assignment and a position are each one atomic and a
         VCA changes no routing: see setInsertVca. */
     std::array<std::atomic<float>, Vca::numVcas> vcaPositions;
+
+    /** Per insert: where the width matrix's own ramp has got to.
+
+        A width move is a gain move on the side signal, so an unramped one is a
+        step on a signal component, which is the broadband click GainRamp.h is
+        about, at whatever level the mix is sitting at.
+
+        **The parameter is ramped, not the two coefficients**, and that is the
+        difference between this and the pan ramp next to it. Smoothing a pair
+        of law derived gains is not the same as smoothing the position they
+        came from: the pan's pair dips 3.01 dB through the middle of a move,
+        which is the whole reason its span is short. Here one scalar is slewed
+        and the matrix is derived from it, so every intermediate value is an
+        exact width, the mid gain stays exactly one throughout, and there is no
+        dip to bound. That is what lets this take the level span of five
+        milliseconds rather than the pan's millisecond and a half.
+
+        Initialised to unity rather than left default constructed, which is not
+        a detail: a `GainRamp::Ramp` starts at zero, zero is mono, and a studio
+        opening with default constructed ramps would fold every strip and widen
+        it back over the first five milliseconds of whatever was playing. Same
+        hazard as `GainRamp::Strip`'s solo ramp and the same answer. The
+        initialiser is here rather than in the constructor so it cannot be
+        forgotten by a later one. */
+    std::array<GainRamp::Ramp, kNumInserts> widthRamps = []
+    {
+        std::array<GainRamp::Ramp, kNumInserts> ramps;
+        ramps.fill (GainRamp::Ramp { StereoWidth::unity });
+        return ramps;
+    }();
 
     /** Per insert: what a **pre fader** send's copy of it is multiplied by.
 

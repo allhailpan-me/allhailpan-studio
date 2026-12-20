@@ -778,6 +778,56 @@ private:
                 owner.edited();
             };
 
+            // THE WIDTH OF THE IMAGE, above the pan knob, which puts the
+            // strip's controls in the order the signal meets them: the matrix
+            // runs before the pan and StereoWidth.h argues why.
+            //
+            // On every strip including the master, which is where this control
+            // differs from the input stage above it. A width on a master is
+            // not placing a source, it is narrowing a summed image, and the
+            // master is the one bus whose mono fold the control room can
+            // actually show you.
+            //
+            // In per cent, which is what Ardour ("Width: 100%"), Live and
+            // Studio One all display, and with a step of exactly one per cent,
+            // which is what all three show. Step and readout agreeing is the
+            // point rather than a coincidence: the fader beside it had a step
+            // coarser than its own readout, and the figure it printed was then
+            // up to a quarter of a decibel from the gain in use, which is this
+            // project's "present, plausible and wrong" again.
+            //
+            // JUCE's own printer and parser, through a suffix, rather than a
+            // pair in ControlText.h. Not an exception to the one printer rule
+            // this corner of the mixer was taken apart to establish: an integer
+            // per cent with a suffix is one printer, and there is no second
+            // place that prints it. The pan and the trim needed their own
+            // because what their figures mean is contested between studios and
+            // because they each had a tooltip printing the same number twice.
+            width.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            width.setTextBoxStyle (juce::Slider::TextBoxBelow, false, readoutW, readoutH);
+            styleReadout (width);
+            width.setRange (100.0 * StereoWidth::minimum, 100.0 * StereoWidth::maximum, 1.0);
+            width.setTextValueSuffix (" %");
+            width.setValue (100.0 * owner.engine.getInsertWidth (index), juce::dontSendNotification);
+
+            // Back to exactly unchanged, where the matrix is the identity and
+            // the strip pays nothing for the control at all. Same gesture as
+            // the fader's return to unity and the trim's to 0 dB, and for the
+            // same reason: the three of them are the three places on this strip
+            // where exactly one is a meaningful number rather than a round one.
+            width.setDoubleClickReturnValue (true, 100.0 * StereoWidth::unity);
+
+            width.setColour (juce::Slider::rotarySliderFillColourId, Ahp::bone);
+            width.setColour (juce::Slider::rotarySliderOutlineColourId, Ahp::panel3);
+            width.onValueChange = [this]
+            {
+                // Through the engine rather than the atomic, so one function
+                // owns the range and a NaN cannot reach the audio thread. See
+                // AudioEngine::setInsertWidth.
+                owner.engine.setInsertWidth (index, width.getValue() / 100.0);
+                owner.edited();
+            };
+
             // THE INPUT STAGE, and it is at the top of the strip because that
             // is where it is in the signal path: ahead of the effect rack, the
             // fader, the sends and the meter. StripInput.h has the sources.
@@ -1047,6 +1097,7 @@ private:
             }
 
             for (auto* c : { static_cast<juce::Component*> (&fader), static_cast<juce::Component*> (&pan),
+                             static_cast<juce::Component*> (&width),
                              static_cast<juce::Component*> (&mute), static_cast<juce::Component*> (&solo) })
             {
                 c->setWantsKeyboardFocus (false);
@@ -1118,6 +1169,7 @@ private:
             auto& ctl = owner.engine.insert (index);
             fader.setValue (ctl.volume.load(), juce::dontSendNotification);
             pan.setValue (ctl.pan.load(), juce::dontSendNotification);
+            width.setValue (100.0 * owner.engine.getInsertWidth (index), juce::dontSendNotification);
 
             if (index > 0)
             {
@@ -1163,6 +1215,45 @@ private:
                                   "per cent off centre either side. Type L50, 50L, "
                                   "or -50 for half left, and 50 or R50 for half "
                                   "right.");
+
+            // THE WIDTH IS DISABLED ON A MONO SOURCE, which is what pan mode
+            // means on this strip, and greyed rather than hidden.
+            //
+            // It would do nothing there, exactly: a mono source is the same
+            // signal in both halves of the buffer, so its difference signal is
+            // identically zero and the matrix returns the input bit for bit at
+            // every setting. Every reference researched hides or disables it
+            // on a mono source. Ardour's mono to stereo panner has no width
+            // parameter in it at all, Studio One's Binaural Pan prints "MONO
+            // CHANNEL", and Live keeps the control and states that it "has no
+            // function" in the degenerate case.
+            //
+            // This follows Live, and the reason is the layout rather than the
+            // reference: hiding it would give a mono strip a fader 52 pixels
+            // longer than the strip beside it, and two faders of different
+            // travel in one mixer is a worse thing to look at than a knob that
+            // is plainly turned off. The row above reserves the space either
+            // way.
+            const bool stereoSource = mode != PanLaw::Mode::pan;
+
+            width.setEnabled (stereoSource);
+            width.setTooltip (stereoSource
+                ? juce::String ("Stereo width, in per cent. Type a figure or drag.\n"
+                                "100 % is the recording as it is, 0 % folds it to mono, and above "
+                                "100 % pushes the two sides further apart. Double click for exactly "
+                                "100 %, where it does nothing at all.\n"
+                                "This is the control for a mix that collapses when the control "
+                                "room's mono button goes in. It fixes a stereo image made with pan "
+                                "pots or a coincident pair; on a spaced pair, where the two "
+                                "microphones disagree in time rather than in level, narrowing "
+                                "trades the cancellation for a comb filter instead of curing it.\n"
+                                "Above 100 % a leg can exceed full scale: watch the over "
+                                "indicator.")
+                : juce::String ("Stereo width, which does nothing on this strip.\n"
+                                "The pan is set to a mono panner, and a mono source is the same "
+                                "signal in both halves, so there is no difference between the two "
+                                "sides for this control to scale. Right click the strip to make it "
+                                "a balance control if the source is really stereo."));
 
             // On the fader, because the meter beside it is ten pixels wide and
             // has nowhere to put three characters, and because the fader is the
@@ -1541,6 +1632,14 @@ private:
             // it, so the knob's bounds stay 30 across while the text gets the
             // room it needs. The strip is 56 pixels inside its margins, so
             // this is centred with 6 either side.
+            // The width above the pan, in the order the signal meets them, and
+            // laid out the same way for the same reason. The row is taken whether
+            // or not the control is enabled, so every fader in the mixer has the
+            // same travel: a strip set to a mono panner is not a strip with a
+            // longer fader than the one beside it.
+            width.setBounds (r.removeFromTop (30 + readoutH).withSizeKeepingCentre (readoutW + 2, 30 + readoutH));
+            r.removeFromTop (4);
+
             pan.setBounds (r.removeFromTop (30 + readoutH).withSizeKeepingCentre (readoutW + 2, 30 + readoutH));
             r.removeFromTop (4);
             // Stacked rather than side by side, and the strip is taller by
@@ -2359,6 +2458,11 @@ private:
         int fxCount = 0;
         LevelSlider fader;
         PanSlider   pan;
+
+        /** The width of the image, in per cent, which is why it is a plain
+            slider where the pan and the trim are not: it needs no printer of
+            its own. */
+        juce::Slider width;
         TrimSlider  trim;
         juce::TextButton mute, solo;
         juce::TextButton invertLeft, invertRight;
@@ -3132,7 +3236,24 @@ private:
     // went from the 14 pixels `paint` drew a figure into to the 18 a JUCE text
     // box needs for its font. The grid these sit in scrolls, so the cost is
     // scrolling sooner rather than a control going missing.
-    static constexpr int stripW = 66, stripH = 315 + 2 * readoutH + 4, gap = 6;
+    // Taller again by 34 + readoutH, which is the width knob's own 30, the
+    // readout under it and the 4 pixel gap below that, because `Strip::resized`
+    // takes from the top in sequence and gives the fader whatever is left. The
+    // comment above says what happens when a control is added without the
+    // height: not a layout that breaks, but a quiet regression in the fader and
+    // the meter, measured once at 33 pixels of fader for a control whose
+    // interval is 0.001.
+    //
+    // Added up rather than looked at, the way the paragraph above insists. The
+    // controls above the pan knob now take 20 + 12 + 19 + 2 + 16 + 2 + 16 + 3
+    // + 26 + readoutH + 2 + 15 + 4 + 30 + readoutH + 4 = 171 + 2 * readoutH, out
+    // of an inner height of stripH - 12 = 341 + 3 * readoutH, which leaves
+    // 170 + readoutH. Before this control it was 137 + readoutH out of
+    // 307 + 2 * readoutH, which leaves the same 170 + readoutH. So the pan, the
+    // buttons, the readouts, the meter and the fader are untouched to the
+    // pixel, which is the property that matters and the one an audit had to
+    // measure last time.
+    static constexpr int stripW = 66, stripH = 315 + 2 * readoutH + 4 + 34 + readoutH, gap = 6;
 
     // The master column, which is wider than an insert's because the control
     // room sits under it and its buttons go in pairs.

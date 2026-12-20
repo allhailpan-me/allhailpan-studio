@@ -982,9 +982,11 @@ the same way. So the strip reads trim, inserts, fader, **width**, pan, sends,
 meter. Ardour and Cubase fuse width and pan into one operation and therefore do
 neither; that departure is recorded in the header rather than glossed.
 
-**Hidden on a strip whose pan is in panner mode**, which is this studio's
-spelling of "the source is mono". The arithmetic is an exact no-op there, and
-every reference researched hides or disables the control on a mono source:
+**Turned off on a strip whose pan is in panner mode**, which is this studio's
+spelling of "the source is mono", and greyed rather than hidden because hiding
+the row would give a mono strip a fader 52 pixels longer than the strip beside
+it. The arithmetic is an exact no-op there, and every reference researched
+hides or disables the control on a mono source:
 Ardour has no width parameter in its mono to stereo panner at all, Studio One
 prints "MONO CHANNEL", Cubase offers the panner only on stereo in and out
 channels, and Live states the control "has no function" in the degenerate case.

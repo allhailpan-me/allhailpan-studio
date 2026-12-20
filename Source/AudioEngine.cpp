@@ -951,6 +951,13 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
         // Insert 0's stage does nothing, so this puts its ramps at unity.
         slot.inputRamps.latch (insertInputStage (i));
 
+        // And the width, for the reason this whole function exists: a bounce
+        // taken straight after a strip was narrowed would otherwise widen
+        // across the front of the file, and the first block of a render would
+        // carry the tail of a gesture the renderer never saw. Ardour does the
+        // same thing in two places for the same reason, which GainRamp.h cites.
+        widthRamps[(size_t) i].latch ((double) controls[(size_t) i].width.load());
+
         for (int sendIndex = 0; sendIndex < kNumSends; ++sendIndex)
         {
             const int to = ctl.sendTo[(size_t) sendIndex].load();
@@ -1231,6 +1238,37 @@ double AudioEngine::getInsertTrimDb (int index) const noexcept
         return 0.0;
 
     return (double) controls[(size_t) index].trimDb.load();
+}
+
+void AudioEngine::setInsertWidth (int index, double width) noexcept
+{
+    // Every insert, the master included, which is the one place this differs
+    // from the trim and the polarity above. See the declaration for why the
+    // master's exemption from those does not transfer to this.
+    if (index < 0 || index >= kNumInserts)
+        return;
+
+    // Resolved rather than clamped, because the project loader comes through
+    // here too and a file is not a control: an attribute that is not a number
+    // reads back as a NaN, every comparison against which is false, so a clamp
+    // would hand it straight back and both matrix coefficients would be NaN.
+    // That silences this insert and everything summed into it, with nothing to
+    // say where it came from. StereoWidth.h has that argument.
+    controls[(size_t) index].width.store ((float) StereoWidth::resolve (width));
+
+    // No graph lock and no updateLatency, for the same reason as setInsertVca:
+    // a matrix across a pair of legs moves no signal between inserts, adds no
+    // latency and changes nothing solo depends on, so a recompute here could
+    // not change its own answer and would be taken under a lock the audio
+    // thread only ever tries for.
+}
+
+double AudioEngine::getInsertWidth (int index) const noexcept
+{
+    if (index < 0 || index >= kNumInserts)
+        return StereoWidth::unity;
+
+    return (double) controls[(size_t) index].width.load();
 }
 
 void AudioEngine::setInsertPolarity (int index, int channel, bool shouldInvert) noexcept
@@ -3916,6 +3954,97 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         {
             slot.preFaderScratch.copyFrom (0, 0, slot.buffer, 0, 0, numSamples);
             slot.preFaderScratch.copyFrom (1, 0, slot.buffer, 1, 0, numSamples);
+        }
+    }
+
+    // THE WIDTH OF THE STEREO IMAGE, which is here because here is the only
+    // place it can be: after the pre fader tap, and before the pan.
+    //
+    // Before the pan is the part that is a decision, and it is audible.
+    // Anticorrelated content balanced half right and then narrowed to mono
+    // survives the collapse at -12.04 dB, while narrowing first and then
+    // balancing gives silence, because a balance control has already broken
+    // the symmetry that made the cancellation exact. Width is the cure for
+    // what the control room's mono button reveals, so it has to sit where that
+    // fold will see it the same way. Against the fader there is no decision at
+    // all: the fader, solo and the VCA are one scalar on both legs, and a
+    // scalar commutes with this matrix. StereoWidth.h argues both, and records
+    // that Ardour and Cubase fuse width and pan into one operation and so make
+    // neither choice.
+    //
+    // The consequence of the tap being above this line: a pre fader send
+    // carries no width and a post fader send carries it, because the post
+    // fader copy is taken out of this same buffer afterwards. That is where
+    // the two taps already are and it agrees with Ardour, which puts every
+    // send ahead of its panner. A pre fader send is somebody's cue mix, and
+    // being free of mix decisions is what it is for.
+    //
+    // And it is inside processInsert rather than in either mixing loop, which
+    // is CLAUDE.md's rule about the export path: renderOffline calls this
+    // function too, so a bounce gets the width from this line and cannot
+    // disagree with what was heard.
+    {
+        const double widthTarget = (double) ctl.width.load();
+        auto&        widthRamp   = widthRamps[(size_t) index];
+
+        // Both halves have to be asked, exactly as the input stage above asks
+        // both: a control back at unity whose ramp is still travelling home is
+        // still doing something, and skipping it there would jump the image
+        // part way through the move.
+        //
+        // The skip is exact rather than nearly exact. At unity the
+        // coefficients are exactly 1 and exactly 0, so the matrix is the
+        // identity on every finite sample and not an approximation of it. It
+        // is worth the branch because every strip sits at unity until somebody
+        // moves one, and the matrix is four multiplies and two adds a sample
+        // on each of sixteen strips.
+        const bool idle = StereoWidth::isUnity (widthTarget) && widthRamp.settled (widthTarget);
+
+        // The channel test cannot fire while every insert buffer is stereo,
+        // and is kept for what it would cost to be wrong rather than for a
+        // path anybody can name: this function may not allocate, so reading a
+        // second channel that is not there is the only other answer available.
+        if (! idle && slot.buffer.getNumChannels() >= 2)
+        {
+            auto* left  = slot.buffer.getWritePointer (0);
+            auto* right = slot.buffer.getWritePointer (1);
+
+            if (widthRamp.settled (widthTarget))
+            {
+                // Nothing is moving, so the matrix is one pair of constants
+                // for the whole block and a steady mix comes out the same
+                // every time, which is the same argument the strip gains make
+                // for their settled path.
+                const auto c = StereoWidth::coefficients (widthRamp.value);
+
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const auto out = StereoWidth::apply (c, (double) left[i], (double) right[i]);
+
+                    left [i] = (float) out.left;
+                    right[i] = (float) out.right;
+                }
+            }
+            else
+            {
+                // The parameter is slewed and the matrix derived from it, so
+                // every intermediate value is an exact width: the mid gain
+                // stays exactly one all the way through a move and there is no
+                // power dip of the kind that makes the pan's span short. The
+                // level span rather than the pan's for that reason, and
+                // worked out per block because a device change rewrites the
+                // sample rate and a cached step would be the old rate's.
+                const double widthStep = GainRamp::stepPerSample (sampleRate, GainRamp::levelSeconds);
+
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const auto c   = StereoWidth::coefficients (widthRamp.next (widthTarget, widthStep));
+                    const auto out = StereoWidth::apply (c, (double) left[i], (double) right[i]);
+
+                    left [i] = (float) out.left;
+                    right[i] = (float) out.right;
+                }
+            }
         }
     }
 
