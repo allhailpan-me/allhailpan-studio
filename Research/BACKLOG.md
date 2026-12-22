@@ -1,5 +1,29 @@
 # Research backlog
 
+## Standing question: deferred on 2026-12-22, with the condition met and the reason for not acting on it
+
+Whether to cut v0.15.0. **The gate is open rather than shut, which is why this
+is a deferral with a reason rather than the usual "not yet".** Two user visible
+features have merged since v0.14.0 went out on 2026-12-18, the VCA masters with
+the fader and assignment change behind them, and the stereo width, and the width
+built green on all three platforms as well as the suite.
+
+Deferred anyway, on one ground only: **two sessions were working this repository
+within the same hour tonight.** The width was carried from a draft to a merge by
+one of them while another was resuming on the same branch, and the release note
+was written twice, a minute apart, with the second copy discarded. A release is
+a tag, three platform builds and a published artefact, and dispatching one twice
+is the one action in this whole workflow that cannot be quietly undone. Nothing
+about the change argues against shipping it; the collision argues against an
+unattended session being the one to decide it in those circumstances.
+
+So the condition for the next run is narrow and does not need restating from
+scratch: **if no release has been cut and no other session is pushing, cut
+v0.15.0.** Both merged features are user visible, both are in `RELEASE_NOTES.md`
+under the v0.14.0 heading already, and the three platform builds are green on
+each. It is in tonight's summary to the owner as something he can simply say
+yes to.
+
 ## Open question: a hand typed `nan` in a project file silences a strip, and the width is the only attribute guarded against it
 
 Found on 2026-12-22 while verifying the width before merging it, and it is the
