@@ -1,5 +1,44 @@
 # Research backlog
 
+## Open question: a hand typed `nan` in a project file silences a strip, and the width is the only attribute guarded against it
+
+Found on 2026-12-22 while verifying the width before merging it, and it is the
+other half of the audit finding recorded under that date rather than a new
+subject.
+
+That finding established what JUCE actually does: `getDoubleAttribute` returns
+the caller's default only when the attribute is **absent**, and
+`String::getDoubleValue` returns a quiet NaN only for text beginning literally
+`nan` and 0.0 for everything else. The fix, `ProjectIO::numericAttribute`, was
+applied to the width alone, and the reasoning for stopping there is sound and is
+written down: zero is a null value for a pan or a volume and a real setting for
+a width, so a garbled `pan` attribute arrives as centre and a garbled `width`
+arrived as mono.
+
+**What that reasoning does not cover is the `nan` text itself.** It is the one
+input that reaches the NaN branch, and the branch is worse for a pan than it
+ever was for a width. `ProjectIO.cpp:1418` still reads
+
+    ctl.pan.store ((float) juce::jlimit (-1.0, 1.0, e->getDoubleAttribute ("pan", 0.0)));
+
+and `jlimit` is a pair of comparisons, every one of which is false against a
+NaN, so it hands the NaN straight back. That is exactly the hazard
+`Preferences.h` sets out for a settings file, in this project's own words, and
+the clamp that looks like a guard is the thing that does not guard. A NaN pan
+reaches `PanLaw::gains`, and a NaN gain multiplied into a buffer silences that
+insert and everything summed into it with nothing anywhere to say where it came
+from. The same line exists for `volume`, for `trim` and for the tempo.
+
+Not fixed on 2026-12-22, and the reasons for leaving it are worth as much as
+the finding. It is reachable only by somebody hand typing those three letters,
+which is why the audit characterised it as it did and why it is not urgent. And
+the honest fix is not to sprinkle `numericAttribute` over that loop: it is to
+decide whether this file reads a number through one function that cannot return
+a NaN, which is a change across the whole loader and belongs to a night that
+takes the loader as its subject rather than to a night that happened to add an
+attribute next to it. Recorded so the next such night starts from the finding
+rather than rediscovering it.
+
 ## Open question: unassigning a VCA does not preserve the level on an automated strip
 
 Found while auditing `Source/VcaGroup.h` and the mixer wiring on 2026-12-19.
