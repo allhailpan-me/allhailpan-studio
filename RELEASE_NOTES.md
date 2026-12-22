@@ -31,6 +31,50 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.14.0
 
+**A stereo width on every mixer strip, which is the control this studio could
+tell you that you needed and could not give you.**
+
+The control room under the master has had a mono button since v0.9.0, and it is
+the check that finds two microphones fighting each other before a phone speaker
+or a club PA finds it for you. What it could not do was anything about what it
+found. There is no utility plugin in here, no imager and no mid/side anything,
+so a pair of overheads that half vanished when you pressed mono left you with a
+diagnosis and no cure.
+
+Every strip has a width knob now, above the pan, reading in per cent. 100 % is
+the recording exactly as it is and the knob is doing nothing at all at that
+setting, which is where every project you have already saved opens. Below that
+it pulls the two sides together, 0 % being the same fold the mono button does.
+Above it, up to 200 %, it pushes them apart. Double click puts it back to 100 %.
+It is on the master too, so you can narrow a whole mix, and it reaches a bounce
+from the same line that plays it, so an export cannot come out wider or narrower
+than what you heard.
+
+Two things worth knowing before you reach for it.
+
+**It fixes the kind of stereo made with pan pots or a coincident pair, and on a
+spaced pair it trades one problem for another.** If the two microphones disagree
+in level, narrowing genuinely puts the image back together and loses nothing.
+If they disagree in time, which is what a spaced pair or a delayed double gives
+you, then pulling them together is summing two nearly identical signals a
+fraction of a millisecond apart, and that is a comb filter: a row of notches
+through the part, which sounds hollow rather than cancelled. Your ear sorts that
+out in a room, where the two sounds come from different places, and cannot sort
+it out once it has happened inside a mix. So narrow a pair of overheads by all
+means, and be careful with a guitar you doubled by delaying it.
+
+**Above 100 % a strip can go over full scale even though nothing going into it
+did.** A wide pad, a Haas doubled guitar or anything with one side's polarity
+flipped is the worst case, and at 200 % such a part comes out twice as loud as
+it went in. The strip's own over indicator will light, as long as that strip is
+metering its output, which is what every strip does unless you have changed it.
+
+The width is saved with your project, it goes back to 100 % when you reset a
+strip, and a project saved with it will not open in v0.14.0 or earlier. That is
+deliberate rather than an oversight: an older build would drop the setting and
+open a mix you were holding in mono with that strip wide again, which is not
+something you would want it to do quietly.
+
 **VCA masters: one fader over several strips, and it cannot lose the balance
 underneath it.**
 
