@@ -283,12 +283,42 @@ namespace GainRamp
             the first version of this comment claimed.** Adding one step `n`
             times and multiplying one step by `n` round differently, so the
             two forms disagree on a sizeable fraction of samples by a few
-            parts in ten thousand million million. The worst disagreement is
-            8.7e-15, which is 1.9e-12 of one step, and the test asserts that
-            bound rather than equality so that a genuine one step drift, which
-            is twelve orders of magnitude larger, still fails it.
+            parts in ten thousand million million.
 
-            The bound is the one `checkTheClosedFormRead` prints on every
+            **Three figures, and an audit found this paragraph running two of
+            them together.** What the committed check measures, what it
+            asserts, and what a real fault would be are not one number:
+
+            - It MEASURES a worst disagreement of 8.549e-15, which is
+              1.885e-12 of one step, and prints both on every run.
+            - It ASSERTS two bounds, neither of them that measurement. A
+              millionth of one step is the one that catches a drift, chosen
+              six orders above the rounding and six below a one step error so
+              that it is not a number tuned to make the test pass, and
+              `checkTheClosedFormRead` argues it there. A ceiling of 1e-9 of a
+              step on the measured worst is the one that keeps this paragraph
+              honest: three orders above the rounding this actually produces,
+              so no plausible difference between compilers reaches it, and nine
+              below a one step drift.
+            - A genuine ONE STEP drift is six orders of magnitude above the
+              first of those bounds, and fails either of them.
+
+            What stood here was "the worst disagreement is 8.7e-15 ... and the
+            test asserts that bound ... so that a genuine one step drift, which
+            is twelve orders of magnitude larger, still fails it". Every clause
+            of that is wrong, and wrong in the direction that flatters the
+            test: 8.549e-15 is what the committed sweep produces, the test
+            asserted nothing of the kind, and twelve orders was measured from a
+            bound nothing enforced. 8.7e-15 is from the 102 million sample
+            sweep the paragraph below discards, which is the same lost sweep
+            that produced the rate corrected there. A larger sweep finds a
+            larger worst case, the rate was corrected when that was found and
+            the magnitude sitting beside it was not, in a paragraph whose whole
+            subject is not doing that. The ceiling above is why it cannot
+            happen a third time: a sentence goes stale and an assertion does
+            not.
+
+            The figures are the ones `checkTheClosedFormRead` prints on every
             run, and no rate is quoted here on purpose. An audit found the
             first version of this comment giving a rate of one sample in 260
             over 102 million samples, when the committed check sweeps three
