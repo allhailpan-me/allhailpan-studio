@@ -71,8 +71,20 @@
     rising from 0 dB at unity to +3.0206 dB at mono.** Cubase's manual states
     the same consequence in words without the figure: setting its two panner
     handles to one position sums the channels, and "note that this increases
-    the volume of the signal". Live, Logic's Direction Mixer and Studio One's
-    Binaural Pan take the matrix instead, with no compensation.
+    the volume of the signal".
+
+    **What the other references do here is not published, and saying otherwise
+    was this project's own inference wearing their names.** PreSonus names the
+    mechanism class for Studio One's Binaural Pan and stops there: it "employs
+    mid/side processing to manipulate the perceived width of stereo signals",
+    with no equation, no mid gain and no side gain. Apple names middle and side
+    only for the Direction Mixer's MS input mode, which is a decoder rather
+    than a width control. Ableton names mid/side only for Utility's separate
+    Mid/Side control and says nothing whatever about what Width does. So "they
+    take the matrix, with no compensation" is withdrawn: the absence of a
+    sentence about compensation is not a statement that there is none. Ardour
+    is the only reference whose mechanism is known, and it is known because
+    Ardour alone ships the source.
 
     **This takes the matrix, and the reason is already written down next door.**
     `ControlRoom.h` refused BS.775's 0.7071 downmix row because on a stereo
@@ -87,25 +99,47 @@
       and the monitor button cannot drift apart. The test asserts it against
       that constant rather than against a written 0.5, which is why this header
       includes `ControlRoom.h` for one number.
-    - **The mono fold is invariant in width.** `0.5 * (outL + outR)` equals
-      `0.5 * (L + R)` for every width, exactly, because the mid is multiplied
-      by one. Ardour's panner fails that by its mid term, so this one property
-      is simultaneously the correctness check and the discriminator between the
-      two mechanisms.
-    - **A mono source is an exact no-op at every width**, including nothing and
+    - **The mono fold is invariant in width**, because the mid is multiplied
+      by one. On the coefficients that is exact: `same + cross` is 1.0 bit for
+      bit for every `|w| <= 1`, over three million draws, which is the
+      structural half and the half that carries the property. Over signals it
+      is not bit exact, because `apply` rounds two products before summing
+      them: about a fifth of random pairs differ, by at most four units in the
+      last place, and beyond unity the coefficient sum itself can land two
+      units low once `1 + w` begins to round. Ardour's panner fails the
+      property by its mid term, by a factor of up to 1.2477 rather than by a
+      last bit, so this one property is simultaneously the correctness check
+      and the discriminator between the two mechanisms.
+    - **A mono source is a no-op at every width**, including nothing and
       including the negative widths this header does not offer, because its
-      difference signal is identically zero. Not to within a tolerance: for
-      `L == R` sample for sample the output is the input bit for bit.
+      difference signal is identically zero. **Bit for bit at the sample the
+      engine stores**, which is where the claim is worth making and where the
+      test pins it: the engine reads floats, runs the matrix in double and
+      stores floats back, and the last bit of a double sits twenty nine bits
+      below the last bit of the float it came from, so none of the rounding
+      survives the store. In double it is out by up to four units in the last
+      place, for the same reason as the fold above, which an earlier version of
+      this comment denied in bold. It is exact in double only where the
+      coefficients are exactly representable, which is nothing, unity and minus
+      one.
 
     ## The range, and what it costs
 
-    Nothing to two, unchanged at one, which is what the three references that
-    publish a range all publish: Live ("0% yields a mono signal whereas values
-    above 100% create a widened stereo panorama"), Logic's Spread (0 to 2, and
-    "at a value of 2, you hear only the side signal") and Studio One's Binaural
-    Pan ("0 (mono) to 200%"). Ardour clamps its width to one and so **cannot
-    widen at all**, which is the largest single divergence in the survey.
-    Widening is most of what the control is for, so Ardour loses this one.
+    Nothing to two, unchanged at one. **One reference publishes that range,
+    not the three an earlier version of this claimed.** PreSonus does: Binaural
+    Pan is "Variable from 0 (mono) to 200% (double stereo width)". Ableton
+    publishes the endpoints with no limit on them, "0% yields a mono signal
+    whereas values above 100% create a widened stereo panorama". Apple
+    publishes no bounds for Spread at all and names 0, 1 and 2 only as
+    reference values, its L/R input case reading "A value of 0 produces a
+    summed mono signal" and, above one, the stereo base "extended out to an
+    imaginary point beyond the spatial limits of the speakers". So the top of
+    the range is corroborated by one manufacturer and chosen here, rather than
+    being a standard.
+
+    Ardour clamps its width to one and so **cannot widen at all**, which is the
+    largest single divergence in the survey. Widening is most of what the
+    control is for, so Ardour loses this one.
 
     **Above unity a leg can exceed full scale, and the figure is here rather
     than discovered later.** The bound on a leg, for inputs inside full scale,
@@ -114,10 +148,11 @@
     - For `|w| <= 1` it is exactly 1. Narrowing cannot overflow, for the same
       structural reason the mono fold cannot: two non negative coefficients
       summing to one.
-    - For `|w| > 1` it is exactly `|w|`. The worst case is a full scale
-      anticorrelated pair, `L = +1` and `R = -1`, which at the top of the range
-      gives exactly 2.0 on both legs, **+6.0206 dB over full scale with both
-      inputs inside one.**
+    - For `|w| > 1` it is `|w|`, to within two units in the last place. The
+      worst case is a full scale anticorrelated pair, `L = +1` and `R = -1`,
+      which at the top of the range gives exactly +2.0 and -2.0, a magnitude of
+      2.0 on each leg and **+6.0206 dB over full scale with both inputs inside
+      one.**
 
     That is not a pathological signal. A wide pad, a Haas doubled guitar or any
     track carrying one leg's polarity inverted looks like that at its peaks. It
@@ -201,10 +236,15 @@
     reference researched hides or disables it on a mono source. Ardour's mono
     to stereo panner has no width parameter in it at all, Studio One's Binaural
     Pan prints "MONO CHANNEL", Cubase offers its panner only on channels with
-    stereo in and out, and Live keeps the control and states that it "has no
-    function" in the degenerate case.
+    stereo in and out, and Live disables its Width control too, though for a
+    different trigger than this one: Live's "the Width and Mid/Side controls
+    have no function, and are therefore disabled" is about its Channel Mode
+    being set to Left or Right, which is the device told to copy one input
+    channel to both outputs, and not about a mono source on a stereo channel.
+    Quoted here with its real trigger because the first version of this comment
+    gave it the wrong one.
 
-    This follows Live and disables it rather than hiding it, for a reason that
+    This disables the control rather than hiding it, for a reason that
     is about the strip rather than about the arithmetic: hiding the row would
     give a mono strip a fader 52 pixels longer than the strip beside it, and
     two faders of different travel in one mixer is a worse thing to look at
@@ -223,8 +263,24 @@ inline constexpr double minimum = 0.0;
     width must sound exactly as it did before widths existed. */
 inline constexpr double unity = 1.0;
 
-/** Side only. The mid is gone and the two legs are the difference signal with
-    opposite polarity, which is what Logic's Spread says it gives at 2. */
+/** The widest the range goes: the side signal doubled, the mid untouched.
+
+    **Not "side only", which an earlier version of this comment claimed and
+    which this matrix cannot do.** At two the output is `M + 2S` and `M - 2S`,
+    so the mid is still there at exactly the gain it has everywhere, a mono
+    source passes through unchanged rather than being silenced, and the two
+    legs are not each other's inverse. The one published phrase that bears on
+    the top of a width control's range agrees with the doubling: Studio One's
+    Binaural Pan is "Variable from 0 (mono) to 200% (double stereo width)".
+
+    What went in first was Apple's "at a value of 2, you hear only the side
+    signal", which is verbatim and is about the **MS input mode** of Logic's
+    Direction Mixer, where the two input channels already are the mid and the
+    side and the plugin is a decoder. Reattached to an L/R input it describes a
+    different curve, side gain one with a mid gain of `2 - w`, and that curve
+    is not this one. `StereoWidthTest` asserts the mid gain at two is exactly
+    one and the side gain exactly two, which is the measurement that tells the
+    two curves apart, and so is the test that stops the sentence coming back. */
 inline constexpr double maximum = 2.0;
 
 //==============================================================================
@@ -300,7 +356,9 @@ inline bool isUnity (double width) noexcept
     `ControlRoom.h`'s `leftBound` and `rightBound` in the same shape and for
     the same purpose: the sum of the magnitudes of the coefficients on one
     output is the worst case gain, reached by the input whose signs match them.
-    Exactly 1 for every `|w| <= 1`, and exactly `|w|` beyond that.
+    Exactly 1 for every `|w| <= 1`, which is the load bearing half because it
+    is what says narrowing can never overflow, and `|w|` to within two units in
+    the last place beyond that.
 
     Used by the test rather than by the engine, which is also true of the
     control room's bounds, and is the point: the claim the header makes about

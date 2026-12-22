@@ -842,6 +842,139 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-22: finishing the width, and four sentences in it that were not true
+
+The night of 12-20 was cut off after the header, the engine, the file and the
+knob had been committed and before any of it had been checked. This is the rest
+of it: the test, the mutation run, the audit and the merge. The code needed no
+change. **The comments around it needed four, and one of them was the exact
+failure this project keeps meeting.**
+
+### What the test found, which was three claims of exactness
+
+`Tests/StereoWidthTest.cpp` asserts eleven properties the header claims rather
+than its arithmetic. Three of the claims are not true as written, all in the
+same direction, and the measurement that found them is worth more than the
+corrections:
+
+**The generator had to be fixed before it measured anything at all.** Scaling a
+53 bit fraction by a span that is a power of two leaves the low mantissa bits
+clear, and a width whose low bits are clear makes `1 + width` exact. Drawn from
+`[-2, 2]` the plain scaling rounds `1 + w` in **0 per cent** of draws, so every
+exactness claim in the header came back true and the first pass concluded they
+all held. With a perturbation filling those bits it rounds in 37 per cent of
+draws, and three of them fail. A measurement with its own floor under it,
+again, and this time the floor was in the random numbers.
+
+So, with the figures:
+
+- The mono fold's invariance is **exact on the coefficients**, `same + cross`
+  equal to 1.0 bit for bit for every `|w| <= 1` over three million draws, and
+  **not bit exact over signals**: 37751 of 200000 pairs differ, worst four units
+  in the last place, because `apply` rounds two products before summing them.
+- A mono source is a no-op, but in double it is out by up to four units in the
+  last place rather than bit for bit as the header said in bold. **It is bit
+  exact at the float the engine stores**, 0 of 200000, because the last bit of a
+  double sits twenty nine bits below the last bit of the float it came from. So
+  the claim is true where it matters and the header now says where that is.
+- `bound` is exactly 1 for every `|w| <= 1`, which is the half that says
+  narrowing cannot overflow, and `|w|` to within two units in the last place
+  beyond it rather than exactly.
+
+None of that is reachable by ear. It is recorded because the header said
+"exactly" and "not to within a tolerance" in bold, and a later reader taking
+that literally writes a bit equality check, watches it fail, and goes looking
+for a bug in the matrix.
+
+### And one comment that claimed the opposite of what the code does
+
+`maximum`'s own doc comment read: "Side only. The mid is gone and the two legs
+are the difference signal with opposite polarity, which is what Logic's Spread
+says it gives at 2."
+
+**This matrix has a mid gain of exactly one at every width**, which is the
+property two paragraphs of the same header are built around. So the mid cannot
+be gone at any setting: at two the output is `M + 2S` and `M - 2S`, a mono
+source passes through unchanged rather than being silenced, and the legs are
+not each other's inverse. The sentence contradicted the header's own mono
+source property, and only one of the two could hold.
+
+A `dsp-researcher` run settled where it came from, and the answer is sharper
+than a slip. **The quote is verbatim Apple and it is about a different input
+mode of a different kind of control.** Logic's Direction Mixer documents Spread
+twice, once per setting of its Input button: with LR input, which is what a
+mixer strip width control is, Apple says only that 0 "produces a summed mono
+signal" and that above one the stereo base is "extended out to an imaginary
+point beyond the spatial limits of the speakers". With **MS input**, where the
+two input channels already are the mid and the side and the plugin is a
+decoder, it says "Values of 1 or higher increase the level of the side signal"
+and "At a value of 2, you hear only the side signal". The sentence was taken
+from the decoder case and reattached to the width case, where it describes a
+different curve entirely: side gain one with a mid gain of `2 - w`.
+
+The conflation with Logic's **Stereo Spread** plugin, which was the other
+candidate, is ruled out: that one distributes frequency bands between the
+channels, has no parameter named Spread and no 0 to 2 range.
+
+### Three more, from the same run
+
+- **Nobody publishes the mechanism.** "Live, Logic and Studio One scale the
+  side signal on a mid side matrix, with no compensation" is published by none
+  of them about any of them. PreSonus names the class and stops, Binaural Pan
+  "employs mid/side processing to manipulate the perceived width of stereo
+  signals", with no equation and no gains. Apple names middle and side only for
+  the MS input mode. Ableton names mid/side only for Utility's **separate**
+  Mid/Side control, whose own top end, "At 100S, only the side signal will be
+  heard", is the same shape of endpoint as Logic's MS case and equally not a
+  statement about Width. The clause "with no compensation" is worse than
+  unsourced: the absence of a sentence about compensation is not a statement
+  that there is none. Ardour is the only reference whose mechanism is known,
+  and that is because Ardour alone ships the source.
+- **One reference publishes the range, not three.** PreSonus: "Variable from 0
+  (mono) to 200% (double stereo width)". Ableton publishes the endpoints with no
+  limit on them, and Apple publishes no bounds for Spread at all, naming 0, 1
+  and 2 only as reference values. The 12-20 entry already admitted the Ableton
+  half sixty lines below where it asserted the whole, so it contradicted itself
+  as well as the sources.
+- **Live's "has no function" is about its Channel Mode**, set to Left or Right,
+  which is the device told to copy one input channel to both outputs. It is not
+  a statement about a mono source on a stereo channel, which is what this strip
+  disables the control for. Right quote, wrong trigger.
+
+### What the corrections did not change
+
+**The code.** Side doubled with the mid untouched is not contradicted by any
+manufacturer's published wording, and it is positively corroborated at its top
+endpoint by the one phrase that bears on it: PreSonus' "double stereo width",
+four words which the 12-20 entry quoted with that half cut off. The curve the
+false sentence described, side only at the top, is supported by nobody **as a
+width control**. So the research error flattered a reading of the range that
+the code never implemented, and the code was right throughout.
+
+The honest statement, which is now the header's: every manufacturer researched
+publishes mono at the bottom, unchanged in the middle and wider than unity at
+the top, none of the three publishes the law in between, and the matrix here is
+this project's own choice made for `ControlRoom.h`'s reason.
+
+**The test now carries the discriminator.** `StereoWidthTest` asserts that the
+mid gain at `maximum` is exactly one and the side gain exactly two, which is
+the measurement that tells the implemented curve from the "side only" one, and
+pins that general material is not antisymmetric there. That is the test that
+stops the sentence coming back.
+
+### Blocked, and named rather than worked around
+
+The Logic Pro 9.1.6 **Effects** manual, which is where Logic 9 documented
+Direction Mixer and where a published "0 to 2" range would most plausibly live,
+is unreachable from here: the PDF returns a client error and the effects book
+is refused by the network policy. The 9.1.6 user manual's table of contents is
+reachable and confirms Direction Mixer is not in it, effects being a separate
+book. So **"Logic's range is 0 to 2" is unverified from any Apple document
+reachable from this sandbox**, and is now stated as unsourced rather than as a
+citation. PreSonus does not publish its reference manual on the open web
+either; the Binaural Pan text is PreSonus' own, from the Studio One 5 user
+manual at page 288, read from a dealer hosted copy, and is cited that way.
+
 ## 2026-12-20: a width control, which is the cure for the one fault this studio can already show you and not fix
 
 ### What was looked at
@@ -918,9 +1051,9 @@ that are not equivalent, and the difference is exactly 3.0206 dB of mid gain.**
   the plain matrix plus a mid boost rising to +3.0206 dB at mono**, and Cubase
   says the same thing in words in its own manual: summing two channels to one
   position "increases the volume of the signal".
-- **Live, Logic and Studio One's Binaural Pan scale the side signal on a mid
-  side matrix**, which leaves correlated content exactly alone and loses up to
-  3.0103 dB on decorrelated content. The same 3 dB, moved from one kind of
+- **[Corrected on 2026-12-22. See the entry of that date: this sentence is wrong.]** **Live, Logic and Studio One's Binaural Pan scale the side
+  signal on a mid side matrix**, which leaves correlated content exactly alone
+  and loses up to 3.0103 dB on decorrelated content. The same 3 dB, moved from one kind of
   material to the other. That is the whole choice.
 
 **This takes the plain matrix, `S *= w`, and the reason is already written down
@@ -945,10 +1078,10 @@ Three consequences follow and each is worth more than the choice itself:
 
 ### The decisions, and the three the references would not make for us
 
-**Range 0 to 2, unity at 1.** Live ("0% yields a mono signal whereas values
-above 100% create a widened stereo panorama"), Logic (0 to 2, "at a value of 2
-you hear only the side signal") and Studio One ("0 (mono) to 200%") all publish
-that range. Ardour clamps width to 1 and **cannot widen at all**, which is the
+**Range 0 to 2, unity at 1.** **[Corrected on 2026-12-22. See the entry of that date: this sentence is wrong.]** Live ("0% yields a mono signal
+whereas values above 100% create a widened stereo panorama"), Logic (0 to 2,
+"at a value of 2 you hear only the side signal") and Studio One ("0 (mono) to
+200%") all publish that range. Ardour clamps width to 1 and **cannot widen at all**, which is the
 single largest divergence in the whole survey, and widening is most of the
 point of the control.
 

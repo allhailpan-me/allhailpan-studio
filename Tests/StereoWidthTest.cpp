@@ -581,9 +581,8 @@ static void checkSideGain()
                  worstSignal / lastBit, worstSignalWidth);
 
     // Material with no mid in it is the one case where the top of the range
-    // does give two legs of opposite polarity, which is the part of
-    // `maximum`'s comment that is true and is worth separating from the part
-    // that is not.
+    // does give two legs of opposite polarity, which was the only true part of
+    // the sentence `maximum` used to carry.
     const auto top = StereoWidth::coefficients (StereoWidth::maximum);
 
     for (int i = 0; i < 10000; ++i)
@@ -599,6 +598,61 @@ static void checkSideGain()
             fail ("anticorrelated content is not doubled at maximum: " + allDigits (sample)
                   + " became " + allDigits (out.left));
     }
+
+    // AND THE SAME CLAIM PINNED NEGATIVELY, which is the check that stops the
+    // sentence coming back rather than the one that disproved it.
+    //
+    // `maximum` claimed for a month that the mid is gone there and the two legs
+    // are the difference signal with opposite polarity, citing Logic's Spread,
+    // and the citation turned out to be Apple's MS input mode: a decoder, where
+    // the inputs already are the mid and the side. That describes a real curve,
+    // side gain one with a mid gain of `2 - w`, and it is not this one. The two
+    // are told apart by exactly one measurement, taken in the first section: the
+    // mid gain at `maximum` is one here and zero there, and the side gain is two
+    // here and one there. So anything carrying a mid must come out of the top of
+    // this range with that mid intact and its legs NOT antisymmetric, and
+    // somebody who reimplements the other curve fails here as well as there.
+    //
+    // PreSonus is the one manufacturer whose published phrase bears on this
+    // endpoint, and it agrees with the code: Binaural Pan is "Variable from 0
+    // (mono) to 200% (double stereo width)". That citation belongs on this
+    // assertion and on no other in the file.
+    int antisymmetricWithAMid = 0;
+
+    for (int i = 0; i < 20000; ++i)
+    {
+        // A mid that cannot be mistaken for rounding, so that a failure here
+        // means the curve is wrong rather than that a draw came out balanced.
+        const double mid  = dice.uniform (0.25, 1.0) * (i % 2 == 0 ? 1.0 : -1.0);
+        const double side = dice.uniform (-0.5, 0.5);
+
+        const auto out = StereoWidth::apply (top, mid + side, mid - side);
+
+        // The mid survives at exactly its own gain of one, and the side is
+        // doubled: `M + 2S` and `M - 2S`, which is what "double stereo width"
+        // means and what "side only" would have forbidden.
+        const double midOut  = 0.5 * (out.left + out.right);
+        const double sideOut = 0.5 * (out.left - out.right);
+
+        if (std::abs (midOut - mid) > 8.0 * lastBit)
+            fail ("the mid did not survive maximum: " + allDigits (mid)
+                  + " became " + allDigits (midOut));
+
+        if (std::abs (sideOut - StereoWidth::maximum * side) > 8.0 * lastBit)
+            fail ("the side was not doubled at maximum: " + allDigits (side)
+                  + " became " + allDigits (sideOut));
+
+        if (out.left == -out.right)
+            ++antisymmetricWithAMid;
+    }
+
+    if (antisymmetricWithAMid != 0)
+        fail ("material carrying a mid came out antisymmetric at maximum in "
+              + std::to_string (antisymmetricWithAMid)
+              + " of 20000 cases, so the mid is being discarded there");
+
+    std::printf ("   with a mid in it: 0 of 20000 antisymmetric at maximum, "
+                 "so the mid is not gone there\n");
 }
 
 //==============================================================================
