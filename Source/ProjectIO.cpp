@@ -230,9 +230,73 @@ namespace
     // hold what was set up, not what it added up to, which is the same reason
     // the solo note above gives for saving the two instructions and not their
     // answer.
-    constexpr int formatVersion = 16;
+    // 17 adds a width per mixer strip: how much of the difference between the
+    // two legs survives, from mono through unchanged to the difference signal
+    // alone. StereoWidth.h has the matrix.
+    //
+    // Unity by default, and exactly unity, which is the identity on both the
+    // mid and the side signal rather than nearly it, so a file written before
+    // this version mixes to the numbers it always did. The same argument as 16
+    // above and it matters for the same reason: this multiplies a signal
+    // component, so a default a fraction off would move the image of every
+    // mix anybody has ever saved.
+    //
+    // What an older build does with it, which is the question this list
+    // exists to answer: it drops the attribute, so every strip comes back at
+    // unity and a mix that was being held in mono on one strip comes back
+    // wide. That is a balance change and it is audible, like 16 and unlike 14
+    // and 15, so the bump is what stops the previous release opening the file
+    // and sounding wrong rather than refusing it.
+    //
+    // Written for every insert including the master, because unlike the trim
+    // and the polarity this control applies to insert 0: a width on a master
+    // is not placing a source, it is narrowing a summed image. See
+    // AudioEngine::setInsertWidth.
+    constexpr int formatVersion = 17;
 
     juce::String num (double v) { return juce::String (v, 9); }
+
+    /** An attribute read as a number, where "present but not a number" means
+        the same as "absent" rather than meaning zero.
+
+        `getDoubleAttribute` cannot express that distinction and the difference
+        matters wherever zero is a meaningful setting rather than a null one.
+        `XmlElement::getDoubleAttribute` returns the caller's default only when
+        the attribute is **absent**; when it is present it returns
+        `String::getDoubleValue`, and that returns a quiet NaN only for text
+        beginning literally `nan`, 0.0 for everything else that is not a
+        number. So `width="wide"`, `width=""`, a `width="100%"` left with its
+        sign by some tool, or any garbled bytes all arrive as 0.0.
+
+        For a pan or a volume that is survivable, because zero is their own
+        neutral. For the stereo width it is not: zero is mono, so a file that
+        round tripped through an editor which blanked an attribute would open
+        with that strip's image collapsed, the knob reading 0 %, nothing
+        erroring, and no way to tell it from a width somebody set. Found by an
+        audit, which also found three comments asserting the NaN that JUCE does
+        not in fact return.
+
+        Numeric enough is deliberately generous: anything made only of the
+        characters a number can contain, carrying at least one digit. The point
+        is to catch the attribute that is not a number at all rather than to
+        reimplement a parser, and a half numeric string like `1.2.3` resolving
+        to JUCE's own reading of it is a far smaller fault than a blank one
+        resolving to mono. */
+    double numericAttribute (const juce::XmlElement& e, juce::StringRef name, double fallback)
+    {
+        if (! e.hasAttribute (name))
+            return fallback;
+
+        const auto text = e.getStringAttribute (name).trim();
+
+        if (text.isEmpty() || ! text.containsOnly ("0123456789+-.eE"))
+            return fallback;
+
+        if (! text.containsAnyOf ("0123456789"))
+            return fallback;
+
+        return text.getDoubleValue();
+    }
 
     // ---- plugins ----
 
@@ -562,6 +626,14 @@ void ProjectIO::resetEngine (AudioEngine& engine)
         ctl.pan.store (0.0f);
         ctl.panMode.store (PanLaw::defaultMode);
 
+        // Reset, which CLAUDE.md names as the one of the four that survives
+        // testing and then leaks between projects. A strip left in mono to
+        // check one session's overheads, inherited by a project that has no
+        // overheads in it, is an image that has collapsed for no reason
+        // anybody can see, and the control that did it is on a strip nobody is
+        // looking at. Through the engine for the same reason the loader is.
+        engine.setInsertWidth (i, StereoWidth::unity);
+
         // The input stage too, and it is exactly the shape of leak CLAUDE.md
         // names as the one of the four that survives testing: a polarity left
         // inverted to fix one session's microphone, inherited by a project that
@@ -832,6 +904,7 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
         e->setAttribute ("volume", (double) ctl.volume.load());
         e->setAttribute ("pan", (double) ctl.pan.load());
         e->setAttribute ("panMode", PanLaw::modeToStored (ctl.panMode.load()));
+        e->setAttribute ("width", (double) ctl.width.load());
         e->setAttribute ("mute", ctl.mute.load());
 
         // The input stage. Written for every strip that has one rather than
@@ -1352,6 +1425,21 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                                       : PanLaw::modeFromStored (
                                             e->getIntAttribute ("panMode",
                                                 PanLaw::modeToStored (PanLaw::defaultMode))));
+
+            // The width, through the engine so that a file carrying one
+            // outside the range is resolved by the one function that owns the
+            // range rather than clamped here with jlimit, which hands a NaN
+            // straight back. A file older than 17 carries no attribute and
+            // comes back at unity, which is what it meant: unchanged.
+            //
+            // And through `numericAttribute` rather than `getDoubleAttribute`,
+            // because zero is a real width here and it is mono. An attribute
+            // that is present and not a number reads back as 0.0 from JUCE, so
+            // the plain reader would open an edited or truncated file with that
+            // strip folded, looking exactly like a setting somebody chose. See
+            // the helper for what JUCE actually returns and why this is the one
+            // attribute in this loop that cannot use the ordinary reader.
+            engine.setInsertWidth (i, numericAttribute (*e, "width", StereoWidth::unity));
 
             // The input stage, through the engine so that insert 0 is refused
             // here as well as in the menu, and so the trim is clamped by the

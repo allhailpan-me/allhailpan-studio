@@ -135,6 +135,33 @@ namespace MeterTap
         that described a strip the code does not have would be the ordinary
         form of the fault this project keeps meeting.
 
+        **THERE IS A FOURTH STAGE IN processInsert AND IT IS DELIBERATELY NOT
+        IN THIS LIST.** The stereo width matrix (StereoWidth.h) runs between
+        the effects and the strip gains, so four of the strip's stages have run
+        by Moment::afterStripGains and this list says three. Written down by
+        name, with the reason, rather than left for somebody to discover,
+        because a list of known gaps that is not written down is how a list of
+        known gaps becomes a lie.
+
+        It is out because every consumer of this enumeration models a stage as
+        a gain per channel: MeterTapTest's `stageGain` returns one double for
+        one channel and multiplies them along the chain, which is what lets it
+        check a reading against the product of the stages it carries. A width
+        is a matrix across the pair and couples the two channels, so it is not
+        a gain per channel and cannot be modelled that way. Adding it means
+        reshaping that model to carry a pair, which is a change to the metering
+        and not to the width, and it was not worth making at the end of the
+        night the width landed.
+
+        **Nothing reads at the wrong instant today**, which is why this is a
+        gap and not a fault: readAt still maps input to 0, preFader to 2 and
+        output to 3, the engine still calls takeReading at exactly those three
+        moments, and the width sits between moments 2 and 3, so every position
+        reads where it always did. The cost is to the next change. Whoever adds
+        a stage: there are now two things in processInsert that this list does
+        not mention, count both, and expect to reshape MeterTapTest's strip
+        model before the numbers here can be trusted again.
+
         stripGains is one stage and not three on purpose: the fader, the pan,
         the mute and the cut are one chord of ramps multiplied per sample. See
         the note above on why that cannot be split. */
@@ -220,7 +247,9 @@ namespace MeterTap
         // of them" and follows a new stage automatically, while pre fader
         // means "after the effects" and a stage added anywhere ahead of the
         // slots has to be counted in here by hand. Whoever adds one: this
-        // number and the Stage list are the two places to change.
+        // number and the Stage list are the two places to change, and see the
+        // note on the Stage list about the width, which is a stage in
+        // processInsert that this list does not carry.
         switch (point)
         {
             case Point::input:    return 0;
