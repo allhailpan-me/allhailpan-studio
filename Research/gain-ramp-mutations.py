@@ -24,6 +24,15 @@ elsewhere in this project looked like they survived and every one of them was
 an out of bounds read that the sanitized suite catches and a plain -O2 build
 does not.
 
+37 AND 38 ARE A PAIR and are the reason both are here. The header calls the
+multiply order in `Strip::gains` load bearing, and 37 is the spelling that
+looks like breaking it and is bitwise identical, because `*` groups left to
+right and `solo * fader * left` IS `(solo * fader) * left`. 38 is the
+regrouping the claim is actually about, `solo * (fader * left)`, which differs
+on about a third of draws by at most one unit in the last place, and the test
+catches it. So the claim is enforced rather than merely written down, and the
+survivor beside it is arithmetic rather than a gap.
+
 SOME OF THESE ARE EXPECTED TO SURVIVE and are marked `no-op`. A mutation marked
 no-op is a claim the header makes about something being redundant, and a
 confirmed no-op is how such a claim stops being taken on trust. An unexpected
@@ -318,6 +327,13 @@ MUTATIONS = [
      """            return { solo.value * fader.value * left.value,
                      solo.value * fader.value * right.value };""",
      "no-op"),
+
+    ("the settled pair with the pan folded into the level first, which is the "
+     "regrouping the multiply order is actually written down against",
+     STRIP_GAINS,
+     """            return { solo.value * (fader.value * left.value),
+                     solo.value * (fader.value * right.value) };""",
+     "caught"),
 
     # -- stepSidebandDb, the derivation the measurement is checked against.
     ("the sideband derivation out by a factor of two, which is 6 dB",

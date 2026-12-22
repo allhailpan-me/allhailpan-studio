@@ -51,11 +51,149 @@ it is wrong, which the header says of itself: "a ramp that is half a
 millisecond too short does not error, does not look wrong on a meter, and
 sounds like the mix."
 
-### What is left to do
+### What was tried
 
-Mutation test `GainRamp.h` against `GainRampTest.cpp`, with the sanitizers, as
-`Tests/run.sh` has them. Judge each survivor as a gap or a genuine no-op. Fix
-anything real, with a test that would have caught it.
+41 mutations, in `Research/gain-ramp-mutations.py`, compiled with the
+sanitizers exactly as `Tests/run.sh` has them. **38 caught, 3 confirmed
+no-ops, 0 unexpected survivors.** They are aimed at what would be a real
+mistake rather than at coverage: both guards on `stepPerSample`, the two
+spans, the direction test and the clamp in `next`, the off by one and the
+clamp in the closed form `valueAfter`, the off by one in `advance`, the render
+exemption and the open gate fast path in `gatedGain`, `latch`, `settled`, the
+four ramps and the multiply order in `Strip`, and the sideband derivation.
+
+The test is strong, and that is the main result. Every mutation that would
+change what anybody hears was caught, most of them by a check that measures
+the property rather than the formula: the level span going ten per cent short
+fails on the published five milliseconds, reading before advancing fails on
+exact arrival, and removing the render exemption fails on the gain being
+exactly one during a bounce.
+
+### The three survivors, all genuine no-ops
+
+- **14, the direction test made inclusive.** `value <= target` instead of
+  `value < target`. At `value == target` the else branch returns
+  `std::max (target, value - step)`, which is `target`, so both spellings give
+  the same answer at the only input that distinguishes them. Arithmetic, not a
+  gap.
+- **26, the open gate fast path removed.** The header calls it a skip rather
+  than a rule and it is: with `value == 1.0` and `target == 1.0`, `valueAfter`
+  returns `std::max (1.0, 1.0 - travelled)`, which is one. A confirmed no-op is
+  how that claim stops being taken on trust.
+- **37, the settled pair as each channel's own product of three.** Bitwise
+  identical, because `*` groups left to right and `solo * fader * left` **is**
+  `(solo * fader) * left`. This one is paired with 38 deliberately:
+  `solo * (fader * left)` is the regrouping the header's "load bearing" claim
+  is actually about, it differs on about a third of random draws by at most one
+  unit in the last place, and the test catches it. So the claim is enforced
+  rather than merely written down, and the survivor beside it is associativity.
+
+### The fault: a worst case nothing produced, credited to a bound nothing asserted
+
+Not in the signal. In the argument, which is where this project keeps finding
+them, and in the one paragraph whose entire subject is not doing it.
+
+`GainRamp.h` said of the closed form read:
+
+> The worst disagreement is 8.7e-15, which is 1.9e-12 of one step, and the
+> test asserts that bound rather than equality so that a genuine one step
+> drift, which is twelve orders of magnitude larger, still fails it.
+
+Three clauses, all wrong, all in the direction that flatters the test.
+
+**8.7e-15 is not what the repository produces.** `checkTheClosedFormRead` is
+seeded at `0x3C7F` and deterministic, and prints 8.549e-15, which is 1.885e-12
+of one step, on every run of every build made here. The figure is from the 102
+million sample sweep the very next paragraph discards as unreproducible: a
+larger sweep finds a larger worst case. When an earlier audit corrected the
+rate from that sweep, the magnitude standing beside it was left behind.
+
+**The test asserted nothing of the kind.** Its bound is a millionth of one
+step, and its own comment argues that number correctly: "Six orders of
+magnitude above the rounding this has to tolerate and six below the one step
+error it has to catch, so it is not a number that had to be tuned to make the
+test pass." So a one step drift is six orders above the assertion, not twelve,
+and the twelve was measured from a bound that existed only in the comment.
+
+**And the gap that left was five orders of magnitude wide.** This is the half
+with a cost rather than only an inaccuracy: nothing anywhere held the closed
+form's agreement with the iteration to the figure the header promised. The
+concrete case is mutation 18, a relative error of 1e-10 on `travelled`:
+
+| | worst disagreement | as a fraction of one step | old suite |
+|---|---|---|---|
+| as shipped | 8.549e-15 | 1.885e-12 | passes |
+| with 1e-10 on `travelled` | 1.946e-10 | 3.480e-08 | **passes** |
+
+A degradation of five orders of magnitude, silent. What that would be is the
+thing `valueAfter`'s own comment names: a gain half a sample out of agreement
+with every other gain in the mixer, which is read by `renderAudioClips` once
+per sample for every clip on an insert, so it is the playlist's gains
+disagreeing with the strip's. Nothing would ever report it.
+
+### What was done about it
+
+The figures are corrected to the ones the repository produces and the three
+quantities are separated, because running them together is what let one of them
+be wrong: what the check **measures**, what it **asserts**, and what a real
+**drift** would be.
+
+And the claim is now enforced rather than written down. `checkTheClosedFormRead`
+holds the measured worst to 1e-9 of a step: three orders above the rounding it
+actually produces, so no plausible difference between compilers or platforms
+reaches it, and nine below a one step drift, so it is not tuned to pass either.
+Mutation 18 fails on it and passes everything else. That is the discipline
+`StereoWidth.h`'s `static_assert` already states next door, in its own words: a
+sentence in a comment is the thing that goes stale.
+
+The failure message needed an exponential printer to say anything at all, since
+`std::to_string` renders every fraction of a step in here as a flat zero.
+
+### What else was checked and found sound
+
+- **Every other number in the header.** `Tests/GainRampProbe.cpp` still runs and
+  still produces the figures quoted from it, to the digit: 11.71 dB of error
+  removed above 2 kHz against 42.59 for a one pole, exact silence in 5.02 ms
+  against the one pole's 29.33 ms to -40 dB and 73.31 ms to silence. The block
+  rate spacings, the pan span figures, the 3.16 times for the fader's ceiling
+  and the committed sweep's one in 72 all reproduce. The "1 in 107 counting the
+  zero step samples" checks out arithmetically too: the committed sweep skips
+  zero step samples before counting, and one third of its trials are zero step,
+  so 3446536 * 1.5 / 48018 is 107.7.
+- **`advance` with a zero length block.** `valueAfter (target, step, -1)` gives
+  `travelled = 0` and holds the value, which the test pins directly.
+
+### The width audit this run started from, recorded here rather than as a night of its own
+
+#124 merged this morning and nothing had audited it. It is sound, and these are
+the checks rather than an impression:
+
+- **Export parity holds.** The width block is inside `processInsert`, which
+  `renderOffline` calls, so a bounce cannot disagree with what was heard. This
+  is the rule CLAUDE.md states and the one an audit is for.
+- **The order is what the comments claim.** Verified against the code rather
+  than read: `takeReading (afterEffects)` at `:3878`, the pre fader copy at
+  `:3953`, the width at `:3960`, the strip gains at `:4125`,
+  `takeReading (afterStripGains)` at `:4175`. So a pre fader send and a pre
+  fader meter are both ahead of the width and a post fader one is behind it,
+  which is what `MeterTap.h` and `StereoWidth.h` say.
+- **The four things are all there.** Saved in `ProjectIO::save`, restored in
+  `load` through `numericAttribute`, and reset in `resetEngine`. Not captured
+  for undo, which matches the trim, the pan and the polarity beside it.
+- **The ramps cannot start folded.** `widthRamps` is initialised to unity, and
+  `latchGainRamps` latches the width, and that function is called by
+  `audioDeviceAboutToStart` as well as by `renderOffline`, so neither playback
+  nor a bounce starts part way through a move.
+- **`numericAttribute` holds at its edges.** `width="1e999"` parses to infinity
+  and `resolve` clamps it to two; `width="nan"`, `width=""` and `width="-"` all
+  fail the character test and come back at unity rather than at mono.
+
+What is NOT covered anywhere, and is the finding that chose tonight's target:
+the width's own harness says so in its docstring, and it is right. The engine
+block, the loader and the strip need JUCE and are not compiled. `GainRamp`'s
+`Strip` exists so that two faults found by mutating the engine cannot be
+spelled there, which is a design answer rather than a tested one, and that
+remains true of the width's block as well.
 
 ---
 
