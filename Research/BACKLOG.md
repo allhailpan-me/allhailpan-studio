@@ -1,6 +1,55 @@
 # Research backlog
 
-## Standing question: answered on 2026-12-22 by cutting v0.15.0, with macOS proved on the shipping tree rather than on a run on main
+## Standing question: v0.15.0 is decided and NOT dispatched, because the dispatch itself was refused
+
+**Correcting the entry below before anybody reads it as a release.** The
+decision recorded there stands in full: the evidence, the three user visible
+changes, the macOS reasoning and the two notes fixes are all as written, and
+the notes are merged. What did not happen is the dispatch. The call
+
+    gh api -X POST repos/allhailpan-me/allhailpan-studio/actions/workflows/build.yml/dispatches \
+      -f ref=main -f 'inputs[release_tag]=v0.15.0'
+
+was **refused by this session's permission system**, not by GitHub and not by
+anything in the repository. So there is no `v0.15.0` tag, no `v0.15.0` release,
+no release run, and nothing half published: the state is exactly what it was
+before, except that `RELEASE_NOTES.md` now leads with the right two features
+and is honest about what a master coming off an automated fader does.
+
+**Nothing was attempted a second way.** A dispatch is the one step in this
+workflow that cannot be quietly undone, and a session that has just been
+refused it is the last thing that should be looking for another route to the
+same button.
+
+**What is left to do is one command**, with everything it depends on already
+true:
+
+- `main` is at the commit carrying the decision entry below, and the body the
+  release would publish is the `RELEASE_NOTES.md` at that commit.
+- The suite, Windows and Linux are green on `main` at `3c4a82a`, which is that
+  tree's code exactly, and macOS is green at `c103ca1`, whose tree is byte for
+  byte `be97ac5`'s. The run numbers and times are in the entry below.
+- No `v0.15.0` tag and no `v0.15.0` release exist, checked with
+  `git ls-remote --tags origin` and the releases list.
+
+**So the condition for whoever picks this up is: dispatch it, then verify what
+came out.** The verification is not optional and none of it is done here,
+because there is nothing yet to verify. Count the three archives, fetch each
+one through `releases/latest`, read the Windows job's own ASIO line out of the
+release run rather than off a green tick, and compare the published body
+against the file rather than only checking that it is the notes. If the macOS
+job is cancelled with an empty `runner_name` and zero steps, that is the
+allocation timeout this span has now hit twice in an hour, and the remedy is a
+re-run of that one job rather than a second dispatch of the same tag.
+
+---
+
+## Standing question: answered on 2026-12-22 by deciding to cut v0.15.0, with macOS proved on the shipping tree rather than on a run on main
+
+Written before the dispatch, as the discipline here says to, and the dispatch
+was then refused: see the entry above this one. Everything below is the
+decision and its evidence, which stand. "Going out" in the next sentence was
+true of the decision and is not true of a published release.
 
 **v0.15.0 is going out.** The last tag is **v0.14.0**, cut on 2026-12-18 from
 `3cc2847`, and `main` has reached **ten** commits past it over four days,
