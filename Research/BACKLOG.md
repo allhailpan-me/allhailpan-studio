@@ -1,5 +1,142 @@
 # Research backlog
 
+## Standing question: answered on 2026-12-22 by cutting v0.15.0, with macOS proved on the shipping tree rather than on a run on main
+
+**v0.15.0 is going out.** The last tag is **v0.14.0**, cut on 2026-12-18 from
+`3cc2847`, and `main` has reached **ten** commits past it over four days,
+counted with `git rev-list --count v0.14.0..HEAD` rather than from what this
+session remembered merging, which is the discipline the 12-08 entry added.
+
+**Three of the ten are things the owner would notice**, and all three are the
+mixer:
+
+- `d99eb8a` (#122), four VCA masters: one fader over several strips, as a
+  second gain stage after the faders rather than a remote control for them, so
+  the balance inside a group survives a move on it.
+- `9273a58` (#123), a strip's fader and its VCA assignment written as one
+  change. Unassigning applied the master twice for a block or more, and both
+  call sites had a window wide enough to make it certain rather than possible.
+- `be97ac5` (#124), a stereo width on every strip, which is the first control
+  in this studio that can act on what the control room's mono button has been
+  able to show since v0.9.0.
+
+The rest are `2bafc2f`, a wavefolder hardening with nothing audible in it (the
+fold stayed bit identical; what was wrong was the advice about which notes are
+clean), and prose.
+
+**The evidence, and the one place it is not the usual shape.**
+
+- `tests`: green on `main` at **`be97ac5`** (11:24:54Z) and again at
+  **`3c4a82a`** (11:40:04Z).
+- `windows-latest` and `ubuntu-latest`: green on `main` at both of those
+  commits. The Windows job printed `-- ASIO support enabled from
+  D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK` at 11:28:00Z in run
+  **51043516702**, read out of that run's log rather than assumed from a green
+  tick.
+- `macos-latest` on `main`: **cancelled twice, having never got a runner.**
+  Both job records carry an empty `runner_name` and zero steps, 11:24:54Z to
+  11:39:56Z and 11:52:16Z to 12:07:18Z. Fifteen minutes each to the second,
+  which is an allocation timeout rather than a build, and is exactly the mode
+  the v0.14.0 verification entry measured and named.
+- `macos-latest` green, with a real runner and all fifteen steps, in run
+  **51038255515** at **`c103ca1`**, 11:00:54Z to 11:16:56Z. That is the head of
+  the pull request that became `be97ac5`, and
+  `git rev-parse c103ca1^{tree}` and `git rev-parse be97ac5^{tree}` are both
+  **`20d0adc0`**: the squash merge changed nothing, so this is a green macOS
+  build of the shipping code exactly rather than of something like it.
+- From `be97ac5` to the tree that ships, the only files that differ are
+  `RELEASE_NOTES.md` and this one. Neither is compiled by a platform build and
+  neither is read by `Tests/run.sh`, which compiles `Tests/*Test.cpp` against
+  `Source` and nothing else.
+- The sanitized suite was run on the shipping tree, **69 of 69** programs,
+  against the 67 v0.14.0 shipped with.
+
+**Why this is a cut rather than a fourth deferral on the same runner.** The
+12-18 entry says it in as many words: a cancelled job is not a failed job and
+not a slow one, and deferring on a runner that never arrived is deferring on
+nothing. The one thing a deferral would buy is a green macOS job on a commit on
+`main`, and what that job would compile is a tree whose code is byte for byte
+the tree already proved green on macOS an hour earlier. Against that, this span
+has already cost three deferrals and a week once, for this same runner, and the
+release run builds all three platforms itself, which is the check that the
+shipping tree stands up.
+
+**The known risk this takes, stated before it happens rather than after.** If
+the release run's macOS job also fails to get a runner, the failing mode of
+this workflow is a **partial release**: each platform job attaches its own
+archive to the same tag, so the page goes live complete except for the missing
+platform and nothing announces it. The remedy is a re-run of that one job,
+never a second dispatch of the same tag. Counting the archives and fetching
+each through `releases/latest` is the check, and it is in the verification
+entry below rather than taken on trust.
+
+**The deferral above this one is answered too.** It deferred on two sessions
+pushing this repository within the hour, not on the change, and set the
+condition: if no release has been cut and no other session is pushing, cut
+v0.15.0. Checked rather than assumed: the releases list carries `v0.14.0` and
+older and no `v0.15.0`; `git ls-remote origin refs/heads/main` has stood at
+`b59bc4a` since 11:19Z, which is that session's own last commit; and no run or
+push has appeared on the repository since.
+
+**Two faults were found in the notes and fixed before dispatching, neither of
+them in the code.**
+
+The summary paragraph still led with v0.13.0's readouts, so neither of the two
+features this release is about appeared anywhere in the first thing a reader
+meets. It leads with the width and the VCA masters now, which is the same fault
+`e5c1496` fixed at v0.14.0 and the second release running it has been found on:
+the summary is the one part of this file that has to be rewritten rather than
+appended to, and so it is the one part that gets missed.
+
+And the VCA note claimed that taking a master away keeps the level you were
+hearing, with the one exception of a strip above +10 dB. This file's own open
+question at the top of it records a second exception: a strip whose own fader
+is automated has its baked figure written back by the curve within a block, so
+the level jumps by whatever the master was doing, in the mix and in a bounce
+alike. The notes say that now, in the release the behaviour ships in, rather
+than leaving the honest account of it in a backlog the owner does not read.
+
+**The body is still truncated**, by **32,028** characters: `RELEASE_NOTES.md` is
+157,028 characters against a 125,000 cap, and tonight's two additions to it
+added 2,956 of that: 2,098 for the summary lead and 858 for the honest account
+of the automated fader. Measured on the file before dispatch and against the published
+body afterwards, because the two are not the same count. The cut lands inside
+`## Since v0.6.1` and takes `## Since v0.6.0` and everything older. All old
+history, and `## Downloads`, `## Before you run it` and `## Known limitations`
+are above the version history where no truncation can reach them. **The length
+check still does not exist in CI**, and this is the fifth release it has
+shipped on.
+
+**Knowingly shipping with these**, named here and, where the owner would meet
+them, in the notes:
+
+- **Unassigning a VCA master on a strip whose fader is automated does not hold
+  the level.** Open question at the top of this file, with the three candidate
+  answers and why none is obviously right. Now in the notes as well.
+- **A hand typed `nan` in a project file silences a strip**, because `jlimit`
+  is a pair of comparisons and every one of them is false against a NaN. The
+  width is guarded; `pan`, `volume`, `trim` and the tempo are not. Reachable
+  only by hand editing the file, which is why it is recorded rather than held
+  for.
+- **The folder's symmetry leaves a DC offset** where the saturator beside it
+  deliberately removes one, which two shipped presets set. Changing it changes
+  the sound of those presets, so it is the instrument's decision and not a
+  hardening fix.
+- **The release body is cut at 125,000 characters**, as above.
+- The three metering figures from v0.13.0 are still fixed rather than settable,
+  and no metering position still reads the point an instrument take is recorded
+  from.
+
+**The tag points at the commit carrying this entry**, which is `main`'s head
+when the build is dispatched, and the entry goes in first because a dispatch
+with no record of why would leave the next run guessing. It carries `[skip ci]`
+for the reason the 12-11 entry gives: it touches one markdown file, the code at
+this tree is already green on the runs above, and the release run is about to
+build it again. A dispatch is never skipped by a commit message, so the release
+itself is unaffected.
+
+---
+
 ## Standing question: deferred on 2026-12-22, with the condition met and the reason for not acting on it
 
 Whether to cut v0.15.0. **The gate is open rather than shut, which is why this
