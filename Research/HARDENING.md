@@ -7,6 +7,58 @@ Newest first.
 
 ---
 
+## 2026-12-22: the slew limiter every gain in this mixer is applied through
+
+### What is being looked at
+
+`Source/GainRamp.h` and `Tests/GainRampTest.cpp`. It is the law that every
+moving gain in this studio follows: the fader, the mute, the solo, the two pan
+gains, the input stage, the VCA, the monitoring gate, the send levels, and as
+of this morning the stereo width matrix's own parameter.
+
+### Why this target
+
+The brief's second heading, a test that is weaker than it looks, and it is
+picked over the first and third for reasons worth recording.
+
+The first heading is still exhausted. Every header in `Source` with no test is
+JUCE heavy GUI or plumbing: `MixerComponent.h`, `PreferencesWindow.h`,
+`PanOneEditor.h` and twenty three others, none of them arithmetic. `Fx/Unit.h`
+remains the only JUCE free one, and eight nights have now recorded the same
+reason for setting it aside.
+
+The third heading pointed at #124, the stereo width, which merged this morning
+and is the newest work in the tree. This run read all of it: the matrix, the
+engine block, the loader and the strip. It is sound, and the reasons are
+recorded below under "what the width audit checked" rather than as a night of
+its own, because the interesting finding is where it led. That diff arrived
+with its own mutation harness, `Research/stereo-width-mutations.py`, whose
+docstring says exactly what it cannot reach:
+
+> the engine, the loader and the mixer strip need JUCE and are not compiled
+> here ... A full score here says the matrix is sound and says nothing about
+> whether the studio applies it correctly.
+
+The width's matrix is proven. What the width is applied *through* is
+`GainRamp::Ramp`, and that has never been the target of an audit. It is cited
+by eleven entries in this log and audited by none of them, there is no
+`gain-ramp-mutations.py` beside the twenty five other harnesses in `Research/`,
+and its test is 1699 lines that nothing has ever tried to break. A header that
+every other audit leans on and none has checked is the better target.
+
+It is also the one piece of arithmetic in the mixer that cannot announce that
+it is wrong, which the header says of itself: "a ramp that is half a
+millisecond too short does not error, does not look wrong on a meter, and
+sounds like the mix."
+
+### What is left to do
+
+Mutation test `GainRamp.h` against `GainRampTest.cpp`, with the sanitizers, as
+`Tests/run.sh` has them. Judge each survivor as a gap or a genuine no-op. Fix
+anything real, with a test that would have caught it.
+
+---
+
 ## 2026-12-19: the VCA master, merged the same day
 
 ### What is being looked at
