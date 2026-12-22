@@ -1216,44 +1216,49 @@ private:
                                   "or -50 for half left, and 50 or R50 for half "
                                   "right.");
 
-            // THE WIDTH IS DISABLED ON A MONO SOURCE, which is what pan mode
-            // means on this strip, and greyed rather than hidden.
+            // THE WIDTH IS LIVE ON EVERY STRIP, including one whose pan is set
+            // to a mono panner. An earlier version disabled it there and the
+            // argument for that was persuasive, which is why it is kept: a mono
+            // source is the same signal in both halves of the buffer, so its
+            // difference signal is identically zero and the matrix returns the
+            // input bit for bit at every setting, so the control would do
+            // nothing, and a knob that does nothing is the thing this project
+            // likes least.
             //
-            // It would do nothing there, exactly: a mono source is the same
-            // signal in both halves of the buffer, so its difference signal is
-            // identically zero and the matrix returns the input bit for bit at
-            // every setting. Every reference researched hides or disables it
-            // on a mono source. Ardour's mono to stereo panner has no width
+            // Every word of that is true of a mono SOURCE and none of it is
+            // true of this STRIP. **There are no mono channels here**: every
+            // insert buffer is stereo, the pan mode is a declaration by the
+            // user about what is feeding the strip, and nothing anywhere folds
+            // a pan mode insert's buffer to mono. So a stereo chorus, reverb or
+            // doubler in that strip's own rack, which is the ordinary way a
+            // mono guitar DI becomes stereo, puts a real difference signal on
+            // an insert the control had been switched off on. Disabled, the
+            // knob goes on applying whatever it was last left at with nobody
+            // able to reach it: a dead knob that is doing something, which is
+            // strictly worse than the live knob that does nothing it was meant
+            // to avoid. An audit found it, and found the tooltip asserting the
+            // premise as though it were a property of the buffer.
+            //
+            // The references that disable it are not being departed from so
+            // much as not reached. Ardour's mono to stereo panner has no width
             // parameter in it at all, Studio One's Binaural Pan prints "MONO
-            // CHANNEL", and Live keeps the control and states that it "has no
-            // function" in the degenerate case.
-            //
-            // This follows Live, and the reason is the layout rather than the
-            // reference: hiding it would give a mono strip a fader 52 pixels
-            // longer than the strip beside it, and two faders of different
-            // travel in one mixer is a worse thing to look at than a knob that
-            // is plainly turned off. The row above reserves the space either
-            // way.
-            const bool stereoSource = mode != PanLaw::Mode::pan;
-
-            width.setEnabled (stereoSource);
-            width.setTooltip (stereoSource
-                ? juce::String ("Stereo width, in per cent. Type a figure or drag.\n"
-                                "100 % is the recording as it is, 0 % folds it to mono, and above "
-                                "100 % pushes the two sides further apart. Double click for exactly "
-                                "100 %, where it does nothing at all.\n"
-                                "This is the control for a mix that collapses when the control "
-                                "room's mono button goes in. It fixes a stereo image made with pan "
-                                "pots or a coincident pair; on a spaced pair, where the two "
-                                "microphones disagree in time rather than in level, narrowing "
-                                "trades the cancellation for a comb filter instead of curing it.\n"
-                                "Above 100 % a leg can exceed full scale: watch the over "
-                                "indicator.")
-                : juce::String ("Stereo width, which does nothing on this strip.\n"
-                                "The pan is set to a mono panner, and a mono source is the same "
-                                "signal in both halves, so there is no difference between the two "
-                                "sides for this control to scale. Right click the strip to make it "
-                                "a balance control if the source is really stereo."));
+            // CHANNEL" and Cubase offers its panner only on channels with
+            // stereo in and out, and all three of those are about a channel
+            // that is mono the whole way through. This studio has none, so
+            // there is nothing here for that rule to apply to.
+            width.setTooltip ("Stereo width, in per cent. Type a figure or drag.\n"
+                              "100 % is the recording as it is, 0 % folds it to mono, and above "
+                              "100 % pushes the two sides further apart. Double click for exactly "
+                              "100 %, where it does nothing at all.\n"
+                              "This is the control for a mix that collapses when the control "
+                              "room's mono button goes in. It fixes a stereo image made with pan "
+                              "pots or a coincident pair; on a spaced pair, where the two "
+                              "microphones disagree in time rather than in level, narrowing "
+                              "trades the cancellation for a comb filter instead of curing it.\n"
+                              "Above 100 % a leg can exceed full scale. The strip's own over "
+                              "indicator shows that only while the strip is metering its output, "
+                              "which is the default: a strip set to meter pre fader is reading "
+                              "from in front of this control.");
 
             // On the fader, because the meter beside it is ten pixels wide and
             // has nowhere to put three characters, and because the fader is the
@@ -2346,6 +2351,19 @@ private:
                         ctl.volume.store ((float) FaderLaw::unityPosition);
 
                     ctl.pan.store (0.0f);
+
+                    // And the width, which is the sixth instance of the
+                    // argument this function already makes five times, and
+                    // unlike the metering point it is not the weakest of them:
+                    // a strip left narrowed is a strip whose image has
+                    // collapsed, which is exactly the kind of thing somebody
+                    // reaches for a reset to undo. Outside the `index > 0`
+                    // block below because the master takes a width like every
+                    // other insert. Left out of the first version of this
+                    // change and found by an audit quoting the paragraph below
+                    // back at it, which is now the second time that has
+                    // happened to this menu item.
+                    safe->owner.engine.setInsertWidth (safe->index, StereoWidth::unity);
 
                     // Through the engine, and taking the solo state with it: a
                     // strip reset to its defaults and left solo isolated is a

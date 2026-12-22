@@ -962,6 +962,149 @@ the measurement that tells the implemented curve from the "side only" one, and
 pins that general material is not antisymmetric there. That is the test that
 stops the sentence coming back.
 
+### What the audit found, which was ten things and two of them were live
+
+The `auditor` agent was given the whole diff and told that none of it had been
+reviewed, since the night that wrote it was cut off before verifying any of it.
+It found the arithmetic sound, the audio thread clean, the export path genuinely
+shared and the strip layout arithmetic correct to the pixel, and then ten
+faults. Two of them were reachable by a user:
+
+**The mono disable was cosmetic, and it produced a dead knob that was doing
+something.** The strip greyed the width control out whenever the pan was set to
+a mono panner, on the argument that a mono source has no difference signal for
+the control to scale, and the engine's width block never looked at the pan mode
+at all. The argument is true of a mono SOURCE and false of this STRIP: **there
+are no mono channels here**, every insert buffer is stereo, the pan mode is a
+declaration by the user about what feeds the strip, and nothing folds a pan mode
+insert's buffer to mono. A stereo chorus on a mono guitar DI, which is the
+ordinary way a DI becomes stereo, puts a real difference signal on an insert the
+control had been switched off on, and a width left at 0 % went on folding it
+with nobody able to reach the knob. Fixed by deleting the disable: the control
+is live on every strip. The references that disable it (Ardour's mono to stereo
+panner has no width parameter, Studio One prints "MONO CHANNEL", Cubase offers
+its panner only on stereo in and out) are all about a channel that is mono the
+whole way through, which this studio does not have, so that rule is not being
+departed from so much as never reached.
+
+**A non numeric width attribute read back as mono, not as a NaN.** Three
+comments, in `StereoWidth.h`, `AudioEngine.cpp` and `ProjectIO.cpp`, asserted
+that an attribute that is not a number "reads back as zero or as a NaN
+depending on which way it is not a number", and `resolve`'s NaN test was built
+as the defence. The auditor read the real JUCE 9.0.3 source:
+`XmlElement::getDoubleAttribute` returns the caller's default **only when the
+attribute is absent**, and `String::getDoubleValue` returns a quiet NaN only
+for text beginning literally `nan` and 0.0 for everything else. So the NaN
+branch is reachable only by somebody hand typing `nan`, and `width="wide"`,
+`width=""` or any garbled bytes arrive as a perfectly ordinary **mono**: a file
+that round tripped through an editor which blanked an attribute would open with
+that strip's image collapsed, the knob reading 0 %, nothing erroring, and no
+way to tell it from a width somebody chose. Fixed with `numericAttribute` in
+`ProjectIO`, which is the only place that can tell absent from present and
+unreadable, and all three comments now say what JUCE actually returns. Worth
+remembering beyond this feature: **zero is a null value for a pan or a volume
+and a real setting for a width**, so this is the first attribute in that loop
+that could not use the ordinary reader.
+
+The other eight, all fixed in this change except the last:
+
+- **The withdrawn "side only" sentence was still in `AudioEngine.h`**, on the
+  declaration of the atomic itself, where a reader of the engine meets it before
+  ever opening `StereoWidth.h`. The correction commit touched three files and
+  the sentence lived in a fourth. The failure mode is concrete: somebody reads
+  the engine header, believes a width of two gives `+2S` and `-2S` with no mid,
+  and "fixes" `coefficients` to match, which breaks the mono fold invariance the
+  whole design rests on.
+- **The strip reset did not reset the width**, in a menu handler carrying five
+  consecutive paragraphs making exactly that argument, including "Leaving it out
+  to save an argument is how the four above came to be missing one at a time".
+  The width is the sixth, and this is the second time an audit has quoted that
+  paragraph back at this function.
+- **Three mutations of `isUnity` survived the whole sanitized suite.** The
+  predicate `processInsert` skips the matrix on was swept over 100000
+  continuous draws and eight hand picked neighbours of unity, so **no named
+  width was ever asked of it**, and `width == unity || width == minimum`
+  passed. That is the `playable (0.0)` failure in CLAUDE.md exactly: a
+  plausible fast path for the degenerate setting leaves a strip set to 0 % fully
+  wide, the knob reads 0 %, the project saves 0, the bounce agrees with
+  playback, and the feature is dead at the one setting it exists for. The
+  shipped code was correct, so it was a test gap rather than a bug, and it was
+  the only gap found in the one function whose wrong answer silently removes
+  the feature.
+- **The mutation harness was not in the tree**, against a precedent set two
+  commits earlier by `Research/vca-mutations.py` and
+  `Research/vca-audit-mutations.py`. "25 of 25 caught" was unreproducible, and
+  the auditor then wrote three mutations that survived it, which is the whole
+  argument for shipping the script. It is now
+  `Research/stereo-width-mutations.py`, 33 mutations, and it runs each one
+  twice, once with the header's `static_assert` and once without, because a
+  compile refusal is the strongest possible catch and says nothing whatever
+  about the test. The assert turns out **not** to be load bearing: everything it
+  refuses at compile time is caught at runtime by the tie to
+  `ControlRoom::foldPerLeg` once it is gone.
+- **Three more unsourced attributions to other studios**, which is the same
+  defect as the four corrected earlier the same night and shows how hard that
+  habit is to clear out. The one per cent step was credited to Ardour, Live and
+  Studio One, a property none of them is recorded as publishing. "Ardour's own
+  ORTF figure of 350 microseconds" is nobody's figure: the Ardour text quoted in
+  the same paragraph contains no number, and 350 microseconds is not even the
+  configuration's own, since 17 cm of capsule spacing is 496 microseconds at
+  343 m/s. And "Live, Logic and Studio One all manage without" a negative width
+  is a claim about an absence in two products that publish no range at all.
+- **"It agrees with Ardour, which puts every send ahead of its panner"
+  refuted its own first half.** Ardour's width IS its panner, so if every
+  Ardour send is ahead of the panner then no Ardour send carries width, and
+  this studio's post fader send does. The pre fader half agrees and the post
+  fader half is a departure, which is now said plainly.
+- **Two surviving claims of exactness** in the two files the earlier correction
+  did not touch, plus "sixteen strips" where `kNumInserts` is 17 and the width
+  deliberately runs on all of them.
+- **The over indicator does not see a width overflow on every strip.** The
+  tooltip said to watch it. `scanMeterOver` runs at whichever of the three
+  moments the strip's metering point names, and on `Point::preFader`, which is
+  a per strip choice saved in the project, that is now **before** the width
+  block. So a strip set to meter pre fader with the width at 200 % on
+  anticorrelated material puts both legs at 2.0 and the over never lights. The
+  tooltip now says which metering point it is true of. Moving the over scan, or
+  giving the strip a true peak of its own, is left as a candidate: there is no
+  per strip true peak in this tree at all, `TruePeak.h` feeds `MixReportPanel`
+  for the mix.
+
+### Not fixed, named here rather than left to be discovered
+
+**The width is a fourth stage in `processInsert` and `MeterTap::Stage` still
+lists three.** The header carries a `static_assert` whose stated purpose is that
+"a Moment IS the number of stages applied by then", and `numStages` was not
+bumped when the width landed, so the invariant it exists to protect has lapsed
+silently, which is precisely the failure its own comment describes.
+
+Nothing reads at the wrong instant today: `readAt` still maps input to 0,
+preFader to 2 and output to 3, the engine still calls `takeReading` at exactly
+those three moments, and the width sits between moments 2 and 3, so every
+position reads where it always did. The cost is to the next change.
+
+It is not fixed tonight because the fix is a change to the metering rather than
+to the width. Every consumer of that enumeration models a stage as a gain per
+channel: `MeterTapTest`'s `stageGain` returns one double for one channel and
+multiplies along the chain, which is what lets it check a reading against the
+product of the stages it carries. **A width is a matrix across the pair and
+couples the two channels**, so it is not a gain per channel and cannot be
+modelled that way. Adding the stage honestly means reshaping that model to carry
+a pair, and modelling it as an identity instead would be a stage in the list
+that no mutation of its position could catch, which is worse than an admitted
+gap. `MeterTap.h` now names the gap, with the reason and what it costs, at the
+head of the `Stage` list and again in `stagesCarried`.
+
+**And Gerzon's crosstalk table is not in the test**, though the 12-20 plan
+promised it and called it the best check in the list. The four numbers are not
+in these notes and the paper was not re-read tonight, so asserting a table from
+memory is exactly the thing the research section of CLAUDE.md forbids. Recorded
+as dropped rather than quietly absent. A later night that re-reads the paper
+should add it: the crosstalk ratio of this matrix is `(1 - w) / (1 + w)`, which
+is 1 at mono, 0 at unity and -1/3 at the top of the range, and a published
+table of it would be four numbers from forty years ago with no connection to
+this code.
+
 ### Blocked, and named rather than worked around
 
 The Logic Pro 9.1.6 **Effects** manual, which is where Logic 9 documented
@@ -1185,7 +1328,9 @@ rather than how correlated it is. Recorded for the night that adds a meter.
   derived, including Gerzon's 1986 crosstalk table, which is the best check in
   the list: four numbers published forty years ago by somebody with no
   connection to this code, exact, and symmetric in a way that catches a sign
-  error or a reciprocal.
+  error or a reciprocal. **[The test built on 12-22 has eleven sections and
+  this is not one of them. See that entry: the count matched and the content
+  did not, which is how it went unnoticed.]**
 
 ### Blocked sources, named rather than worked around
 

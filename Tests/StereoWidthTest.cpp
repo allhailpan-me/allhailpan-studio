@@ -656,6 +656,44 @@ static void checkSideGain()
 }
 
 //==============================================================================
+// The named widths, asked of `isUnity` directly, which the sweeps above cannot
+// reach. The draws are continuous and the hand picked neighbours only bracket
+// unity, so `minimum`, `maximum` and `-unity` are never tested, and an audit
+// compiled three mutants that exploit exactly that gap and survived the whole
+// sanitized suite:
+//
+//     return width == unity || width == minimum;
+//     return width == unity || width == maximum;
+//     return width == unity || width == -unity;
+//
+// The first is the one that matters and it is the shape of the `playable (0.0)`
+// failure CLAUDE.md records: a plausible looking fast path for the degenerate
+// setting makes `processInsert` skip the matrix at the bottom of the range, so
+// a strip set to 0 % stays fully wide. The knob reads 0 %, the project saves 0,
+// the bounce agrees with playback, and nothing anywhere says the control has
+// stopped working at exactly the setting the whole feature exists for.
+static void checkIsUnityAtTheNamedWidths()
+{
+    const struct { double width; const char* name; } cases[]
+    {
+        { StereoWidth::minimum,  "minimum"  },
+        { StereoWidth::maximum,  "maximum"  },
+        { -StereoWidth::unity,   "-unity"   },
+        { 0.5 * StereoWidth::unity, "a half" },
+        { 1.5 * StereoWidth::unity, "one and a half" }
+    };
+
+    for (const auto& c : cases)
+        if (StereoWidth::isUnity (c.width))
+            fail (std::string ("isUnity is true at ") + c.name + ", "
+                  + allDigits (c.width) + ", so the engine would skip the matrix there "
+                    "and the control would do nothing at that setting");
+
+    if (! StereoWidth::isUnity (StereoWidth::unity))
+        fail ("isUnity is false at unity");
+}
+
+//==============================================================================
 // SECTION 6. A width of -1 is a channel swap and nothing else.
 static void checkNegativeIsSwap()
 {
@@ -1224,6 +1262,7 @@ int main()
     checkMonoFoldInvariance();
     checkMonoSourceNoOp();
     checkUnity();
+    checkIsUnityAtTheNamedWidths();
     checkSideGain();
     checkNegativeIsSwap();
     checkSymmetry();

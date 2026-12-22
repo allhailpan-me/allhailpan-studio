@@ -181,8 +181,17 @@
 
     So: **narrowing fixes amplitude difference stereo, and on time difference
     stereo it trades a cancellation for a comb filter.** `StereoWidthTest`
-    demonstrates that case as well as the ones that work, using Ardour's own
-    ORTF figure of 350 microseconds.
+    demonstrates that case as well as the ones that work, using a delay of 350
+    microseconds between the legs. **That figure is this project's own and
+    Ardour publishes no number**, which an earlier version of this sentence
+    implied it did by calling it "Ardour's own ORTF figure": the Ardour text
+    quoted above names the configurations and gives no delay at all. It is
+    representative rather than definitive, and it is deliberately not the
+    configuration's widest: ORTF spaces its capsules 17 cm apart, which is 496
+    microseconds at 343 m/s for a source hard to one side, so 350 microseconds
+    is a source part way off centre. Any delay combs; the test asserts the
+    notch lands where that delay puts it rather than at a figure worth
+    citing.
 
     And **mono compatibility has no standardised metric.** Reported as absent
     rather than as unfound: EBU Tech 3343 discusses downmix at length and gives
@@ -225,9 +234,11 @@
     between, they are one, which is worth knowing. `coefficients` handles
     negative widths correctly and the test pins the swap, so the arithmetic is
     there; the control's range stops at nothing. No reference publishes a
-    purpose for a negative width, Live, Logic and Studio One all manage without
-    one, and a reversed stereo file is a wiring fault, which on this strip
-    belongs to the input stage rather than to an image control.
+    purpose for a negative width and none of the ranges found goes below zero,
+    which is a weaker statement than the "Live, Logic and Studio One all manage
+    without one" this used to make, since two of those three publish no range
+    at all. A reversed stereo file is in any case a wiring fault, which on this
+    strip belongs to the input stage rather than to an image control.
 
     ## A mono source gets the control turned off
 
@@ -375,18 +386,30 @@ inline double bound (double width) noexcept
 //==============================================================================
 /** A width read from a project file, made safe.
 
-    A project file is not a control. It outlives upgrades and downgrades, it
-    can be edited by hand, and an attribute that is not a number at all reads
-    back as zero or as a NaN depending on which way it is not a number. Zero is
-    a real width here, so a missing attribute has to be defaulted rather than
-    clamped: `unity` is what a file written before widths existed means, and
-    getting that wrong would fold every strip of every old project to mono.
+    A project file is not a control. It outlives upgrades and downgrades and it
+    can be edited by hand. Zero is a real width here, and it is mono, so an
+    attribute that fails to parse must NOT arrive as zero: `unity` is what a
+    file written before widths existed means, and so is what an unreadable one
+    has to mean, or an editor that blanked an attribute folds that strip and
+    nothing says so.
 
-    The NaN test is first and is not decoration. Every comparison against a NaN
-    is false, so a clamp hands it straight back, and a NaN width makes both
-    coefficients NaN, which silences the insert and everything summed into it
-    with nothing to say where it came from. This is the same hazard
-    `Preferences.h` sets out for a settings file, and the same answer.
+    **This function cannot tell those apart on its own, and an earlier version
+    of this comment thought it could.** It claimed a non numeric attribute
+    "reads back as zero or as a NaN depending on which way it is not a number",
+    and so that the NaN test below was the defence. It is not: JUCE's
+    `String::getDoubleValue` returns a quiet NaN only for text beginning
+    literally `nan`, and 0.0 for every other kind of nonsense, so `width="wide"`
+    arrives here as a perfectly ordinary mono. The parse therefore happens at
+    the call site, in `ProjectIO`'s `numericAttribute`, which is what knows
+    whether the attribute was absent, present and readable, or present and not
+    a number. This function's job is the range, and the NaN test stays because
+    it is cheap and because a NaN reaching the matrix makes both coefficients
+    NaN, which silences the insert and everything summed into it with nothing
+    to say where it came from.
+
+    The NaN test is first and is not decoration: every comparison against a NaN
+    is false, so a clamp hands it straight back. Same hazard `Preferences.h`
+    sets out for a settings file, and the same answer.
 */
 inline double resolve (double stored) noexcept
 {

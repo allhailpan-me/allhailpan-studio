@@ -3975,9 +3975,15 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     // The consequence of the tap being above this line: a pre fader send
     // carries no width and a post fader send carries it, because the post
     // fader copy is taken out of this same buffer afterwards. That is where
-    // the two taps already are and it agrees with Ardour, which puts every
-    // send ahead of its panner. A pre fader send is somebody's cue mix, and
-    // being free of mix decisions is what it is for.
+    // the two taps already are. **Only the pre fader half of it agrees with
+    // Ardour**, and an earlier version of this claimed the whole: Ardour puts
+    // every send ahead of its panner, and Ardour's width IS its panner, so no
+    // Ardour send carries width at all. On the post fader half this departs
+    // from the only reference that publishes an order, which is worth saying
+    // plainly rather than borrowing its name for both halves. A pre fader send
+    // is somebody's cue mix, and being free of mix decisions is what it is
+    // for; a post fader send is a copy of what the strip is contributing, and
+    // the width is part of that.
     //
     // And it is inside processInsert rather than in either mixing loop, which
     // is CLAUDE.md's rule about the export path: renderOffline calls this
@@ -3997,7 +4003,7 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         // identity on every finite sample and not an approximation of it. It
         // is worth the branch because every strip sits at unity until somebody
         // moves one, and the matrix is four multiplies and two adds a sample
-        // on each of sixteen strips.
+        // on each of seventeen inserts, the master included.
         const bool idle = StereoWidth::isUnity (widthTarget) && widthRamp.settled (widthTarget);
 
         // The channel test cannot fire while every insert buffer is stereo,
@@ -4029,8 +4035,10 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
             {
                 // The parameter is slewed and the matrix derived from it, so
                 // every intermediate value is an exact width: the mid gain
-                // stays exactly one all the way through a move and there is no
-                // power dip of the kind that makes the pan's span short. The
+                // stays one all the way through a move, exactly below unity
+                // and within two units in the last place above it, and there
+                // is no power dip of the kind that makes the pan's span
+                // short. The
                 // level span rather than the pan's for that reason, and
                 // worked out per block because a device change rewrites the
                 // sample rate and a cached step would be the old rate's.

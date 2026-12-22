@@ -256,6 +256,48 @@ namespace
 
     juce::String num (double v) { return juce::String (v, 9); }
 
+    /** An attribute read as a number, where "present but not a number" means
+        the same as "absent" rather than meaning zero.
+
+        `getDoubleAttribute` cannot express that distinction and the difference
+        matters wherever zero is a meaningful setting rather than a null one.
+        `XmlElement::getDoubleAttribute` returns the caller's default only when
+        the attribute is **absent**; when it is present it returns
+        `String::getDoubleValue`, and that returns a quiet NaN only for text
+        beginning literally `nan`, 0.0 for everything else that is not a
+        number. So `width="wide"`, `width=""`, a `width="100%"` left with its
+        sign by some tool, or any garbled bytes all arrive as 0.0.
+
+        For a pan or a volume that is survivable, because zero is their own
+        neutral. For the stereo width it is not: zero is mono, so a file that
+        round tripped through an editor which blanked an attribute would open
+        with that strip's image collapsed, the knob reading 0 %, nothing
+        erroring, and no way to tell it from a width somebody set. Found by an
+        audit, which also found three comments asserting the NaN that JUCE does
+        not in fact return.
+
+        Numeric enough is deliberately generous: anything made only of the
+        characters a number can contain, carrying at least one digit. The point
+        is to catch the attribute that is not a number at all rather than to
+        reimplement a parser, and a half numeric string like `1.2.3` resolving
+        to JUCE's own reading of it is a far smaller fault than a blank one
+        resolving to mono. */
+    double numericAttribute (const juce::XmlElement& e, juce::StringRef name, double fallback)
+    {
+        if (! e.hasAttribute (name))
+            return fallback;
+
+        const auto text = e.getStringAttribute (name).trim();
+
+        if (text.isEmpty() || ! text.containsOnly ("0123456789+-.eE"))
+            return fallback;
+
+        if (! text.containsAnyOf ("0123456789"))
+            return fallback;
+
+        return text.getDoubleValue();
+    }
+
     // ---- plugins ----
 
     void writePlugin (juce::XmlElement& parent, juce::AudioPluginInstance* plugin,
@@ -1385,12 +1427,19 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                                                 PanLaw::modeToStored (PanLaw::defaultMode))));
 
             // The width, through the engine so that a file carrying one
-            // outside the range, or one that is not a number at all, is
-            // resolved by the one function that owns the range rather than
-            // clamped here with jlimit, which hands a NaN straight back. A
-            // file older than 17 carries no attribute and comes back at unity,
-            // which is what it meant: unchanged.
-            engine.setInsertWidth (i, e->getDoubleAttribute ("width", StereoWidth::unity));
+            // outside the range is resolved by the one function that owns the
+            // range rather than clamped here with jlimit, which hands a NaN
+            // straight back. A file older than 17 carries no attribute and
+            // comes back at unity, which is what it meant: unchanged.
+            //
+            // And through `numericAttribute` rather than `getDoubleAttribute`,
+            // because zero is a real width here and it is mono. An attribute
+            // that is present and not a number reads back as 0.0 from JUCE, so
+            // the plain reader would open an edited or truncated file with that
+            // strip folded, looking exactly like a setting somebody chose. See
+            // the helper for what JUCE actually returns and why this is the one
+            // attribute in this loop that cannot use the ordinary reader.
+            engine.setInsertWidth (i, numericAttribute (*e, "width", StereoWidth::unity));
 
             // The input stage, through the engine so that insert 0 is refused
             // here as well as in the menu, and so the trim is clamped by the

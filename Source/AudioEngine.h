@@ -269,7 +269,14 @@ public:
 
         // How much of the difference between the two legs survives, from
         // nothing, which is mono, through one, which is unchanged, to two,
-        // which is the difference signal alone. StereoWidth.h has the matrix,
+        // which is that difference doubled with the mid left alone.
+        // **Not "the difference signal alone", which this said until an audit
+        // found it**: the mid gain is exactly one at every width, which is the
+        // property the whole design rests on, so the mid is gone at no setting.
+        // The same sentence was withdrawn from StereoWidth.h's `maximum` and
+        // survived here, on the declaration of the atomic itself, which is
+        // where a reader of the engine meets it first. StereoWidth.h has the
+        // matrix,
         // the convention it is written in, the two mechanisms the references
         // split into and why this is the one of them that is here.
         //
@@ -1595,8 +1602,12 @@ private:
         which is the whole reason its span is short. Here one scalar is slewed
         and the matrix is derived from it, so every intermediate value is an
         exact width, the mid gain stays exactly one throughout, and there is no
-        dip to bound. That is what lets this take the level span of five
-        milliseconds rather than the pan's millisecond and a half.
+        dip to bound, which is what lets this take the level span of five
+        milliseconds rather than the pan's millisecond and a half. Exactly one
+        below unity and within two units in the last place above it, where
+        `1 + w` begins to round: the test measures that and prints it, and an
+        earlier version of this sentence claimed exactness over the whole
+        range.
 
         Initialised to unity rather than left default constructed, which is not
         a detail: a `GainRamp::Ramp` starts at zero, zero is mono, and a studio
