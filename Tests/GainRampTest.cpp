@@ -85,6 +85,18 @@ static void check (bool ok, const std::string& what)
         fail (what);
 }
 
+/** A figure in exponential form, for the quantities in here that are fractions
+    of one step. `std::to_string` gives six decimal places, which prints every
+    one of them as a flat zero and so says nothing in the message that is
+    supposed to report what went wrong. */
+static std::string exponential (double v)
+{
+    char buffer[32];
+    std::snprintf (buffer, sizeof (buffer), "%.3e", v);
+
+    return buffer;
+}
+
 static const double pi = 3.14159265358979323846;
 
 // ---------------------------------------------------------------------------
@@ -1304,6 +1316,27 @@ static void checkTheClosedFormRead()
             check (down.valueAfter (0.0, 0.01, i) >= 0.0, "no overshoot downward");
         }
     }
+
+    // And the measurement is held to a ceiling of its own, which is what stops
+    // the paragraph in GainRamp.h that quotes it going stale a third time. The
+    // millionth of a step above is what catches a drift; this is what keeps
+    // the quoted figure honest. Three orders of magnitude above the 1.885e-12
+    // of a step this actually produces, so no plausible difference between
+    // compilers or platforms reaches it, and nine orders below the one step
+    // drift that would be a real fault, so it is not tuned to pass either.
+    //
+    // An audit put it here: the header quoted a worst case of 8.7e-15 from the
+    // 102 million sample sweep the note below discards, and credited this
+    // check with asserting it. This check asserted nothing of the kind, so
+    // nothing anywhere stopped the closed form's agreement with the iteration
+    // degrading by five orders of magnitude while the header went on promising
+    // 1.9e-12 of a step. A relative error of 1e-10 on `travelled` is the
+    // concrete case: it passes the millionth of a step above and fails this.
+    check (worstFractionOfAStep < 1.0e-9,
+           "the closed form's worst disagreement with the iteration has grown "
+           "past a thousand millionth of a step: "
+               + exponential (worstFractionOfAStep) + " of one step, measured "
+               "as " + exponential (worstAbsolute));
 
     // Printed rather than asserted, and quoted in GainRamp.h from here rather
     // than from a probe nobody kept: an audit found the header quoting a rate
