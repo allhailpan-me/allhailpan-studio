@@ -860,7 +860,7 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
     // already been mixed this block, or close a loop.
     const int to = (destination > insertIndex && destination < kNumInserts) ? destination : 0;
 
-    controls[(size_t) insertIndex].sendTo[(size_t) sendIndex].store (to);
+    const int wasGoingTo = controls[(size_t) insertIndex].sendTo[(size_t) sendIndex].exchange (to);
 
     // The ceiling is the fader's ceiling, read out of the law rather than
     // written here. It used to be unity, which no documented product has: a
@@ -876,8 +876,34 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
     controls[(size_t) insertIndex].sendLevel[(size_t) sendIndex]
         .store ((float) SendLevel::clampGain ((double) level));
 
-    const juce::SpinLock::ScopedLockType lock (graphLock);
-    updateLatency();
+    // ONLY WHEN THE DESTINATION MOVED, which is the same argument setSendTap
+    // below makes for itself and which was missing here. LatencyGraph::Insert
+    // carries fxLatency, sendTo and monitored, and no level of any kind, so a
+    // recompute after a level change cannot arrive at a different answer than
+    // the one already in the delay lines. It is work taken under the lock the
+    // audio thread is only trying for.
+    //
+    // What made that worth fixing rather than merely tidy is what a recompute
+    // now costs. Every one of them calls LatencyDelay::prepare, which resets
+    // whether or not anything grew, so every one empties all 136 slot dry legs
+    // along with every other align in the mixer. One flush is the 85 ms
+    // SlotMix.h describes. A send fader has no step and pushes on every value
+    // change, so a drag was one flush per pixel, and a line of 4096 samples
+    // refills at one sample per sample: measured on the real line in
+    // SlotMixDryLegTest, a flush every 4800 samples leaves a 4096 sample dry
+    // leg silent for 85 per cent of the gesture and 8.18 dB down, and a flush
+    // at or inside the delay leaves it silent for the whole of it. On a master
+    // bus compressor at half blend that is the whole mix dropping while
+    // somebody trims a reverb send on another strip.
+    //
+    // The sends' own lines are no longer dropped by a level change either, and
+    // that is a gain rather than a side effect: a level is not a path, so there
+    // was never anything in flight for it to invalidate.
+    if (wasGoingTo != to)
+    {
+        const juce::SpinLock::ScopedLockType lock (graphLock);
+        updateLatency();
+    }
 }
 
 void AudioEngine::setSendTap (int insertIndex, int sendIndex, SendTap::Tap tap) noexcept
@@ -4020,17 +4046,34 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         // the same moment of the performance. SlotMix.h has the law, the
         // sources, and why a latent slot's copy may not be skipped.
         //
+        // TWO GATES, NOT ONE, and the difference between them is a fault this
+        // shipped with. The copy and the line run whenever the line holds
+        // state, because skipping them there leaves a fragment of an older
+        // block to be blended in whenever the control next moves. The blend
+        // LOOP runs only when it is doing something, which is a weaker
+        // condition: at the default it is a multiply by one and by nothing,
+        // which is bit identical to leaving the wet alone for every finite
+        // sample and is a NaN for one that is not. Asked as one gate, an
+        // untouched control on a latent slot turned a single infinity from
+        // anywhere upstream into a dead strip. SlotMix::blendIsIdentity has the
+        // measurements and SlotMixDryLegTest asserts both halves.
+        //
+        // The ramp is read by both gates before the blend advances it, which is
+        // what makes them agree about the same block rather than about the
+        // block either side of a move.
+        //
         // The size test can never fail: `dry` is sized with the scratch in
         // setFx and again whenever the device changes, and the caller has
         // already refused a block wider than the capacity. It is asked anyway
         // because the alternative to asking is reading past the end of it, and
         // skipping leaves the slot as it was before this control existed.
         const double dryTarget = (double) ctl.fxDry[(size_t) k].load();
-        const bool   blendDry  = ! SlotMix::canSkipDryTap (dryTarget, fx.dryRamp, fx.dryAlign.getDelay())
+        const bool   tapDry    = ! SlotMix::canSkipDryTap (dryTarget, fx.dryRamp, fx.dryAlign.getDelay())
                               && fx.dry.getNumChannels() >= 2
                               && fx.dry.getNumSamples() >= numSamples;
+        const bool   blendDry  = tapDry && ! SlotMix::blendIsIdentity (dryTarget, fx.dryRamp);
 
-        if (blendDry)
+        if (tapDry)
         {
             fx.dry.copyFrom (0, 0, slot.buffer, 0, 0, numSamples);
             fx.dry.copyFrom (1, 0, slot.buffer, 1, 0, numSamples);

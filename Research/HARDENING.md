@@ -7,6 +7,231 @@ Newest first.
 
 ---
 
+## 2026-12-23: the slot mix as the engine applies it, which nothing compiles
+
+### What is being looked at
+
+`Source/AudioEngine.cpp` and `Source/ProjectIO.cpp` as #126 left them, which is
+the per slot mix control merged this morning. Not `Source/SlotMix.h`: that
+header arrived with 980 lines of test and sixteen mutations, all caught, and
+re-auditing it would be repeating a night that has already happened.
+
+### Why this target
+
+The brief's third heading. #126 is the newest work in the tree and the only
+merged change no night has read. The first heading is still exhausted, for the
+ninth time: `Fx/Unit.h` remains the only JUCE free header in `Source` with no
+test and nothing in the tree includes it.
+
+What chose it over the other merged work is the same gap the 2026-12-22 entry
+found in the stereo width: the proven part and the shipped part are not the
+same part. `SlotMix.h` is arithmetic and is tested. The 193 lines #126 added to
+`AudioEngine.cpp`, the 84 it added to `ProjectIO.cpp` and the 77 in
+`MixerComponent.h` need JUCE, compile nowhere here, and decide whether any of
+that arithmetic reaches a listener correctly. `Research/slot-mix-mutations.sh`
+says so in its own words.
+
+### What was tried
+
+28 mutations, in `Research/slot-mix-dry-leg-mutations.sh`, compiled with the
+sanitizers exactly as `Tests/run.sh` has them, against the new
+`Tests/SlotMixDryLegTest.cpp`. **23 caught, 5 survived**, of which two are
+covered by `SlotMixTest` and three are genuine no-ops. The first run of them
+caught 19 and the three gaps that opened are recorded below, because each was a
+different way of writing a test that cannot see the thing it is about.
+
+### The two faults
+
+Both are in the engine, both are audible, and neither was reachable from any
+test that existed. `SlotMix.h` is arithmetic and is proven; what the engine
+asks it is not the same question.
+
+**1. The blend at the default position is not the no-op the file format
+promises.** `ProjectIO.cpp`'s version 18 note says an older project "mixes
+identically, exactly and not nearly: no dry at all is a multiply by one on the
+wet and by nothing on the dry". The multiply by one is exact, measured: a float
+widened to a double, multiplied by one, added to nothing and narrowed back is
+bit identical, over every block size tried. The multiply by nothing is not,
+because nothing times an infinity is a NaN and so is nothing times a NaN.
+
+`processInsert` asked one gate where there are two questions. The unprocessed
+copy may only be skipped when the delay line holds no state, which is
+`canSkipDryTap` and which is right. The blend LOOP may be skipped wherever it is
+the identity, which is a weaker condition, and the two were run together. So a
+latent slot with its control untouched at the whole of the processed signal,
+which is every slot of every project written before this control existed, took
+the copy and blended it, and one non-finite sample from anywhere upstream came
+out the other side as a non-finite sample on the strip. The plugin in that slot
+might have absorbed it. The blend put it back, at a position where the control
+reads as doing nothing at all.
+
+The concrete case: a project at format 16 or 17, so no `dry` attribute anywhere
+and every control at `noDry`, with a linear phase equaliser reporting 4096
+samples in slot 2 of insert 5 and anything upstream emitting one `+inf`, which
+is an ordinary way for a hosted plugin to misbehave on a parameter change. The
+equaliser's own `processBlock` is not what decides any more.
+
+Fixed by gating the blend on `SlotMix::blendIsIdentity` and the copy on
+`canSkipDryTap`, which is what those two functions were already for. The header
+said the opposite in as many words, that being the identity was "not on its own
+a reason to leave the blend out of a block", and the sentence was reasoning
+correctly about the copy and concluding about the blend. That is the same shape
+as the `SpectrumAnalyser` sentence this log already keeps: right about a bin,
+wrong about a band.
+
+**2. A send level recomputed the whole compensation graph, which since this
+control landed empties every slot's dry leg.** `AudioEngine::setSend` called
+`updateLatency` unconditionally. `LatencyGraph::Insert` carries `fxLatency`,
+`sendTo` and `monitored` and no level of any kind, and the engine fills
+`sendTo` alone, so the recompute could not arrive at a different answer than the
+one already in the delay lines. `setSendTap` immediately below it already makes
+exactly that argument for itself, in those words.
+
+What makes it a fault rather than waste is what a recompute now costs.
+`LatencyDelay::prepare` resets whether or not anything grew, and `updateLatency`
+calls it for all 136 slots, so every recompute empties every dry leg. One flush
+is the 85 ms `SlotMix.h` describes. The send fader has no step, by a deliberate
+decision recorded beside it, and pushes on every value change, so a drag was one
+flush per pixel. Measured on the real line:
+
+| a flush every | of the gesture silent | the dry leg reads |
+|---|---|---|
+| never | 4.27 per cent | -0.1894 dB |
+| 24000 samples | 17.07 per cent | -0.8127 dB |
+| 4800 samples | 84.80 per cent | -8.182 dB |
+| 4096 samples | 100 per cent | silence |
+| 800 samples | 100 per cent | silence |
+
+A 4096 sample leg refills at one sample per sample, so a flush arriving at or
+inside its own delay leaves it silent for the whole gesture however long the
+gesture is. The concrete case is the one this control was written for: a
+mastering limiter in a master slot at half blend, and somebody trimming a reverb
+send on another strip. The whole mix drops for as long as the finger is down.
+
+Fixed by recomputing only when the destination moved. The sends' own lines are
+no longer dropped by a level change either, which is a gain rather than a side
+effect: a level is not a path, so there was never anything in flight for it to
+invalidate.
+
+### The three gaps mutation found in the new test
+
+Each is a different way of writing a check that cannot see what it is about,
+and all three are worth more than the fix.
+
+- **A randomised sweep that never visits the position it is about.** The gate
+  check drew the ramp's position from a continuous distribution over the whole
+  travel, so it was never once sitting exactly at the default, so every trial
+  answered "not the identity" for the ramp's sake alone and the control's half
+  of the gate was never reached. Replacing the control's equality with a
+  tolerance of a billionth survived 20000 trials. A third of them now put the
+  ramp exactly at the default. The general lesson is the one `WaveTableProbe`
+  already states in another form: a continuous draw has probability zero of
+  landing on the one value a test is about.
+- **A boundary asserted on both sides and not at it.** The copy's gate was
+  checked at a delay of 4096 and at zero and nowhere between, so moving the test
+  to `delaySamples <= 1` survived. One sample of delay is one sample of state.
+- **The ordinary case left out as though it were an edge.** The line was never
+  run at a delay of zero, which is what every plugin reporting no latency puts
+  it in, so removing the early return in `LatencyDelay::process` survived. What
+  that does is read the position it is about to write, so the sample that comes
+  out is whatever was in the ring one whole ring ago: a blended slot on an
+  ordinary plugin mixing in audio from a second earlier. Not a small error, and
+  it survived because the only delays tried were ones that were not the common
+  one.
+
+### The five survivors, with judgements
+
+- **13, the wet gain loses the position** (`{1.0, d}` for `{1.0 - d, d}`), and
+  **16, `clampDry` lets the far end run past.** Outside this test's remit, which
+  is the gates and the line rather than the law, and **caught by `SlotMixTest`**
+  rather than by nobody: checked rather than assumed, 13 fails its transparency
+  sweep at `N=0 dry=0.125 block=32 worst=0.235179` and 16 fails "above the top
+  is the top".
+- **19, `setDelay` does not flush what is in flight.** A genuine no-op as this
+  engine uses it, and checked rather than reasoned: every `setDelay` in
+  `AudioEngine.cpp` is immediately preceded by a `prepare` on the same object
+  (`:582-583, :676-677, :686-687, :695-696, :702-703`), and `prepare` resets
+  unconditionally. So the reset inside `setDelay` is reached only by a caller
+  that does not exist. It stops being a no-op the day `prepare` becomes
+  conditional, which is what `Research/BACKLOG.md` proposes, so it is insurance
+  rather than dead weight.
+- **23, the write and the read the other way round.** Arithmetic. `process`
+  returns early at a delay of zero or less, so `readPos` is never `w`, and
+  writing one position then reading a different one is the same as reading then
+  writing. This is the "two state updates that do not read each other" case the
+  `test-author` description names.
+- **26, the ring is one sample short** (`maxDelaySamples + maxBlockSamples` for
+  `+ 1`). A genuine no-op, and the reason is the one the slot mix's own audit
+  established for a different question. The line is correct whenever
+  `size > delay`, because a write at step `j` lands on the read position of step
+  `i` only when `j - (i - delay)` is a positive multiple of `size`, and no
+  multiple of a `size` above `delay` falls strictly inside `(0, delay)`. With
+  `size = delay + block` and `block` at least one, that holds, and `setDelay`'s
+  clamp to `size - 1` does not bite either. So the `+ 1` is margin rather than
+  necessity, which is worth knowing before anybody trims it: it is the margin,
+  not the correctness, that would go.
+
+### What else was checked and found sound
+
+The `auditor` agent read the whole diff first, on the assumption it was wrong,
+and these are the things it cleared with evidence rather than impression.
+
+- **Every path that can leave the dry line holding audio flushes it**, and by
+  one line: `LatencyDelay::prepare`'s unconditional `reset()`, reached from
+  `AudioEngine.cpp:582` on every `updateLatency`. Enumerated over loading,
+  replacing and removing a plugin, bypass, reorder, a move between inserts, a
+  reported latency change, a device open or rate change, the start and the end
+  of a render, and every other setter that recomputes. The one exception is the
+  locate path, which is deliberate and whose reasoning is correct: a hosted
+  plugin's pipeline is not flushed on a locate either, so flushing the dry leg
+  would leave the two legs of one blend disagreeing for exactly the plugin's own
+  latency.
+- **Export parity holds.** `renderOffline` calls the same `processInsert`, with
+  the same step off the same sample rate, and latches the blend's ramp on its
+  first block. Its own flush loop does not list the dry lines, but the
+  `updateLatency` thirty lines above it has already reset all of them.
+- **The four things.** Saved at `ProjectIO.cpp:1088`, restored in both the
+  plugin-present and plugin-missing branches, reset in `resetEngine` and in
+  `setFx`, and deliberately outside `Project::capture`, which holds no mixer
+  control at all.
+- **Nothing in the new audio thread code allocates, locks or logs.** The
+  allocation is where the comment says it is, in `prepare` under the graph lock,
+  and the `maxDryDelay` clamp does bound it: `reportedLatency` clamps negatives
+  to zero, so `dryDelay + blockSize + 1` cannot overflow.
+- **The claim that `widest` is zero only for a plugin on insert 0** is correct,
+  read against `LatencyGraph.h:209-246`: the forward pass starts at insert 1 and
+  `outLat[0]` is never written. So the decision to size this line to the
+  plugin's own figure has the right reason written beside it, which it did not
+  on the first try.
+- **A `LatencyDelay` prepared for one block size is correct when handed a wider
+  one**, which `renderOffline` and the capacity of twice the block size both
+  rely on. Measured rather than reasoned, and the argument above under survivor
+  26 is why.
+
+### Two things recorded rather than fixed
+
+- **A latency change deferred by a take leaves the blend combing.**
+  `serviceLatencyReports` refuses to recompute while a take or a bounce is
+  running, deliberately and rightly. For `fxLatency` the cost is a strip a few
+  milliseconds out of line, which is documented. For this line the cost is
+  different in kind: the dry leg stays at the old figure while the plugin hands
+  back the new one, so a bus compressor at half blend whose lookahead comes on
+  mid-take combs at 375 Hz and every 750 Hz above it until the recording stops.
+  The deferral is not the thing to change. Nothing said this anywhere, and
+  `SlotMix.h` says it now.
+- **A missing plugin's blend is live, saved, and invisible.** `getFx` returns
+  nothing for one, so the same test that hides the knob on an empty slot hides
+  it on a slot whose plugin could not be loaded, while the control genuinely
+  holds what was saved. Nothing is lost, because the loader reads it back and
+  the save writes it out again, and the row already says the plugin is missing.
+  Left as it is and written down in `MixerComponent.h`.
+
+### Verification
+
+`./Tests/run.sh`: all 71 test programs pass.
+
+---
+
 ## 2026-12-22: the slew limiter every gain in this mixer is applied through
 
 ### What is being looked at
