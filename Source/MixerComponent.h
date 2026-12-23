@@ -325,7 +325,7 @@ public:
             // any of it all land on the figure the audio thread is using.
             // dontSendNotification, or setting it would write it straight back
             // and mark the project edited for nothing.
-            mix->setValue (100.0 * SlotMix::mixFromDry ((double) ctl.fxDry[(size_t) k].load()),
+            mix->setValue (100.0 * SlotMix::mixFromDry ((double) engine.getFxDry (selected, k)),
                            juce::dontSendNotification);
 
             // Shown only where there is something to blend. On an empty slot

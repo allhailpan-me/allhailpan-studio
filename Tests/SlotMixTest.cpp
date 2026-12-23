@@ -615,11 +615,110 @@ static void checkArrivalIsBlockSizeIndependent()
 
     check (same, "the same move gives the same samples at 32 and at 2048");
 
-    // And it arrives, rather than creeping toward the target forever.
-    const double arrivesIn = SlotMix::blendSeconds * kRate;
-    GainRamp::Ramp ramp;
-    const double after = ramp.valueAfter (1.0, step, (int) std::ceil (arrivesIn));
-    check (after == 1.0, "the blend arrives within the time it claims");
+    // THAT IT RAMPS AT ALL, which the comparison above cannot see: a blend
+    // that ignored the ramp and jumped to its target would give identical
+    // output at both block sizes too, and an audit's mutation of exactly that
+    // survived the first version of this file.
+    //
+    // Through the blend rather than through the ramp, because the question is
+    // whether the blend uses it. The wet is the input inverted and the dry is
+    // the input, so a blend that has barely left the whole of the processed
+    // signal is close to minus the input and one that has jumped to fully dry
+    // is exactly plus it: the two are a full scale apart on the first sample.
+    {
+        std::vector<float> wetCh { 1.0f, 1.0f, 1.0f, 1.0f };
+        std::vector<float> dryCh { -1.0f, -1.0f, -1.0f, -1.0f };
+
+        float* const wetPtr[1] { wetCh.data() };
+        const float* const dryPtr[1] { dryCh.data() };
+
+        GainRamp::Ramp ramp;
+        SlotMix::blendBlock (wetPtr, dryPtr, 1, 4, ramp, 1.0, step);
+
+        check (wetCh[0] > 0.99f,
+               "the blend leaves the default gradually rather than jumping to its target: "
+               "first sample " + std::to_string (wetCh[0]));
+        check (ramp.value > 0.0 && ramp.value < 1.0,
+               "and the ramp is part way across after four samples");
+    }
+
+    // AND HOW LONG IT TAKES, pinned to a figure rather than to itself. The
+    // first version of this check computed the number of samples from
+    // blendSeconds and then asked whether the ramp had arrived after that many,
+    // which is true for any value of blendSeconds at any rate: an audit's
+    // mutation making the blend a hundred times longer survived it.
+    check (SlotMix::blendSeconds == GainRamp::levelSeconds,
+           "the blend takes the same time as a fader, which is the figure the header argues for");
+
+    // THE CEILING ON THE DRY LINE, which is a figure the engine uses and this
+    // test cannot reach, so what is pinned here is the two things the constant
+    // promises rather than its effect. Both ends matter: below any real
+    // plugin's lookahead it would misalign ordinary work, and near the top of
+    // an int the engine's own `reported + blockSize + 1` overflows.
+    //
+    // A quarter of a second of lookahead at 48 kHz is 12000 samples and the
+    // worst mastering processors report a few tens of thousands, so ten
+    // seconds is the generous side of far above all of them.
+    check (SlotMix::maxDryDelay >= 10 * 48000,
+           "the dry line's ceiling is far above any real plugin's lookahead");
+    check (SlotMix::maxDryDelay < std::numeric_limits<int>::max() / 4,
+           "and far enough below the top of an int that sizing a line cannot overflow");
+
+    {
+        // Five milliseconds at 48 kHz is 240 samples, written out rather than
+        // derived, so that a change to the figure fails here and is read.
+        GainRamp::Ramp ramp;
+        check (ramp.valueAfter (1.0, step, 240) == 1.0,
+               "the blend has arrived after 240 samples at 48 kHz");
+
+        GainRamp::Ramp halfWay;
+        const double at120 = halfWay.valueAfter (1.0, step, 120);
+        check (std::abs (at120 - 0.5) < 0.01,
+               "and is half way across after 120, measured " + std::to_string (at120));
+    }
+}
+
+/** Both channels of a blend get the same position, which is the fault
+    GainRamp.h records as found by mutation testing the engine: "Advancing the
+    ramps once per channel instead of once per sample pair halves every span and
+    gives the left channel the first half of every move while the right gets the
+    second, which is a pan on every gain change."
+
+    The first version of this file could not see it. Every check that moved the
+    ramp ran one channel and every check that ran two held the ramp still, so
+    advancing it per channel survived the whole suite. */
+static void checkBothChannelsGetTheSamePosition()
+{
+    const double step = GainRamp::stepPerSample (kRate, SlotMix::blendSeconds);
+
+    for (int n : { 1, 7, 64, 120, 240, 512 })
+    {
+        const auto source = noise (n, (uint32_t) (n * 17 + 3));
+
+        std::vector<float> wetL (source.begin(), source.end());
+        std::vector<float> wetR (source.begin(), source.end());
+        std::vector<float> dryL ((size_t) n), dryR ((size_t) n);
+
+        for (int i = 0; i < n; ++i)
+            dryL[(size_t) i] = dryR[(size_t) i] = -source[(size_t) i];
+
+        float* const wet[2] { wetL.data(), wetR.data() };
+        const float* const dry[2] { dryL.data(), dryR.data() };
+
+        GainRamp::Ramp ramp;
+        SlotMix::blendBlock (wet, dry, 2, n, ramp, 1.0, step);
+
+        bool matched = true;
+        for (int i = 0; i < n; ++i)
+            matched = matched && wetL[(size_t) i] == wetR[(size_t) i];
+
+        check (matched, "both channels travel together across a move, n=" + std::to_string (n));
+
+        // And the pair actually moved, so the check above is not comparing two
+        // signals that were never touched.
+        check (wetL[(size_t) (n - 1)] != source[(size_t) (n - 1)],
+               "and the move reached the last sample of the block, n=" + std::to_string (n));
+    }
 }
 
 /** The rule the engine relies on to decide whether it can leave the dry leg
@@ -718,7 +817,35 @@ static void checkNonsenseFigures()
     check (SlotMix::clampDry (-0.5) == (double) SlotMix::noDry, "below the bottom is the bottom");
     check (SlotMix::clampDry (1.5) == (double) SlotMix::allDry, "above the top is the top");
 
-    // And it cannot get through the blend either, however it arrived.
+    // AND IT CANNOT GET THROUGH THE BLEND EITHER, asked of the blend directly.
+    //
+    // The first version of this went through `runThrough`, which clamps the
+    // figure on the way in, so `blendBlock`'s own clamp was never handed
+    // anything it had to clamp and dropping it survived the suite. The engine
+    // clamps in setFxDry as well, so this is a guard behind a guard: it is
+    // tested because the way a guard behind a guard disappears is somebody
+    // establishing that nothing exercises it.
+    for (double target : { nan, inf, -inf, -1.0, 2.0 })
+    {
+        std::vector<float> wetCh ((size_t) 64, 1.0f);
+        std::vector<float> dryCh ((size_t) 64, -1.0f);
+
+        float* const wet[1] { wetCh.data() };
+        const float* const dry[1] { dryCh.data() };
+
+        GainRamp::Ramp ramp;
+        SlotMix::blendBlock (wet, dry, 1, 64, ramp, target,
+                             GainRamp::stepPerSample (kRate, SlotMix::blendSeconds));
+
+        bool sane = true;
+        for (auto v : wetCh)
+            sane = sane && std::isfinite (v) && std::abs (v) <= 1.0f + 1.0e-6f;
+
+        check (sane, "the blend clamps its own target rather than multiplying by it");
+        check (std::isfinite (ramp.value) && ramp.value >= 0.0 && ramp.value <= 1.0,
+               "and the ramp cannot be driven outside the travel");
+    }
+
     const auto input = noise (1024, 31);
     const auto out   = runThrough (input, invertingTransparent(), nan, 256);
 
@@ -837,6 +964,7 @@ int main()
     checkFlatThroughLatentPlugin();
     checkTheLaw();
     checkArrivalIsBlockSizeIndependent();
+    checkBothChannelsGetTheSamePosition();
     checkNoStaleDryHistory();
     checkNonsenseFigures();
     checkRandomised();

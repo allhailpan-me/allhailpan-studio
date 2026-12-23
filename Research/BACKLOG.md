@@ -210,6 +210,22 @@ under the v0.14.0 heading already, and the three platform builds are green on
 each. It is in tonight's summary to the owner as something he can simply say
 yes to.
 
+## Open question: a missing plugin's bypass is written away on a round trip
+
+`ProjectIO` writes the `FX` element for a plugin that is not installed on this
+computer, keeping its state in `project.missingFx` so the effect comes back
+when the plugin does, and it writes the `bypass` attribute from the live
+control. The loader sets that control only in the branch where the plugin
+loaded. So a bypassed effect, opened on a machine without it and saved again,
+comes back switched on.
+
+Found by the audit of the slot mix, which had the same fault and now reads the
+attribute in both branches. The bypass is left as it is because changing what a
+bypass does to a missing plugin is a change to behaviour this project has
+already shipped, rather than a gap in something being added, and because it
+wants the same look at whether anything else in that element is in the same
+position.
+
 ## Open question: a graph recompute clears every delay line in the mixer, and now the slot blends too
 
 `LatencyDelay::prepare` resets its ring on every call and `AudioEngine::updateLatency`
@@ -1248,14 +1264,98 @@ that the mix travels with the plugin when `FxMove` relocates a slot, which
 follows from `CLAUDE.md`'s four things rule rather than from anybody else's
 practice.
 
-### What is left to do
+### What the audit found
 
-- [ ] `Source/SlotMix.h`, no JUCE: the law, the gains, the dry tap and the skip rule
-- [ ] `Tests/SlotMixTest.cpp`
-- [ ] The engine: the per slot control, the dry delay allocated on the message thread, the blend in `processInsert`
-- [ ] `ProjectIO`: saved, loaded, reset, and moved with the plugin by `FxMove`
-- [ ] The control in the mixer's effect rack
-- [ ] Mutation testing, then the `auditor`
+Eleven findings, one of them a behaviour bug and two of them comments whose
+reasoning was measurably false, one in the exculpatory direction. Every one is
+fixed in the branch. The three worth keeping here:
+
+**`setFx` cleared the bypass and not the blend.** `applyFxMove` carries the
+blend with the plugin and says twice that it belongs to the effect and not to
+the slot. `setFx` is the other place an effect leaves a slot and it did
+neither: removing a saturator blended to a fifth and loading an equaliser into
+the same slot ran the equaliser at a fifth from its first block, with the
+control having read 100 per cent for as long as the slot was empty. The reset
+in `ProjectIO` covered the same leak between projects and could not cover it
+inside one session. The ramp was left behind too.
+
+**The reason given for sizing the dry line to the plugin's own figure named the
+wrong configuration.** It said a mixer whose inserts all report the same
+latency leaves `graph.widest` at zero. The audit measured it: every
+`insertDelay` is indeed zero there, and `widest` is 4096, because it is the
+greater of `masterIn` and the slowest instrument and `masterIn` is the largest
+`outLat` over the inserts. The configuration where `widest` really is zero with
+a latent plugin loaded is a plugin on **insert 0**, since the forward pass
+starts at insert 1 and `outLat[0]` is never written. The decision was right and
+its stated reason was wrong, which is the dangerous combination: the next
+person checks the claim, finds 4096, and reverts to `widest`, which breaks the
+master bus compressor the control was written for.
+
+**The claim that this change joined a cost already paid was not true.** The
+header said every compensated path in the mixer is already cleared by a graph
+recompute, so a slot blend joining them costs nothing new. In the master bus
+case every align in the mixer sits at a delay of zero, where
+`LatencyDelay::process` returns at once and flushing is inaudible, and the new
+line does not. So a mastering limiter reporting 4096 samples in a master slot
+at half blend drops the whole mix to half level for 85 ms when somebody clicks
+a bypass on another strip, on an action that was silent before. The class of
+problem is older than this change, which is the open question recorded above;
+the sentence excusing this change was the part that was wrong.
+
+Three things the audit cleared that are worth not re-checking. `LatencyDelay`
+is safe with a block wider than the ring it was prepared for, measured rather
+than reasoned, because the read position runs ahead of the write position in
+ring order, so correctness needs only `size > delay`: the `maxBlockSamples`
+term in `prepare` is headroom and not a requirement, and that holds for every
+align in the mixer and not only this one. Undo is consistent: `Project::capture`
+carries no mixer state at all, so the blend sitting outside it is the same
+answer the width, the VCA and the bypass already have. And the locate path
+deliberately not flushing the dry line is correct rather than an omission,
+because a hosted plugin's own pipeline is not flushed either and flushing one
+side of a blend would put a dip on the front of every locate. That now says so
+in the code.
+
+Also found and fixed: a blend on a missing plugin was written on save from a
+control the loader never set, so a 30 per cent blend opened on a machine
+without the plugin and saved again was gone. The bypass beside it has the same
+fault and is left alone deliberately, as a change to shipped behaviour rather
+than a gap in what is being added, and is recorded below.
+
+### Mutation testing
+
+Sixteen breakages of `SlotMix.h`, compiled with the sanitizers exactly as
+`Tests/run.sh` has them, because a harness weaker than the real run reports
+gaps that are not there. Twelve by the audit against the first version of the
+test, four of which survived, and sixteen against the strengthened one, all
+caught. The four that got through are each worth knowing, because each is a
+gap of a different kind:
+
+- **The ramp advanced once per channel instead of once per sample pair**, which
+  is the exact fault `GainRamp.h` records as found by mutation testing the
+  engine: the left channel takes the first half of every move and the right the
+  second, which is a pan on every gain change. It survived because every check
+  that moved the ramp ran one channel and every check that ran two held the
+  ramp still. There is a two channel moving blend now.
+- **The blend ignoring the ramp entirely.** It survived the check that the same
+  move gives the same samples at 32 and at 2048, because a blend that jumps to
+  its target gives identical output at both. The check now reads the first
+  sample of a move through the blend, where barely moved and jumped are a full
+  scale apart.
+- **The blend taking a hundred times as long.** The duration check derived its
+  sample count from the figure it was checking, so it passed for any value at
+  any rate. It is pinned to 240 samples at 48 kHz now, written out so a change
+  to the figure fails and is read.
+- **The blend not clamping its own target.** The nonsense figure went in
+  through a helper that clamps on the way in, so the clamp was never handed
+  anything to clamp. It is asked of the blend directly now, which is a guard
+  behind a guard and is tested because the way a guard behind a guard
+  disappears is somebody establishing that nothing exercises it.
+
+One more gap the strengthening found on its own: the ceiling on the dry line is
+a figure only the engine uses, so a reduction of it to eight samples survived.
+What is pinned now is the two things the constant promises rather than its
+effect, at both ends: above any real lookahead, and far enough below the top of
+an int that sizing a line cannot overflow.
 
 ## 2026-12-22: finishing the width, and four sentences in it that were not true
 

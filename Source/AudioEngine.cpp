@@ -537,11 +537,22 @@ void AudioEngine::updateLatency()
             //
             // Sized to this plugin's own figure rather than to `graph.widest`,
             // which is what every other delay in this function uses, and the
-            // difference matters. `widest` is the widest compensation the graph
-            // applies, and a mixer whose inserts all report the same latency
-            // compensates none of them: `widest` is then zero while a plugin
-            // sits there reporting four thousand samples, and a line sized to
-            // zero would clamp this delay to a block and align nothing.
+            // configuration that makes the difference is named exactly because
+            // the first version of this comment named the wrong one and an
+            // audit measured it. It said a mixer whose inserts all report the
+            // same latency leaves `widest` at zero. The first half is true,
+            // every `insertDelay` is then zero, and the conclusion does not
+            // follow: `widest` is the greater of `masterIn` and the slowest
+            // instrument, and `masterIn` is the largest `outLat` over the
+            // inserts, so with every insert reporting 4096 `widest` is 4096.
+            //
+            // The configuration where `widest` really is zero with a latent
+            // plugin loaded is **a plugin on insert 0**, because the forward
+            // pass starts at insert 1 and `outLat[0]` is never written. A line
+            // sized to zero there would clamp this delay to a block and align
+            // nothing, and a blend on a master bus compressor is the most
+            // ordinary use of this control there is, which is the same reason
+            // ProjectIO gives for writing the attribute on the master at all.
             //
             // Zero when the slot is bypassed, which is what `fxLatency` already
             // says about it, and `setDelay` flushes the line on the way. Ardour
@@ -554,9 +565,22 @@ void AudioEngine::updateLatency()
             // sets out for every align in the mixer, accepted by CLAUDE.md as
             // "a chance of a dropped block every time somebody clicks a bypass
             // button". It grows only when a plugin reports more than it did.
+            // Bounded, which `reportedLatency` itself is not: it clamps the
+            // bottom of what a plugin says and not the top. One `widest`
+            // figure used to size every line in the mixer and there is now a
+            // line per slot, so a plugin reporting a nonsense figure asks for
+            // it 136 times, and `reported + blockSize + 1` is a signed overflow
+            // for a figure near the top of an int. The ceiling is far above any
+            // real plugin: a quarter of a second of lookahead at 48 kHz is
+            // 12000 samples and the worst mastering processors report a few
+            // tens of thousands. A plugin that claims more than twenty seconds
+            // is broken, and what it gets is a blend aligned to the ceiling
+            // rather than an allocation sized to its claim.
+            const int dryDelay = std::min (live ? reported : 0, SlotMix::maxDryDelay);
+
             auto& fxSlot = insertSlots[(size_t) i].fx[(size_t) k];
-            fxSlot.dryAlign.prepare (2, reported, std::max (blockSize, 1));
-            fxSlot.dryAlign.setDelay (live ? reported : 0);
+            fxSlot.dryAlign.prepare (2, dryDelay, std::max (blockSize, 1));
+            fxSlot.dryAlign.setDelay (dryDelay);
         }
 
         entry.fxLatency = sum;
@@ -2001,6 +2025,25 @@ void AudioEngine::setFx (int insertIndex, int slotIndex, std::unique_ptr<juce::A
         // Bypass is cleared before the recount, so the new plugin's delay is
         // included rather than measured as though it were switched off.
         controls[(size_t) insertIndex].bypass[(size_t) slotIndex].store (false);
+
+        // AND THE BLEND, for the reason applyFxMove gives for carrying it: it
+        // belongs to the effect and not to the slot it is sitting in. This is
+        // the other place an effect leaves a slot, and an audit found it
+        // missing here while applyFxMove had it. Left behind, removing a
+        // saturator that had been blended to a fifth and loading an equaliser
+        // into the same slot runs the equaliser at a fifth from its first
+        // block, with the control having read 100 per cent for as long as the
+        // slot was empty. ProjectIO's reset covers the same leak between
+        // projects and cannot cover it inside one session.
+        //
+        // The ramp as well, and not only the control. A ramp left at the old
+        // position with the control back at the default would fade the new
+        // plugin in from wherever the last one was blended to, over the
+        // blend's own five milliseconds, on the front of the first block it
+        // ever plays.
+        controls[(size_t) insertIndex].fxDry[(size_t) slotIndex].store (SlotMix::noDry);
+        slot.dryRamp.latch ((double) SlotMix::noDry);
+
         updateLatency();
     }
 
@@ -2883,6 +2926,20 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                     for (auto& sendLine : ins.sendAlign)
                         sendLine.reset();
                 }
+
+                // THE ONE COMPENSATION LINE THAT IS DELIBERATELY NOT DROPPED
+                // HERE is each slot's own dry leg, and it is worth the note
+                // because the obvious tidy up makes it worse.
+                //
+                // Everything above is a path lined up against other paths, so
+                // what it holds belongs to the old position and nothing wants
+                // it. A slot's dry leg is lined up against its own plugin, and
+                // a hosted plugin's pipeline is not flushed on a locate
+                // either: for its reported latency after a locate the wet leg
+                // is still delivering pre-locate audio. Flushing the dry would
+                // leave the two legs of one blend disagreeing for exactly that
+                // long, which is a dip of the dry proportion on the front of
+                // every locate.
             }
 
             scheduleMidi (numSamples, transportEvent, sequencing);

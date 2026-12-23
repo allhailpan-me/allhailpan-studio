@@ -105,7 +105,7 @@
     `x[n-N]`, which is a comb filter: at equal gain it nulls completely at
     `(2k+1) * fs / (2N)`. A compressor reporting 64 samples at 48 kHz puts the
     first null at 375 Hz and a notch every 750 Hz above it. A linear phase
-    equaliser reporting 4096 puts the first at 5.86 Hz and two thousand notches
+    equaliser reporting 4096 puts the first at 5.86 Hz and 1707 notches
     below 20 kHz, which is not a comb any more, it is a smear. The symptom is
     "the mix control sounds thin on this plugin and fine on that one", and
     nothing about it points at the mix control.
@@ -164,11 +164,47 @@
     changes/wet-dry change".
 
     The same clearing happens on any recompute of the compensation graph, which
-    a bypass elsewhere in the mixer causes, and that is not this control's
-    doing: every compensated path in this mixer is cleared by the same event
-    and has been since before there was a blend to clear. It is recorded in
-    `Research/BACKLOG.md` as an open question rather than fixed here, because
-    the fix belongs to all of them at once and not to the newest one.
+    a bypass anywhere in the mixer causes, and the first version of this
+    paragraph said that cost was already paid because every compensated path is
+    cleared by the same event. An audit measured it and that is not true in one
+    configuration, which is the configuration this control is most used in. A
+    latent plugin on insert 0 and nothing else latent leaves every align in the
+    mixer at a delay of zero, where `LatencyDelay::process` returns at once and
+    flushing them is inaudible. This line is not at zero. So a mastering
+    limiter reporting 4096 samples in a master slot at half blend drops its dry
+    leg to silence for 85 ms at 48 kHz when somebody clicks a bypass on another
+    strip, which is the whole mix at half level for that long, on an action
+    that was silent before this control existed.
+
+    The class of problem is genuinely older than this control and the fix
+    belongs to every align at once: `LatencyDelay::prepare` resets
+    unconditionally and `updateLatency` calls it unconditionally, and neither
+    the ring's width nor the block it was prepared for is visible from outside
+    it. That is written up in `Research/BACKLOG.md` as an open question rather
+    than fixed here. What is corrected here is the sentence that said this
+    change joined a cost that had already been paid, because it had not.
+
+    WHAT A PLUGIN THAT IS NOT TWO CHANNELS DOES TO IT
+
+    Written down because the engine has an answer and nobody had stated it, and
+    an unstated answer is how it changes without anybody noticing.
+
+    The blend is two channels, because an insert's buffer is. The unprocessed
+    copy is both of its channels as they stood. The processed side is whatever
+    `AudioEngine::processInsert` left in that buffer, and for a plugin with one
+    output that is the processed left in both channels, which is what a mono
+    effect in a slot has always done to a strip. So a mono output plugin at a
+    partial blend gives `(1-d) * f(L) + d * R` on the right, which is neither
+    the effect nor an unprocessed strip but a blend of one channel's effect
+    with the other channel's dry.
+
+    That follows from where the mono fold already happens rather than from
+    anything decided here, and it is the same arithmetic Carla settles with
+    `isMono ? 0 : i`. It is left as it is on the grounds that the fold is the
+    pre-existing behaviour and the blend should not be the control that fixes
+    it: a strip collapsed to mono by a mono plugin is a thing to notice at the
+    plugin, not at the mix knob. Stated here so that anybody who does change it
+    changes it on purpose.
 
     Two traps in JUCE's class, noted so they are not copied. A default
     constructed `DryWetMixer` has a maximum wet latency of zero, so
@@ -188,6 +224,21 @@ namespace SlotMix
     /** The far end: the whole of the unprocessed signal, which REAPER's guide
         describes as sounding like a bypass. */
     inline constexpr float allDry = 1.0f;
+
+    /** The widest dry delay a slot will hold, which is a bound on what a
+        plugin can ask the mixer to allocate rather than a statement about
+        plugins.
+
+        Twenty one seconds at 48 kHz, and the worst real figures are three
+        orders of magnitude below it: a quarter of a second of lookahead is
+        12000 samples. `AudioEngine::reportedLatency` clamps the bottom of what
+        a plugin reports and not the top, and there is now one of these lines
+        per slot rather than one figure sizing the whole mixer, so a plugin
+        claiming a nonsense latency would ask for it 136 times and the arithmetic
+        that sizes a line would overflow a signed int near the top of the range.
+        A plugin over this ceiling gets a blend aligned to the ceiling, which is
+        wrong, rather than an allocation sized to its claim, which is worse. */
+    inline constexpr int maxDryDelay = 1 << 20;
 
     /** How long the blend takes to cross its whole travel.
 
@@ -253,8 +304,14 @@ namespace SlotMix
     }
 
     /** Whether this slot is the whole of the processed signal and has finished
-        arriving there, so the blend itself is the identity and can be left out
-        of a block. */
+        arriving there, so the blend is arithmetically the identity: a multiply
+        by one on the wet and by nothing on the dry.
+
+        Not on its own a reason to leave the blend out of a block, and the
+        wording here used to imply that it was. Its only caller is
+        `canSkipDryTap`, which also requires the dry leg to be holding no
+        state, so a latent slot sitting fully wet still runs this loop every
+        block. That is deliberate and its cost is in `canSkipDryTap`'s note. */
     inline bool blendIsIdentity (double dry, const GainRamp::Ramp& ramp) noexcept
     {
         return clampDry (dry) == (double) noDry && ramp.settled ((double) noDry);
@@ -276,10 +333,13 @@ namespace SlotMix
         exactly this condition, which is safe there only because Carla does not
         delay its dry leg at all.
 
-        So a latent slot pays for one copy and one pass of a delay line in
-        every block, whatever its mix says, and the slots that are latent are
-        the lookahead ones that cost far more than that in their own
-        `processBlock`. */
+        So a latent slot pays for one copy, one pass of a delay line and one
+        pass of the blend in every block, whatever its mix says, the last of
+        those multiplying by exactly one and nothing while the control sits at
+        the default. All three are counted here rather than two, because an
+        audit found the first version of this note claiming two. The slots that
+        are latent are the lookahead ones that cost far more than all three in
+        their own `processBlock`. */
     inline bool canSkipDryTap (double dry, const GainRamp::Ramp& ramp, int delaySamples) noexcept
     {
         return delaySamples <= 0 && blendIsIdentity (dry, ramp);
@@ -309,11 +369,13 @@ namespace SlotMix
 
         for (int i = 0; i < numSamples; ++i)
         {
-            const double d = ramp.next (to, step);
-            const double w = 1.0 - d;
+            // Through gainsFor rather than written out again, so the law lives
+            // in exactly one place and a test that exercises the pair is
+            // exercising what the blend uses.
+            const auto g = gainsFor (ramp.next (to, step));
 
             for (int c = 0; c < numChannels; ++c)
-                wet[c][i] = (float) ((double) wet[c][i] * w + (double) dry[c][i] * d);
+                wet[c][i] = (float) ((double) wet[c][i] * g.wet + (double) dry[c][i] * g.dry);
         }
     }
 }
