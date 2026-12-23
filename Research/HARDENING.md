@@ -228,7 +228,25 @@ and these are the things it cleared with evidence rather than impression.
 
 ### Verification
 
-`./Tests/run.sh`: all 71 test programs pass.
+`./Tests/run.sh`: all 71 test programs pass. CI: `tests`, `ubuntu-latest` and
+`windows-latest` all green on the branch and again on `main` after the merge.
+
+**`macos-latest` has not run since 95f1cb1 at 10:15 this morning, and that is
+the runner rather than this change.** It is recorded here because the next night
+will see it and should not spend the time diagnosing it twice. The job is
+`cancelled` rather than `failure`, it sits queued for fifteen to twenty minutes
+and then goes with **no steps recorded at all**, which is a job that never had a
+runner assigned. The same thing happened to #126 before any of tonight's work
+existed, and to six other runs today. One re-run of the merged commit's job was
+requested, which is the most the brief allows, and it was queued and cancelled
+the same way.
+
+So the merged change is compiled on Linux and Windows and has never been
+compiled on macOS. The diff is plain C++ and JUCE calls that already appear
+elsewhere in the same files, so the risk is low, but it is not zero and it is
+not proven. Anybody cutting a release should get a green `macos-latest` first,
+since a release dispatch builds all three platforms in one run and would carry
+this with it.
 
 ---
 
