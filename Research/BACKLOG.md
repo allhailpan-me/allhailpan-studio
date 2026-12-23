@@ -32,6 +32,21 @@ true:
 - No `v0.15.0` tag and no `v0.15.0` release exist, checked with
   `git ls-remote --tags origin` and the releases list.
 
+**Updated again on 2026-12-23: the release was not attempted, and the reason is
+the same kind of refusal as last time rather than anything about the code.**
+Launching the `release-manager` agent to make the call and run the verification
+was refused by this session's auto mode classifier before the agent started, so
+no judgement on whether to ship was reached and no dispatch was made. Nothing
+was tried a second way: creating or pushing a tag by hand, or reaching the same
+workflow through another path, is the same irreversible step wearing a
+different hat, and a session that has just been refused it is the last one that
+should be looking for another route to it.
+
+So the state is unchanged except for what is written here and in the notes:
+still no `v0.15.0` tag, still no release, and `main` now carries four user
+visible changes waiting on one command. The owner has to either run the
+dispatch himself or approve it in a session that asks him for it.
+
 **Updated on 2026-12-23: the tree has moved and the body has changed.** A
 fourth user visible change has merged since, the per slot mix (#126), and
 `RELEASE_NOTES.md` now carries it at the top of the "Since v0.14.0" section
