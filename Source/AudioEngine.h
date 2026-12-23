@@ -22,6 +22,7 @@
 #include "SoloGraph.h"
 #include "SendTap.h"
 #include "StripInput.h"
+#include "SlotMix.h"
 #include "StereoWidth.h"
 #include "MeterTap.h"
 #include "FxMove.h"
@@ -374,6 +375,24 @@ public:
         std::atomic<MeterTap::Point> meterPoint {};
         std::array<std::atomic<bool>, kNumFxSlots> bypass {};
 
+        // How much of each slot is heard: the blend between what the plugin
+        // gave back and what went into it, which is how parallel compression
+        // and a blended saturator are set up and how a plugin with no mix
+        // control of its own gets dialled back. SlotMix.h carries the law, the
+        // sources, and why the dry leg has to be delayed by the plugin's own
+        // reported latency.
+        //
+        // Stored as the DRY proportion rather than as the mix the control
+        // shows, which is the same discipline meterPoint and sendTap apply two
+        // paragraphs down and up: value initialised, this lands on
+        // SlotMix::noDry, and that has to be the whole of the processed signal
+        // because it is also what a fresh insert starts at, what a cleared
+        // mixer comes out as, and what an .ahp written before this existed
+        // means by saying nothing. Stored the other way round, the same zero
+        // would turn every effect in the studio into a bypass. The
+        // static_assert is in SlotMix.h, beside the figure.
+        std::array<std::atomic<float>, kNumFxSlots> fxDry {};
+
         // Aux sends. sendTo is the destination insert, or 0 for off (sending
         // to the master is what the direct path already does). A send may only
         // feed a higher numbered insert, which is what keeps the mixer free of
@@ -720,6 +739,23 @@ public:
         here rather than the atomic directly: delay compensation is recomputed
         straight afterwards. */
     void setFxBypass (int insert, int slot, bool shouldBypass);
+
+    /** How much of a slot's unprocessed signal is blended back into it, where
+        nothing is the whole of the processed signal.
+
+        No graph update of any kind, and that is the point rather than a
+        saving: a slot is latent whenever its plugin is unbypassed, at every
+        position of this control, because the dry leg inside it is delayed to
+        match. Anything else would recompute the whole compensation graph while
+        somebody rides the control, and `LatencyGraph::Insert::fxLatency` is
+        one integer that cannot express a slot with two arrival times on one
+        output anyway. Bypass is the control that removes a latency; this one
+        is not. See SlotMix.h. */
+    void setFxDry (int insert, int slot, float dry) noexcept;
+
+    /** What is stored, which is the dry proportion. `SlotMix::mixFromDry`
+        turns it into the figure the control shows. */
+    float getFxDry (int insert, int slot) const noexcept;
 
     /** Routes a portion of one insert into another. A send may only feed a
         higher numbered insert; anything else is treated as off. */
@@ -1301,6 +1337,19 @@ private:
         std::unique_ptr<juce::AudioPluginInstance> plugin;
         juce::AudioBuffer<float> scratch;
         int channels = 2;
+
+        // The unprocessed copy this slot blends back in, and the delay that
+        // makes it the same moment of the performance as what the plugin gave
+        // back. Both live with the plugin rather than with the slot number, so
+        // applyFxMove carries them along when an effect is dragged elsewhere.
+        //
+        // The delay is the plugin's own reported latency, set in
+        // updateLatency, and it is the same integer delay every compensated
+        // path in the mixer already runs through. Why a fractional one would
+        // be worse, and what the comb sounds like without it, are in SlotMix.h.
+        juce::AudioBuffer<float> dry;
+        LatencyDelay   dryAlign;
+        GainRamp::Ramp dryRamp;
 
         // What automation last wrote to each of this effect's parameters, so
         // that a curve sitting still does not write the same value every

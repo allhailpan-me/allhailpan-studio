@@ -210,6 +210,49 @@ under the v0.14.0 heading already, and the three platform builds are green on
 each. It is in tonight's summary to the owner as something he can simply say
 yes to.
 
+## Open question: a missing plugin's bypass is written away on a round trip
+
+`ProjectIO` writes the `FX` element for a plugin that is not installed on this
+computer, keeping its state in `project.missingFx` so the effect comes back
+when the plugin does, and it writes the `bypass` attribute from the live
+control. The loader sets that control only in the branch where the plugin
+loaded. So a bypassed effect, opened on a machine without it and saved again,
+comes back switched on.
+
+Found by the audit of the slot mix, which had the same fault and now reads the
+attribute in both branches. The bypass is left as it is because changing what a
+bypass does to a missing plugin is a change to behaviour this project has
+already shipped, rather than a gap in something being added, and because it
+wants the same look at whether anything else in that element is in the same
+position.
+
+## Open question: a graph recompute clears every delay line in the mixer, and now the slot blends too
+
+`LatencyDelay::prepare` resets its ring on every call and `AudioEngine::updateLatency`
+calls it on every align it owns, so any recompute of the compensation graph,
+which a bypass, a send change, an arm or a monitoring override all cause,
+clears every compensated path in the mixer. Each of those paths then restarts
+from silence over its own delay, which on a strip lined up behind a 4096 sample
+lookahead plugin is 85 ms at 48 kHz.
+
+This predates the slot mix by a long way and is not that change's doing. It is
+recorded now because the slot mix joined the same list: a slot blended at a
+third behind a latent plugin has its unprocessed leg cleared by somebody
+clicking a bypass on another strip.
+
+Worth saying what is and is not known. The clearing is deliberate where the
+delay itself moved, which is what `setDelay`'s own comment is about: replaying
+samples from the wrong offset would be worse. What is not deliberate is the
+clearing where nothing about that path moved at all, which is the common case,
+because `prepare` resets unconditionally and is called unconditionally.
+
+The fix is not a line in one place. A guard on `prepare` would have to know
+whether the ring is already wide enough for both the delay and the current
+block, and `LatencyDelay` exposes neither, so it is a change to that header and
+a test over the device sizes as well as the delays. It belongs to every align
+at once rather than to the newest one, which is why it is written down here
+instead of being done tonight.
+
 ## Open question: a hand typed `nan` in a project file silences a strip, and the width is the only attribute guarded against it
 
 Found on 2026-12-22 while verifying the width before merging it, and it is the
@@ -1090,6 +1133,229 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+
+## 2026-12-23: a mix control on every effect slot, and the dry leg nobody documents
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **A wet/dry mix on every insert effect slot** | **Chosen.** Missing here, present in REAPER and FL Studio on every hosted plugin, and the one way to get parallel compression or a blended saturator out of a third party plugin that has no mix control of its own. Free on files: `AudioEngine.{h,cpp}`, `MixerComponent.h`, `ProjectIO.cpp` and a new header, and not one of those is held by an open pull request. |
+| A compressor | **Rejected on the lane rule for the fourth night, and still the biggest single gap in the studio.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66, and `Fx/Unit.h` says the wrapper it describes, `Fx/Plugin.h`, does not exist yet, so the directory is mid-construction by hand exactly as the lane says. Tonight's choice is the next best thing for the same need: a slot mix is what makes somebody else's compressor usable in parallel. |
+| Automating a send level, a mute or the new width | **Rejected on the file hold, and worth keeping listed as the next automation job.** Volume, pan and effect parameters are automatable and nothing else is, which is weak against every reference: a reverb throw is the classic automation move. `AutomationCurve.h` is free, but a new `AutoTargetKind` has to be named in `Project.h`'s target description and in `PlaylistComponent.cpp`'s target menu, and #77 and #79 hold the first, #77 the second. Both switches are exhaustive, so it cannot even be done half way. |
+| A per send panner | **Rejected for tonight, not on merit.** `SendTap.h` already names it and names its established default (Ardour ships `link-send-and-route-panner` true), and every file it needs is free. It loses to the slot mix on how often it is reached: two sends, both post fader and so already carrying the strip's pan. |
+| A tempo map | **Rejected on the file hold, and it is the largest structural gap left after the effects suite.** The project has one tempo (`defaultBpm`), and `MidiFileIO` already has a `hasTempoChanges` flag whose only use is to warn that an imported file's tempo changes were dropped, which is the studio admitting the gap in its own words. Needs new state in `Project.h`, a lane in `PlaylistComponent.cpp` and a ruler in `MainComponent.cpp`: all three held. |
+| Copying an effect rather than moving it | **Rejected again, and the 12-12 reason still holds exactly.** Creating a second instance from a plugin description happens only in `MainComponent.cpp`, at the three `createPluginInstance` call sites, and that file is held by #77. |
+| Host level plugin presets, saved as `.vstpreset` | **Listed rather than rejected, and free on files.** `PluginWindow.h` and `PluginManager.{h,cpp}` are clear and there is no host level preset mechanism at all, so a setting dialled into a hosted plugin cannot leave the project it is in. The format is published by Steinberg, which is the kind of specification this project likes. It loses tonight because most plugins carry their own preset browser, so the gap is narrower than it looks. |
+| Relative sample paths, "collect and save", browser auditioning, a correlation meter, per step velocity, a count in, stem export | **Not gaps.** Every one of them was checked in the code before being believed, and every one is already there. Recorded because `CLAUDE.md`'s rule keeps earning its place: check the code before trusting an absence, not just before trusting a deferral. |
+
+### What is being built
+
+A Mix control on each of the eight effect slots of each of the sixteen
+inserts. 100 per cent is the whole of the processed signal, which is what every
+slot does today, so no saved project moves and nothing changes until the
+control is touched.
+
+The research is in full below. The two decisions that carry it:
+
+**The blend is linear**, `wet * m + dry * (1 - m)`, and the argument is
+arithmetic rather than taste. Blending `a*x + b*y` gives a mean square of
+`a^2<x^2> + b^2<y^2> + 2ab<xy>`, and the cross term decides which law is right.
+On an insert slot the wet signal is a processed copy of the dry one, so for the
+plugins anybody reaches for a mix knob for, a compressor, a saturator, an EQ,
+the two are strongly correlated and that term sits near its maximum: linear is
+then exactly unity at every position, and an equal power law would lift the
+middle of the travel by 3.0103 dB. For a fully decorrelated wet, a reverb or a
+pitch shifter, the two swap: equal power is flat and linear dips by the same
+3.0103 dB. Both failures are real and they do not present alike. A +3 dB lift
+on an EQ reads as "the mix knob sounds better", which is the present, plausible
+and wrong failure this project keeps meeting; a reverb that got quieter is a
+reverb that got quieter, and the user turns it up. Linear is also what every
+readable implementation does and what Ableton's own default is.
+
+**The dry leg is delayed by the plugin's reported latency, inside the slot.**
+This is the part that cannot announce itself. Summing `x[n]` with `x[n-N]` at
+equal gain nulls completely at `(2k+1) * fs / (2N)`, so a plugin reporting 64
+samples at 48 kHz puts the first null at 375 Hz and a notch every 750 Hz above
+it, and a linear phase EQ reporting 4096 samples puts two thousand notches
+below 20 kHz. The symptom is "the mix knob sounds thin on this plugin and fine
+on that one", which is unattributable from the outside. It is also the only
+option this engine can represent: `LatencyGraph::Insert::fxLatency` is one
+integer, "the sum of its unbypassed effects", and an uncompensated slot has two
+arrival times on one output, which that graph has no way to say. Compensating
+inside the slot leaves `fxLatency` exactly as it is, needs no change to
+`LatencyGraph.h`, which is held anyway, and means the bounce gets it for free
+because `renderOffline` calls the same function.
+
+### The research, and what it found
+
+**Who has one.** REAPER has it on every hosted plugin: the User Guide 7.26's
+section is headed "FX Wet/Dry mix and FX bypass" (p. 113) and says "The default
+is 100% wet", and the REAPER Effects Guide (p. 6) adds "at 0%, only the dry
+signal is heard: this creates the same sound as setting the plug-in to bypass"
+and "At 50%, the wet and dry signals are mixed together in equal proportions".
+It is one control, not two. Image-Line document an "Effect mix level" per mixer
+effect slot, with the note "Normally leave this at 100% and control the Wet/Dry
+mix from within the plugin". Bitwig and Ableton have a Mix or Dry/Wet on their
+own devices but do not give one to hosted plugins, and Bitwig's manual states
+no default and no range. Cubase, Logic, Pro Tools and Studio One have none: the
+first three list every control the host puts around a plugin and a mix is not
+among them, and PreSonus document the Splitter inside an FX Chain as the route
+to parallel processing instead. Ardour and Mixbus have none either, and that
+one is provable rather than inferred: "wet" does not appear anywhere in
+`libs/ardour` or `gtk2_ardour`.
+
+**The law.** Ableton is the only manufacturer who documents one at all, and
+only for Delay and Echo, as a context menu option: "Dry/Wet - Equal-Loudness
+switches between linear and equal-loudness behavior for the output". Because it
+is opt in, linear is Live's default. Cycling '74's reference for the same DSP
+names the two modes `0 = 'Linear'` and `1 = 'Equal-loudness'`. Of the readable
+implementations, Carla is linear
+(`CarlaPluginVST3.cpp:3261`, `out * dryWet + in * (1 - dryWet)`), LMMS is linear
+(`Effect.h:101-109`, `VstEffect.cpp:94-100`), Tracktion Engine uses two
+independent gains defaulting to wet 1.0 and dry 0.0, and JUCE's
+`dsp::DryWetMixer` enumerates seven rules and defaults to `linear`
+(`juce_DryWetMixer.h:131`), with a 50 ms smoothing ramp
+(`juce_DryWetMixer.h:134`).
+
+**The dry leg.** No manufacturer documents whether it is delay compensated.
+That is stated plainly rather than papered over: the REAPER User Guide's PDC
+section (6.15, pp. 116-117), Ableton's Delay Compensation FAQ, Bitwig's device
+chapters, the Studio One manual and FL Studio's mixer pages all describe PDC as
+aligning tracks with each other and say nothing about the dry side of a mix
+control. The only REAPER evidence either way is a feature request thread whose
+title ends "(DONE)" and a v5.16 changelog line, "JSFX: fix PDC glitches on
+playback start/latency changes/wet-dry change", which only makes sense if the
+mix is wired into the PDC machinery. The thread body could not be read: the
+Cockos forum is behind a browser check.
+
+What is established is what the readable implementations do, and they divide
+cleanly:
+
+- JUCE's `dsp::DryWetMixer` exists for this case and says so: "where the wet
+  signal may have additional latency". It carries `setWetLatency` and delays the
+  dry through a delay line (`juce_DryWetMixer.cpp:74-77`).
+- Tracktion Engine inserts a `LatencyNode` on the dry branch sized to the
+  difference and reports the blend's own latency as the maximum of the two
+  (`tracktion_RackReturnNode.cpp:44`, `55-75`).
+- Ardour has no mix control but delays its un-processed thru path around a
+  plugin by `plugin_latency()`, so the principle is settled practice there too
+  (`plugin_insert.cc:899-914`, `1078-1086`), and it zeroes that latency and
+  flushes the buffers when the insert is inactive.
+- Carla does not compensate: its dry is `inBuffer[c][k+timeOffset]`, the current
+  block, while the plugin's latency is tracked separately and never applied.
+- LMMS does not compensate and has no PDC at all.
+
+Two traps in JUCE's class, noted so they are not copied. A default constructed
+`DryWetMixer` has a maximum wet latency of zero, so `setWetLatency` on it is
+silently a no-op. And its dry delay line is a Thiran allpass, which is a
+fractional delay: a plugin's reported latency is a whole number of samples, so
+an integer tap is exact and the allpass only adds a settling transient every
+time the figure changes. This one uses `LatencyDelay.h`, which is integer and
+already tested.
+
+**Marked as this project's own decisions, because nothing establishes them.**
+That the dry leg is compensated at all. The law, beyond Ableton's default. That
+a mix of zero does not stop the plugin being called, which is chosen so that a
+reverb tail or a compressor's envelope does not jump when the mix comes back,
+and so that the slot's latency never depends on its mix value. That the control
+is smoothed, and over how long. What happens at a channel count mismatch. And
+that the mix travels with the plugin when `FxMove` relocates a slot, which
+follows from `CLAUDE.md`'s four things rule rather than from anybody else's
+practice.
+
+### What the audit found
+
+Eleven findings, one of them a behaviour bug and two of them comments whose
+reasoning was measurably false, one in the exculpatory direction. Every one is
+fixed in the branch. The three worth keeping here:
+
+**`setFx` cleared the bypass and not the blend.** `applyFxMove` carries the
+blend with the plugin and says twice that it belongs to the effect and not to
+the slot. `setFx` is the other place an effect leaves a slot and it did
+neither: removing a saturator blended to a fifth and loading an equaliser into
+the same slot ran the equaliser at a fifth from its first block, with the
+control having read 100 per cent for as long as the slot was empty. The reset
+in `ProjectIO` covered the same leak between projects and could not cover it
+inside one session. The ramp was left behind too.
+
+**The reason given for sizing the dry line to the plugin's own figure named the
+wrong configuration.** It said a mixer whose inserts all report the same
+latency leaves `graph.widest` at zero. The audit measured it: every
+`insertDelay` is indeed zero there, and `widest` is 4096, because it is the
+greater of `masterIn` and the slowest instrument and `masterIn` is the largest
+`outLat` over the inserts. The configuration where `widest` really is zero with
+a latent plugin loaded is a plugin on **insert 0**, since the forward pass
+starts at insert 1 and `outLat[0]` is never written. The decision was right and
+its stated reason was wrong, which is the dangerous combination: the next
+person checks the claim, finds 4096, and reverts to `widest`, which breaks the
+master bus compressor the control was written for.
+
+**The claim that this change joined a cost already paid was not true.** The
+header said every compensated path in the mixer is already cleared by a graph
+recompute, so a slot blend joining them costs nothing new. In the master bus
+case every align in the mixer sits at a delay of zero, where
+`LatencyDelay::process` returns at once and flushing is inaudible, and the new
+line does not. So a mastering limiter reporting 4096 samples in a master slot
+at half blend drops the whole mix to half level for 85 ms when somebody clicks
+a bypass on another strip, on an action that was silent before. The class of
+problem is older than this change, which is the open question recorded above;
+the sentence excusing this change was the part that was wrong.
+
+Three things the audit cleared that are worth not re-checking. `LatencyDelay`
+is safe with a block wider than the ring it was prepared for, measured rather
+than reasoned, because the read position runs ahead of the write position in
+ring order, so correctness needs only `size > delay`: the `maxBlockSamples`
+term in `prepare` is headroom and not a requirement, and that holds for every
+align in the mixer and not only this one. Undo is consistent: `Project::capture`
+carries no mixer state at all, so the blend sitting outside it is the same
+answer the width, the VCA and the bypass already have. And the locate path
+deliberately not flushing the dry line is correct rather than an omission,
+because a hosted plugin's own pipeline is not flushed either and flushing one
+side of a blend would put a dip on the front of every locate. That now says so
+in the code.
+
+Also found and fixed: a blend on a missing plugin was written on save from a
+control the loader never set, so a 30 per cent blend opened on a machine
+without the plugin and saved again was gone. The bypass beside it has the same
+fault and is left alone deliberately, as a change to shipped behaviour rather
+than a gap in what is being added, and is recorded below.
+
+### Mutation testing
+
+Sixteen breakages of `SlotMix.h`, compiled with the sanitizers exactly as
+`Tests/run.sh` has them, because a harness weaker than the real run reports
+gaps that are not there. Twelve by the audit against the first version of the
+test, four of which survived, and sixteen against the strengthened one, all
+caught. The four that got through are each worth knowing, because each is a
+gap of a different kind:
+
+- **The ramp advanced once per channel instead of once per sample pair**, which
+  is the exact fault `GainRamp.h` records as found by mutation testing the
+  engine: the left channel takes the first half of every move and the right the
+  second, which is a pan on every gain change. It survived because every check
+  that moved the ramp ran one channel and every check that ran two held the
+  ramp still. There is a two channel moving blend now.
+- **The blend ignoring the ramp entirely.** It survived the check that the same
+  move gives the same samples at 32 and at 2048, because a blend that jumps to
+  its target gives identical output at both. The check now reads the first
+  sample of a move through the blend, where barely moved and jumped are a full
+  scale apart.
+- **The blend taking a hundred times as long.** The duration check derived its
+  sample count from the figure it was checking, so it passed for any value at
+  any rate. It is pinned to 240 samples at 48 kHz now, written out so a change
+  to the figure fails and is read.
+- **The blend not clamping its own target.** The nonsense figure went in
+  through a helper that clamps on the way in, so the clamp was never handed
+  anything to clamp. It is asked of the blend directly now, which is a guard
+  behind a guard and is tested because the way a guard behind a guard
+  disappears is somebody establishing that nothing exercises it.
+
+One more gap the strengthening found on its own: the ceiling on the dry line is
+a figure only the engine uses, so a reduction of it to eight samples survived.
+What is pinned now is the two things the constant promises rather than its
+effect, at both ends: above any real lookahead, and far enough below the top of
+an int that sizing a line cannot overflow.
 
 ## 2026-12-22: finishing the width, and four sentences in it that were not true
 
