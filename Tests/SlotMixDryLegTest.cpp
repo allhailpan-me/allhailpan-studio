@@ -178,6 +178,15 @@ static void checkTheGate()
     // Randomised over the whole travel, because the awkward positions are the
     // ones nobody would write down: a dry proportion a hair above nothing, and
     // a ramp a hair away from home.
+    //
+    // A THIRD OF THE TRIALS PUT THE RAMP EXACTLY AT THE DEFAULT, and that is
+    // not decoration. Drawn from a continuous distribution the ramp is never
+    // once at the position the gate is about, so every trial answered "not the
+    // identity" for the ramp's sake alone and the control's half of the test
+    // was never reached. A mutation found it: replacing the control's equality
+    // with a tolerance of 1.0e-9 survived 20000 trials, because the only
+    // combination that distinguishes the two is a control a hair above nothing
+    // with the ramp at home, and that combination had probability zero.
     std::mt19937 rng (0x51070D);
     std::uniform_real_distribution<double> anywhere (0.0, 1.0);
     std::uniform_real_distribution<double> tiny (1.0e-12, 1.0e-6);
@@ -187,7 +196,9 @@ static void checkTheGate()
     for (int trial = 0; trial < 20000; ++trial)
     {
         const double dry   = trial % 4 == 0 ? tiny (rng) : anywhere (rng);
-        const double where = trial % 3 == 0 ? tiny (rng) : anywhere (rng);
+        const double where = trial % 3 == 0 ? (double) SlotMix::noDry
+                           : trial % 5 == 0 ? tiny (rng)
+                                            : anywhere (rng);
 
         const bool identity = SlotMix::blendIsIdentity (dry, latchedAt (where));
         const bool should   = SlotMix::clampDry (dry) == (double) SlotMix::noDry
@@ -356,6 +367,22 @@ static void checkTheTwoGatesCannotComeApart()
     check (SlotMix::canSkipDryTap ((double) SlotMix::noDry, settled, 0),
            "a slot with no latency at the default does neither");
 
+    // THE BOUNDARY, which is where the copy stops being skippable: a delay of
+    // zero is the only figure at which the line is holding nothing. One sample
+    // of delay is one sample of state, and a tap skipped there drops it, so the
+    // first block after the control moves blends a sample from whenever the tap
+    // last ran. Asserted across the figure rather than at one value above it,
+    // because an off by one here is the whole of the mistake.
+    int skippedWhileHolding = 0;
+
+    for (const int delaySamples : { 1, 2, 3, 63, 64, 65, 97, 512, 4096, SlotMix::maxDryDelay })
+        if (SlotMix::canSkipDryTap ((double) SlotMix::noDry, settled, delaySamples))
+            ++skippedWhileHolding;
+
+    check (skippedWhileHolding == 0,
+           "no positive delay lets the copy be skipped: "
+           + std::to_string (skippedWhileHolding) + " did");
+
     std::printf ("  ok\n");
 }
 
@@ -428,6 +455,50 @@ static void checkTheLineRefillsAtOneSamplePerSample()
 
     check (wrong == 0, "a flushed line is silent for exactly its delay and then exact: "
                        + std::to_string (wrong) + " samples wrong");
+
+    // AND A DELAY OF ZERO IS A WIRE, which is the case the dry leg is in on
+    // every plugin that reports no latency, so it is the ordinary one rather
+    // than the edge. It is reached through the early return in process, and
+    // without that return a delay of zero reads the position it is about to
+    // write: the sample that comes out is whatever was in the ring one whole
+    // ring ago, so a blended slot on an ordinary plugin would be mixing in
+    // audio from a second earlier. Nothing about that is a small error, and
+    // the check for it is one line.
+    {
+        LatencyDelay wire;
+        wire.prepare (2, 0, 256);
+        wire.setDelay (0);
+
+        check (wire.getDelay() == 0, "a line asked for no delay has none");
+
+        juce::AudioBuffer<float> buffer;
+        buffer.setSize (2, 256, false, true, true);
+
+        int notAWire = 0;
+
+        for (int block = 0; block < 8; ++block)
+        {
+            for (int c = 0; c < 2; ++c)
+            {
+                auto* data = buffer.getWritePointer (c);
+                for (int i = 0; i < 256; ++i)
+                    data[i] = (float) (block * 256 + i + 1) + (float) c * 0.5f;
+            }
+
+            wire.process (buffer, 2, 256);
+
+            for (int c = 0; c < 2; ++c)
+            {
+                const auto* data = buffer.getReadPointer (c);
+                for (int i = 0; i < 256; ++i)
+                    if (data[i] != (float) (block * 256 + i + 1) + (float) c * 0.5f)
+                        ++notAWire;
+            }
+        }
+
+        check (notAWire == 0, "a delay of zero gives back exactly what it was given: "
+                              + std::to_string (notAWire) + " samples changed");
+    }
 
     std::printf ("  ok\n");
 }
