@@ -7,6 +7,37 @@ Newest first.
 
 ---
 
+## 2026-12-23: the slot mix as the engine applies it, which nothing compiles
+
+### What is being looked at
+
+`Source/AudioEngine.cpp` and `Source/ProjectIO.cpp` as #126 left them, which is
+the per slot mix control merged this morning. Not `Source/SlotMix.h`: that
+header arrived with 980 lines of test and sixteen mutations, all caught, and
+re-auditing it would be repeating a night that has already happened.
+
+### Why this target
+
+The brief's third heading. #126 is the newest work in the tree and the only
+merged change no night has read. The first heading is still exhausted, for the
+ninth time: `Fx/Unit.h` remains the only JUCE free header in `Source` with no
+test and nothing in the tree includes it.
+
+What chose it over the other merged work is the same gap the 2026-12-22 entry
+found in the stereo width: the proven part and the shipped part are not the
+same part. `SlotMix.h` is arithmetic and is tested. The 193 lines #126 added to
+`AudioEngine.cpp`, the 84 it added to `ProjectIO.cpp` and the 77 in
+`MixerComponent.h` need JUCE, compile nowhere here, and decide whether any of
+that arithmetic reaches a listener correctly. `Research/slot-mix-mutations.sh`
+says so in its own words.
+
+### Status
+
+In progress. This note is committed before the work so that a run cut off part
+way leaves a record of what it was looking at.
+
+---
+
 ## 2026-12-22: the slew limiter every gain in this mixer is applied through
 
 ### What is being looked at
