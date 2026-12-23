@@ -1091,6 +1091,145 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-23: a mix control on every effect slot, and the dry leg nobody documents
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **A wet/dry mix on every insert effect slot** | **Chosen.** Missing here, present in REAPER and FL Studio on every hosted plugin, and the one way to get parallel compression or a blended saturator out of a third party plugin that has no mix control of its own. Free on files: `AudioEngine.{h,cpp}`, `MixerComponent.h`, `ProjectIO.cpp` and a new header, and not one of those is held by an open pull request. |
+| A compressor | **Rejected on the lane rule for the fourth night, and still the biggest single gap in the studio.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66, and `Fx/Unit.h` says the wrapper it describes, `Fx/Plugin.h`, does not exist yet, so the directory is mid-construction by hand exactly as the lane says. Tonight's choice is the next best thing for the same need: a slot mix is what makes somebody else's compressor usable in parallel. |
+| Automating a send level, a mute or the new width | **Rejected on the file hold, and worth keeping listed as the next automation job.** Volume, pan and effect parameters are automatable and nothing else is, which is weak against every reference: a reverb throw is the classic automation move. `AutomationCurve.h` is free, but a new `AutoTargetKind` has to be named in `Project.h`'s target description and in `PlaylistComponent.cpp`'s target menu, and #77 and #79 hold the first, #77 the second. Both switches are exhaustive, so it cannot even be done half way. |
+| A per send panner | **Rejected for tonight, not on merit.** `SendTap.h` already names it and names its established default (Ardour ships `link-send-and-route-panner` true), and every file it needs is free. It loses to the slot mix on how often it is reached: two sends, both post fader and so already carrying the strip's pan. |
+| A tempo map | **Rejected on the file hold, and it is the largest structural gap left after the effects suite.** The project has one tempo (`defaultBpm`), and `MidiFileIO` already has a `hasTempoChanges` flag whose only use is to warn that an imported file's tempo changes were dropped, which is the studio admitting the gap in its own words. Needs new state in `Project.h`, a lane in `PlaylistComponent.cpp` and a ruler in `MainComponent.cpp`: all three held. |
+| Copying an effect rather than moving it | **Rejected again, and the 12-12 reason still holds exactly.** Creating a second instance from a plugin description happens only in `MainComponent.cpp`, at the three `createPluginInstance` call sites, and that file is held by #77. |
+| Host level plugin presets, saved as `.vstpreset` | **Listed rather than rejected, and free on files.** `PluginWindow.h` and `PluginManager.{h,cpp}` are clear and there is no host level preset mechanism at all, so a setting dialled into a hosted plugin cannot leave the project it is in. The format is published by Steinberg, which is the kind of specification this project likes. It loses tonight because most plugins carry their own preset browser, so the gap is narrower than it looks. |
+| Relative sample paths, "collect and save", browser auditioning, a correlation meter, per step velocity, a count in, stem export | **Not gaps.** Every one of them was checked in the code before being believed, and every one is already there. Recorded because `CLAUDE.md`'s rule keeps earning its place: check the code before trusting an absence, not just before trusting a deferral. |
+
+### What is being built
+
+A Mix control on each of the eight effect slots of each of the sixteen
+inserts. 100 per cent is the whole of the processed signal, which is what every
+slot does today, so no saved project moves and nothing changes until the
+control is touched.
+
+The research is in full below. The two decisions that carry it:
+
+**The blend is linear**, `wet * m + dry * (1 - m)`, and the argument is
+arithmetic rather than taste. Blending `a*x + b*y` gives a mean square of
+`a^2<x^2> + b^2<y^2> + 2ab<xy>`, and the cross term decides which law is right.
+On an insert slot the wet signal is a processed copy of the dry one, so for the
+plugins anybody reaches for a mix knob for, a compressor, a saturator, an EQ,
+the two are strongly correlated and that term sits near its maximum: linear is
+then exactly unity at every position, and an equal power law would lift the
+middle of the travel by 3.0103 dB. For a fully decorrelated wet, a reverb or a
+pitch shifter, the two swap: equal power is flat and linear dips by the same
+3.0103 dB. Both failures are real and they do not present alike. A +3 dB lift
+on an EQ reads as "the mix knob sounds better", which is the present, plausible
+and wrong failure this project keeps meeting; a reverb that got quieter is a
+reverb that got quieter, and the user turns it up. Linear is also what every
+readable implementation does and what Ableton's own default is.
+
+**The dry leg is delayed by the plugin's reported latency, inside the slot.**
+This is the part that cannot announce itself. Summing `x[n]` with `x[n-N]` at
+equal gain nulls completely at `(2k+1) * fs / (2N)`, so a plugin reporting 64
+samples at 48 kHz puts the first null at 375 Hz and a notch every 750 Hz above
+it, and a linear phase EQ reporting 4096 samples puts two thousand notches
+below 20 kHz. The symptom is "the mix knob sounds thin on this plugin and fine
+on that one", which is unattributable from the outside. It is also the only
+option this engine can represent: `LatencyGraph::Insert::fxLatency` is one
+integer, "the sum of its unbypassed effects", and an uncompensated slot has two
+arrival times on one output, which that graph has no way to say. Compensating
+inside the slot leaves `fxLatency` exactly as it is, needs no change to
+`LatencyGraph.h`, which is held anyway, and means the bounce gets it for free
+because `renderOffline` calls the same function.
+
+### The research, and what it found
+
+**Who has one.** REAPER has it on every hosted plugin: the User Guide 7.26's
+section is headed "FX Wet/Dry mix and FX bypass" (p. 113) and says "The default
+is 100% wet", and the REAPER Effects Guide (p. 6) adds "at 0%, only the dry
+signal is heard: this creates the same sound as setting the plug-in to bypass"
+and "At 50%, the wet and dry signals are mixed together in equal proportions".
+It is one control, not two. Image-Line document an "Effect mix level" per mixer
+effect slot, with the note "Normally leave this at 100% and control the Wet/Dry
+mix from within the plugin". Bitwig and Ableton have a Mix or Dry/Wet on their
+own devices but do not give one to hosted plugins, and Bitwig's manual states
+no default and no range. Cubase, Logic, Pro Tools and Studio One have none: the
+first three list every control the host puts around a plugin and a mix is not
+among them, and PreSonus document the Splitter inside an FX Chain as the route
+to parallel processing instead. Ardour and Mixbus have none either, and that
+one is provable rather than inferred: "wet" does not appear anywhere in
+`libs/ardour` or `gtk2_ardour`.
+
+**The law.** Ableton is the only manufacturer who documents one at all, and
+only for Delay and Echo, as a context menu option: "Dry/Wet - Equal-Loudness
+switches between linear and equal-loudness behavior for the output". Because it
+is opt in, linear is Live's default. Cycling '74's reference for the same DSP
+names the two modes `0 = 'Linear'` and `1 = 'Equal-loudness'`. Of the readable
+implementations, Carla is linear
+(`CarlaPluginVST3.cpp:3261`, `out * dryWet + in * (1 - dryWet)`), LMMS is linear
+(`Effect.h:101-109`, `VstEffect.cpp:94-100`), Tracktion Engine uses two
+independent gains defaulting to wet 1.0 and dry 0.0, and JUCE's
+`dsp::DryWetMixer` enumerates seven rules and defaults to `linear`
+(`juce_DryWetMixer.h:131`), with a 50 ms smoothing ramp
+(`juce_DryWetMixer.h:134`).
+
+**The dry leg.** No manufacturer documents whether it is delay compensated.
+That is stated plainly rather than papered over: the REAPER User Guide's PDC
+section (6.15, pp. 116-117), Ableton's Delay Compensation FAQ, Bitwig's device
+chapters, the Studio One manual and FL Studio's mixer pages all describe PDC as
+aligning tracks with each other and say nothing about the dry side of a mix
+control. The only REAPER evidence either way is a feature request thread whose
+title ends "(DONE)" and a v5.16 changelog line, "JSFX: fix PDC glitches on
+playback start/latency changes/wet-dry change", which only makes sense if the
+mix is wired into the PDC machinery. The thread body could not be read: the
+Cockos forum is behind a browser check.
+
+What is established is what the readable implementations do, and they divide
+cleanly:
+
+- JUCE's `dsp::DryWetMixer` exists for this case and says so: "where the wet
+  signal may have additional latency". It carries `setWetLatency` and delays the
+  dry through a delay line (`juce_DryWetMixer.cpp:74-77`).
+- Tracktion Engine inserts a `LatencyNode` on the dry branch sized to the
+  difference and reports the blend's own latency as the maximum of the two
+  (`tracktion_RackReturnNode.cpp:44`, `55-75`).
+- Ardour has no mix control but delays its un-processed thru path around a
+  plugin by `plugin_latency()`, so the principle is settled practice there too
+  (`plugin_insert.cc:899-914`, `1078-1086`), and it zeroes that latency and
+  flushes the buffers when the insert is inactive.
+- Carla does not compensate: its dry is `inBuffer[c][k+timeOffset]`, the current
+  block, while the plugin's latency is tracked separately and never applied.
+- LMMS does not compensate and has no PDC at all.
+
+Two traps in JUCE's class, noted so they are not copied. A default constructed
+`DryWetMixer` has a maximum wet latency of zero, so `setWetLatency` on it is
+silently a no-op. And its dry delay line is a Thiran allpass, which is a
+fractional delay: a plugin's reported latency is a whole number of samples, so
+an integer tap is exact and the allpass only adds a settling transient every
+time the figure changes. This one uses `LatencyDelay.h`, which is integer and
+already tested.
+
+**Marked as this project's own decisions, because nothing establishes them.**
+That the dry leg is compensated at all. The law, beyond Ableton's default. That
+a mix of zero does not stop the plugin being called, which is chosen so that a
+reverb tail or a compressor's envelope does not jump when the mix comes back,
+and so that the slot's latency never depends on its mix value. That the control
+is smoothed, and over how long. What happens at a channel count mismatch. And
+that the mix travels with the plugin when `FxMove` relocates a slot, which
+follows from `CLAUDE.md`'s four things rule rather than from anybody else's
+practice.
+
+### What is left to do
+
+- [ ] `Source/SlotMix.h`, no JUCE: the law, the gains, the dry tap and the skip rule
+- [ ] `Tests/SlotMixTest.cpp`
+- [ ] The engine: the per slot control, the dry delay allocated on the message thread, the blend in `processInsert`
+- [ ] `ProjectIO`: saved, loaded, reset, and moved with the plugin by `FxMove`
+- [ ] The control in the mixer's effect rack
+- [ ] Mutation testing, then the `auditor`
+
 ## 2026-12-22: finishing the width, and four sentences in it that were not true
 
 The night of 12-20 was cut off after the header, the engine, the file and the
