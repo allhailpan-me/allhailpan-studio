@@ -32,6 +32,21 @@ true:
 - No `v0.15.0` tag and no `v0.15.0` release exist, checked with
   `git ls-remote --tags origin` and the releases list.
 
+**Updated on 2026-12-23: the tree has moved and the body has changed.** A
+fourth user visible change has merged since, the per slot mix (#126), and
+`RELEASE_NOTES.md` now carries it at the top of the "Since v0.14.0" section
+ahead of the width. So a dispatch of `v0.15.0` from `main` today publishes four
+features rather than the three the decision below enumerates, and the body to
+compare against is the `RELEASE_NOTES.md` at `main`'s head rather than at the
+commit named above. Everything else in the decision stands and no dispatch was
+attempted today: a step that cannot be quietly undone, already refused once, is
+not something to go back to from a session the refusal was not lifted for.
+
+Also worth carrying forward for whoever does dispatch it: the mix is the third
+setting in a row, after the VCA masters and the width, that an older build
+drops silently rather than refuses, which is what the file version bumps are
+for. The notes say so for all three.
+
 **So the condition for whoever picks this up is: dispatch it, then verify what
 came out.** The verification is not optional and none of it is done here,
 because there is nothing yet to verify. Count the three archives, fetch each
