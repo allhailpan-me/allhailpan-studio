@@ -78,6 +78,57 @@ public:
                 if (onEdited) onEdited();
             };
             addAndMakeVisible (power);
+
+            // THE MIX, which is how much of this slot's unprocessed signal is
+            // blended back into it: the whole of the processed signal at 100,
+            // and, in REAPER's words for the same control, "the same sound as
+            // setting the plug-in to bypass" at 0. It is what parallel
+            // compression is set up with, and the only way to dial back a
+            // plugin that has no mix control of its own.
+            //
+            // In per cent with a step of exactly one, printed by JUCE's own
+            // printer through a suffix, which is what the width beside it does
+            // and for the reason stated there: an integer per cent with a
+            // suffix is one printer and there is no second place that prints
+            // it. The figure shown is the mix, and what is stored is the dry
+            // proportion, with SlotMix.h owning the one conversion between
+            // them.
+            auto* mix = mixes.add (new juce::Slider());
+            mix->setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            mix->setTextBoxStyle (juce::Slider::TextBoxRight, false, 36, readoutH);
+            styleReadout (*mix);
+            mix->setRange (0.0, 100.0, 1.0);
+            mix->setTextValueSuffix (" %");
+            mix->setWantsKeyboardFocus (false);
+            mix->setMouseClickGrabsKeyboardFocus (false);
+            mix->setColour (juce::Slider::rotarySliderFillColourId, Ahp::bone);
+            mix->setColour (juce::Slider::rotarySliderOutlineColourId, Ahp::panel3);
+            mix->setTooltip ("How much of this effect is heard against the signal that went into "
+                             "it. 100 % is the effect alone, which is what every slot does until "
+                             "this is touched; lower blends the untreated signal back in, which "
+                             "is how parallel compression and a blended saturator are set up. "
+                             "The untreated side is delayed to match whatever the plugin reports, "
+                             "so blending cannot thin the sound out.");
+
+            // Back to the whole of the processed signal on a double click,
+            // which is the position the slot costs nothing at all: the dry leg
+            // is skipped on a plugin that reports no latency and the blend is
+            // exactly a multiply by one. Same gesture as the width's return to
+            // unity and the fader's to the position of unity gain.
+            mix->setDoubleClickReturnValue (true, 100.0 * SlotMix::mixFromDry ((double) SlotMix::noDry));
+
+            mix->onValueChange = [this, k]
+            {
+                // Through the engine rather than the atomic, so one function
+                // owns the clamp and a figure that is not a number cannot
+                // reach the audio thread as a gain. The conversion from the
+                // mix shown to the dry proportion stored is SlotMix's, in the
+                // one place that knows about it.
+                engine.setFxDry (selected, k,
+                                 (float) SlotMix::dryFromMix (mixes[k]->getValue() / 100.0));
+                if (onEdited) onEdited();
+            };
+            addAndMakeVisible (mix);
         }
 
         sendsTitle.setText ("sends", juce::dontSendNotification);
@@ -266,7 +317,21 @@ public:
         {
             auto* row   = slots[k];
             auto* power = powers[k];
+            auto* mix   = mixes[k];
             const bool bypassed = ctl.bypass[(size_t) k].load();
+
+            // Read back from the engine rather than remembered here, so that
+            // loading a project, moving an effect to another slot and undoing
+            // any of it all land on the figure the audio thread is using.
+            // dontSendNotification, or setting it would write it straight back
+            // and mark the project edited for nothing.
+            mix->setValue (100.0 * SlotMix::mixFromDry ((double) ctl.fxDry[(size_t) k].load()),
+                           juce::dontSendNotification);
+
+            // Shown only where there is something to blend. On an empty slot
+            // there is no signal path to put a figure on, and a control that
+            // did nothing would read as one that was broken.
+            mix->setVisible (engine.getFx (selected, k) != nullptr);
 
             if (auto* plugin = engine.getFx (selected, k))
             {
@@ -495,6 +560,17 @@ public:
             auto row = rack.removeFromTop (30);
             powers[k]->setBounds (row.removeFromRight (34).reduced (1, 2));
             row.removeFromRight (4);
+
+            // The mix takes 62 of the row: 26 of knob and 36 of figure. The
+            // rack is 240 to 320 wide and loses 24 to its own inset, so the
+            // narrowest row is 216, which leaves 112 for the effect's name
+            // after the bypass button and the two gaps. That is the same trade
+            // the send row's note below sets out and it is made for the same
+            // reason: a name is already elided at this width, while a figure
+            // that can be read and typed is exact at any width.
+            mixes[k]->setBounds (row.removeFromRight (62));
+            row.removeFromRight (4);
+
             slots[k]->setBounds (row);
             rack.removeFromTop (5);
         }
@@ -3336,6 +3412,7 @@ private:
 
     juce::OwnedArray<SlotButton> slots;
     juce::OwnedArray<juce::TextButton> powers;
+    juce::OwnedArray<juce::Slider> mixes;
     juce::OwnedArray<juce::ComboBox>   sendDest;
     juce::OwnedArray<SendLevelSlider>  sendAmount;
     juce::OwnedArray<juce::TextButton> sendTap;

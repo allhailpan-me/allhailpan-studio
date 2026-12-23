@@ -210,6 +210,33 @@ under the v0.14.0 heading already, and the three platform builds are green on
 each. It is in tonight's summary to the owner as something he can simply say
 yes to.
 
+## Open question: a graph recompute clears every delay line in the mixer, and now the slot blends too
+
+`LatencyDelay::prepare` resets its ring on every call and `AudioEngine::updateLatency`
+calls it on every align it owns, so any recompute of the compensation graph,
+which a bypass, a send change, an arm or a monitoring override all cause,
+clears every compensated path in the mixer. Each of those paths then restarts
+from silence over its own delay, which on a strip lined up behind a 4096 sample
+lookahead plugin is 85 ms at 48 kHz.
+
+This predates the slot mix by a long way and is not that change's doing. It is
+recorded now because the slot mix joined the same list: a slot blended at a
+third behind a latent plugin has its unprocessed leg cleared by somebody
+clicking a bypass on another strip.
+
+Worth saying what is and is not known. The clearing is deliberate where the
+delay itself moved, which is what `setDelay`'s own comment is about: replaying
+samples from the wrong offset would be worse. What is not deliberate is the
+clearing where nothing about that path moved at all, which is the common case,
+because `prepare` resets unconditionally and is called unconditionally.
+
+The fix is not a line in one place. A guard on `prepare` would have to know
+whether the ring is already wide enough for both the delay and the current
+block, and `LatencyDelay` exposes neither, so it is a change to that header and
+a test over the device sizes as well as the delays. It belongs to every align
+at once rather than to the newest one, which is why it is written down here
+instead of being done tonight.
+
 ## Open question: a hand typed `nan` in a project file silences a strip, and the width is the only attribute guarded against it
 
 Found on 2026-12-22 while verifying the width before merging it, and it is the

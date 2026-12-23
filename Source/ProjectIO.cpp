@@ -252,7 +252,29 @@ namespace
     // and the polarity this control applies to insert 0: a width on a master
     // is not placing a source, it is narrowing a summed image. See
     // AudioEngine::setInsertWidth.
-    constexpr int formatVersion = 17;
+    // 18 adds a mix per effect slot: how much of the slot's unprocessed signal
+    // is blended back into it, which is how parallel compression and a blended
+    // saturator are set up. SlotMix.h has the law and the sources.
+    //
+    // Saved as the dry proportion, the same figure the engine holds, and no
+    // attribute means none of it, which is the whole of the processed signal.
+    // That is what every version up to 17 did to every slot because there was
+    // no control, so an older project opens and mixes identically, exactly and
+    // not nearly: no dry at all is a multiply by one on the wet and by nothing
+    // on the dry.
+    //
+    // What an older build does with it is the 16 and 17 case rather than the
+    // 14 and 15 one. It drops the attribute, so a compressor somebody had
+    // blended in at a third comes back at the whole of its output, which on a
+    // parallel compression setup is the difference between a vocal sitting up
+    // and a vocal squashed flat. That is audible and it is not a preference,
+    // so the bump is what stops the previous release opening the file and
+    // sounding plausible.
+    //
+    // Written for every insert including the master, like the width and unlike
+    // the trim, because the master has effect slots of its own and a blend on a
+    // bus compressor is the most ordinary use of this control there is.
+    constexpr int formatVersion = 18;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -690,6 +712,15 @@ void ProjectIO::resetEngine (AudioEngine& engine)
         }
         for (auto& b : ctl.bypass)
             b.store (false);
+
+        // And every slot's blend. CLAUDE.md names the missing reset as the one
+        // of the four that survives testing and then leaks between projects,
+        // and this is the shape of it again: a slot blended back to a third in
+        // one session, left on a strip whose plugin has gone, and inherited by
+        // the next project the moment somebody loads an effect into that slot,
+        // which would then be a third of itself for no visible reason.
+        for (auto& d : ctl.fxDry)
+            d.store (SlotMix::noDry);
     }
 
     // AND WHAT THE METER IS SHOWING, which is not the same thing as where it
@@ -1042,6 +1073,14 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
             auto* slot = e->createNewChildElement ("FX");
             slot->setAttribute ("slot", k);
             slot->setAttribute ("bypass", ctl.bypass[(size_t) k].load());
+
+            // Written only when there is any, so a project full of ordinary
+            // slots carries no attribute at all and reads the same as one
+            // written before this existed. The figure is the dry proportion,
+            // which is what the engine stores and what SlotMix.h explains.
+            if (ctl.fxDry[(size_t) k].load() > SlotMix::noDry)
+                slot->setAttribute ("dry", (double) ctl.fxDry[(size_t) k].load());
+
             writePlugin (*slot, plugin, missing);
         }
     }
@@ -1581,6 +1620,17 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                 {
                     engine.setFx (i, k, std::move (plugin));
                     engine.setFxBypass (i, k, fx->getBoolAttribute ("bypass"));
+
+                    // Absent means none of it, which is the whole of the
+                    // processed signal and is what every version up to 17 did.
+                    // Read through numericAttribute rather than
+                    // getDoubleAttribute because zero is a meaningful setting
+                    // here and "present but not a number" has to mean the same
+                    // as absent: see its own note. setFxDry clamps whatever
+                    // comes out, so a figure typed into the file by hand
+                    // cannot reach the audio thread as a gain.
+                    engine.setFxDry (i, k, (float) numericAttribute (*fx, "dry",
+                                                                    (double) SlotMix::noDry));
                 }
                 else
                 {

@@ -148,6 +148,28 @@
     principle holds there too. Carla and LMMS do not compensate, and their per
     plugin mix combs on a latent plugin as described above.
 
+    WHAT A LATENCY CHANGE DOES TO IT
+
+    A plugin that changes its own reported latency, which a limiter switching
+    on its lookahead does, moves this delay with everything else, and the line
+    is cleared when it moves rather than replaying samples from the wrong
+    offset. So the unprocessed leg of a partly blended slot restarts from
+    silence over that plugin's own figure. Ardour says the only thing worth
+    saying about this, beside its own fixed delay lines: "It may still 'click'
+    though, since the fixed delaylines are not de-clicked. Then again
+    plugin-latency changes are not click-free to begin with"
+    (`plugin_insert.cc:903-905`). No manufacturer documents anything here, and
+    REAPER's changelog is the only acknowledgement that it is a glitch source
+    at all, at v5.16: "JSFX: fix PDC glitches on playback start/latency
+    changes/wet-dry change".
+
+    The same clearing happens on any recompute of the compensation graph, which
+    a bypass elsewhere in the mixer causes, and that is not this control's
+    doing: every compensated path in this mixer is cleared by the same event
+    and has been since before there was a blend to clear. It is recorded in
+    `Research/BACKLOG.md` as an open question rather than fixed here, because
+    the fix belongs to all of them at once and not to the newest one.
+
     Two traps in JUCE's class, noted so they are not copied. A default
     constructed `DryWetMixer` has a maximum wet latency of zero, so
     `setWetLatency` on it is silently a no-op. And its dry delay line is a

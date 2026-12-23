@@ -519,8 +519,44 @@ void AudioEngine::updateLatency()
             // delay line in the mixer a second time for nothing.
             latencyWatch.record (latencyLayout.fx (i, k), reported);
 
-            if (! controls[(size_t) i].bypass[(size_t) k].load())
+            const bool live = ! controls[(size_t) i].bypass[(size_t) k].load();
+
+            if (live)
                 sum += reported;
+
+            // THE DRY LEG OF THIS SLOT'S OWN MIX, which is the one delay in the
+            // mixer that is not in the graph at all.
+            //
+            // It lines the unprocessed copy up with what the plugin gave back,
+            // inside the slot, so that the slot's output is uniformly late by
+            // this plugin's figure at every position of the mix control and
+            // `fxLatency` above stays exactly what it was. Without it a partly
+            // dry slot is a comb filter whose nulls depend on which plugin is
+            // loaded: see SlotMix.h for what that sounds like and why no other
+            // arrangement is representable here.
+            //
+            // Sized to this plugin's own figure rather than to `graph.widest`,
+            // which is what every other delay in this function uses, and the
+            // difference matters. `widest` is the widest compensation the graph
+            // applies, and a mixer whose inserts all report the same latency
+            // compensates none of them: `widest` is then zero while a plugin
+            // sits there reporting four thousand samples, and a line sized to
+            // zero would clamp this delay to a block and align nothing.
+            //
+            // Zero when the slot is bypassed, which is what `fxLatency` already
+            // says about it, and `setDelay` flushes the line on the way. Ardour
+            // does both for its own un-processed path around a plugin:
+            // `signal_latency()` returns 0 when the insert is inactive and the
+            // delay buffers are flushed (`plugin_insert.cc:1405`).
+            //
+            // `prepare` can allocate, and this is inside the critical section.
+            // That is the cost the deferred latency handler's own note already
+            // sets out for every align in the mixer, accepted by CLAUDE.md as
+            // "a chance of a dropped block every time somebody clicks a bypass
+            // button". It grows only when a plugin reports more than it did.
+            auto& fxSlot = insertSlots[(size_t) i].fx[(size_t) k];
+            fxSlot.dryAlign.prepare (2, reported, std::max (blockSize, 1));
+            fxSlot.dryAlign.setDelay (live ? reported : 0);
         }
 
         entry.fxLatency = sum;
@@ -957,6 +993,14 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
         // carry the tail of a gesture the renderer never saw. Ardour does the
         // same thing in two places for the same reason, which GainRamp.h cites.
         widthRamps[(size_t) i].latch ((double) controls[(size_t) i].width.load());
+
+        // Every slot's blend, for the same reason again: a bounce taken
+        // straight after somebody dialled a compressor back to a third would
+        // otherwise travel from the whole of the processed signal down to that
+        // third across the front of the file. Five milliseconds of a mix that
+        // was never set is exactly the kind of fault that sounds like nothing.
+        for (int k = 0; k < kNumFxSlots; ++k)
+            slot.fx[(size_t) k].dryRamp.latch ((double) ctl.fxDry[(size_t) k].load());
 
         for (int sendIndex = 0; sendIndex < kNumSends; ++sendIndex)
         {
@@ -1664,6 +1708,37 @@ void AudioEngine::setFxBypass (int insertIndex, int slotIndex, bool shouldBypass
     updateLatency();
 }
 
+void AudioEngine::setFxDry (int insertIndex, int slotIndex, float dry) noexcept
+{
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts)
+        || ! juce::isPositiveAndBelow (slotIndex, kNumFxSlots))
+        return;
+
+    // Clamped here rather than trusted from the caller, because the project
+    // loader comes through this function too and an .ahp is hand editable XML.
+    // SlotMix::clampDry sends anything that is not a number to the default
+    // instead of letting it through: a NaN reaching the audio thread as a gain
+    // silences the insert from this slot down, with nothing to say which slot
+    // did it.
+    controls[(size_t) insertIndex].fxDry[(size_t) slotIndex]
+        .store ((float) SlotMix::clampDry ((double) dry));
+
+    // No graph update, and no lock. See the note in the header: the slot's
+    // latency is the plugin's reported figure at every position of this
+    // control, because the dry leg inside the slot is delayed to match, so
+    // there is nothing for the graph to recompute. The audio thread reads one
+    // atomic and ramps toward it.
+}
+
+float AudioEngine::getFxDry (int insertIndex, int slotIndex) const noexcept
+{
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts)
+        || ! juce::isPositiveAndBelow (slotIndex, kNumFxSlots))
+        return SlotMix::noDry;
+
+    return controls[(size_t) insertIndex].fxDry[(size_t) slotIndex].load();
+}
+
 // ---------------------------------------------------------------------------
 // Plugins
 
@@ -1887,7 +1962,7 @@ void AudioEngine::setFx (int insertIndex, int slotIndex, std::unique_ptr<juce::A
     if (! juce::isPositiveAndBelow (insertIndex, kNumInserts) || ! juce::isPositiveAndBelow (slotIndex, kNumFxSlots))
         return;
 
-    juce::AudioBuffer<float> scratch;
+    juce::AudioBuffer<float> scratch, dry;
     std::vector<float> lastAuto;
     int channels = 2;
     if (plugin != nullptr)
@@ -1899,6 +1974,13 @@ void AudioEngine::setFx (int insertIndex, int slotIndex, std::unique_ptr<juce::A
 
         channels = channelsFor (*plugin);
         scratch.setSize (channels, bufferCapacity());
+
+        // The unprocessed copy, two channels because that is the width of the
+        // insert's own buffer, which is what it is copied from and blended back
+        // into. Sized here on the message thread for the same reason the
+        // scratch is: the audio thread indexes it and must not be the one to
+        // grow it.
+        dry.setSize (2, bufferCapacity(), false, true, true);
 
         // Allocated here, on the message thread, because the audio thread
         // indexes it and must not be the one to grow it.
@@ -1912,6 +1994,7 @@ void AudioEngine::setFx (int insertIndex, int slotIndex, std::unique_ptr<juce::A
         old = std::move (slot.plugin);
         slot.plugin   = std::move (plugin);
         slot.scratch  = std::move (scratch);
+        slot.dry      = std::move (dry);
         slot.lastAuto = std::move (lastAuto);
         slot.channels = channels;
 
@@ -2015,6 +2098,8 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
     auto& dest   = insertSlots[(size_t) toInsert];
     auto& sourceBypass = controls[(size_t) fromInsert].bypass;
     auto& destBypass   = controls[(size_t) toInsert].bypass;
+    auto& sourceDry    = controls[(size_t) fromInsert].fxDry;
+    auto& destDry      = controls[(size_t) toInsert].fxDry;
 
     // Declared out here so that whatever it is holding when the lock goes is
     // destroyed out here too. Today it comes out holding nothing worth freeing,
@@ -2044,8 +2129,10 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
         // vacated, so the first shift's destination is that slot, and shifting
         // before lifting would overwrite the plugin being moved.
         std::swap (inTransit, source.fx[(size_t) plan.fromSlot]);
-        const bool movedBypass = sourceBypass[(size_t) plan.fromSlot].load();
+        const bool  movedBypass = sourceBypass[(size_t) plan.fromSlot].load();
+        const float movedDry    = sourceDry[(size_t) plan.fromSlot].load();
         sourceBypass[(size_t) plan.fromSlot].store (false);
+        sourceDry[(size_t) plan.fromSlot].store (SlotMix::noDry);
 
         for (int i = 0; i < plan.numShifts; ++i)
         {
@@ -2058,10 +2145,21 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
             // chain that no longer sounds like the one that was built.
             destBypass[(size_t) shift.to].store (destBypass[(size_t) shift.from].load());
             destBypass[(size_t) shift.from].store (false);
+
+            // And the mix, for exactly the reason the bypass moves: it belongs
+            // to the effect and not to the slot it is sitting in. Left behind,
+            // a displaced plugin comes back at the whole of its processed
+            // signal and the one that took its place is silently blended down,
+            // which is a chain that no longer sounds like the one that was
+            // built. The ramp and the dry line travel inside FxSlot with the
+            // plugin, so only the control itself has to be carried here.
+            destDry[(size_t) shift.to].store (destDry[(size_t) shift.from].load());
+            destDry[(size_t) shift.from].store (SlotMix::noDry);
         }
 
         std::swap (dest.fx[(size_t) plan.toSlot], inTransit);
         destBypass[(size_t) plan.toSlot].store (movedBypass);
+        destDry[(size_t) plan.toSlot].store (movedDry);
 
         // CLAUDE.md's standing rule, and this operation belongs on its list.
         // A move between inserts changes what each insert's chain costs, so it
@@ -2256,6 +2354,7 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
                 f.plugin->releaseResources();
                 preparePlugin (*f.plugin);
                 f.scratch.setSize (f.channels, cap);
+                f.dry.setSize (2, cap, false, true, true);
             }
     }
     capacity = cap;
@@ -3849,11 +3948,37 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         }
     }
 
+    // How far the blend may travel in one sample. Read once for the rack
+    // rather than once a slot, because it depends only on the sample rate.
+    const double dryStep = GainRamp::stepPerSample (sampleRate, SlotMix::blendSeconds);
+
     for (int k = 0; k < kNumFxSlots; ++k)
     {
         auto& fx = slot.fx[(size_t) k];
         if (fx.plugin == nullptr || ctl.bypass[(size_t) k].load())
             continue;
+
+        // THE UNPROCESSED COPY, taken before the plugin and delayed by the
+        // plugin's own reported latency so that the two sides of the blend are
+        // the same moment of the performance. SlotMix.h has the law, the
+        // sources, and why a latent slot's copy may not be skipped.
+        //
+        // The size test can never fail: `dry` is sized with the scratch in
+        // setFx and again whenever the device changes, and the caller has
+        // already refused a block wider than the capacity. It is asked anyway
+        // because the alternative to asking is reading past the end of it, and
+        // skipping leaves the slot as it was before this control existed.
+        const double dryTarget = (double) ctl.fxDry[(size_t) k].load();
+        const bool   blendDry  = ! SlotMix::canSkipDryTap (dryTarget, fx.dryRamp, fx.dryAlign.getDelay())
+                              && fx.dry.getNumChannels() >= 2
+                              && fx.dry.getNumSamples() >= numSamples;
+
+        if (blendDry)
+        {
+            fx.dry.copyFrom (0, 0, slot.buffer, 0, 0, numSamples);
+            fx.dry.copyFrom (1, 0, slot.buffer, 1, 0, numSamples);
+            fx.dryAlign.process (fx.dry, 2, numSamples);
+        }
 
         juce::AudioBuffer<float> view (fx.scratch.getArrayOfWritePointers(), fx.channels, numSamples);
         view.clear();
@@ -3867,6 +3992,14 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         const int outs = std::max (1, fx.plugin->getTotalNumOutputChannels());
         slot.buffer.copyFrom (0, 0, view, 0, 0, numSamples);
         slot.buffer.copyFrom (1, 0, view, std::min (1, outs - 1), 0, numSamples);
+
+        if (blendDry)
+        {
+            float* const wet[2] { slot.buffer.getWritePointer (0), slot.buffer.getWritePointer (1) };
+            const float* const dry[2] { fx.dry.getReadPointer (0), fx.dry.getReadPointer (1) };
+
+            SlotMix::blendBlock (wet, dry, 2, numSamples, fx.dryRamp, dryTarget, dryStep);
+        }
     }
 
     // The meter's pre fader position reads here, at the same instant a pre
