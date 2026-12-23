@@ -226,6 +226,10 @@ and these are the things it cleared with evidence rather than impression.
   the save writes it out again, and the row already says the plugin is missing.
   Left as it is and written down in `MixerComponent.h`.
 
+### Verification
+
+`./Tests/run.sh`: all 71 test programs pass.
+
 ---
 
 ## 2026-12-22: the slew limiter every gain in this mixer is applied through
