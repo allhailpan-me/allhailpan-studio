@@ -307,11 +307,37 @@ namespace SlotMix
         arriving there, so the blend is arithmetically the identity: a multiply
         by one on the wet and by nothing on the dry.
 
-        Not on its own a reason to leave the blend out of a block, and the
-        wording here used to imply that it was. Its only caller is
-        `canSkipDryTap`, which also requires the dry leg to be holding no
-        state, so a latent slot sitting fully wet still runs this loop every
-        block. That is deliberate and its cost is in `canSkipDryTap`'s note. */
+        THIS IS THE GATE ON THE BLEND LOOP, and it is not the gate on the
+        unprocessed copy. Keeping those two apart is the whole point of there
+        being two functions here, and running them together is a fault this
+        header shipped with.
+
+        The copy may only be skipped where the delay line holds no state, which
+        is `canSkipDryTap` below. The blend loop may be skipped wherever it is
+        the identity, whatever the line is holding, and the first version of
+        this comment said the opposite: that being the identity was "not on its
+        own a reason to leave the blend out of a block". It is exactly that
+        reason, for two measured facts that pull in the same direction.
+
+        Skipping is EXACT rather than nearly exact. A float widened to a double,
+        multiplied by one, added to nothing and narrowed back is the float it
+        started as, every time, which is what lets `ProjectIO` say an older
+        project mixes identically "exactly and not nearly" and mean it.
+        `SlotMixDryLegTest` asserts bit equality rather than a tolerance,
+        because a tolerance would accept a blend that had quietly become a
+        rounding of the wet signal.
+
+        And running it is not free of consequence, which is the half that cost
+        something. Nothing times an infinity is a NaN, and so is nothing times a
+        NaN. So a latent slot with its control untouched, where the copy is
+        taken because the line holds state, was turning one non-finite sample
+        from anywhere upstream into a non-finite sample on the strip's output,
+        at a position where the control reads as doing nothing at all. The
+        plugin in that slot might have absorbed it; the blend put it back. That
+        is this project's own named shape with the arithmetic the right way
+        round and the condition wrong, and the remedy is the gate rather than a
+        test for finiteness in the loop, which would cost a branch a sample on
+        every blend to repair one that should not be running. */
     inline bool blendIsIdentity (double dry, const GainRamp::Ramp& ramp) noexcept
     {
         return clampDry (dry) == (double) noDry && ramp.settled ((double) noDry);
@@ -333,13 +359,16 @@ namespace SlotMix
         exactly this condition, which is safe there only because Carla does not
         delay its dry leg at all.
 
-        So a latent slot pays for one copy, one pass of a delay line and one
-        pass of the blend in every block, whatever its mix says, the last of
-        those multiplying by exactly one and nothing while the control sits at
-        the default. All three are counted here rather than two, because an
-        audit found the first version of this note claiming two. The slots that
-        are latent are the lookahead ones that cost far more than all three in
-        their own `processBlock`. */
+        So a latent slot pays for one copy and one pass of a delay line in every
+        block, whatever its mix says, and for a pass of the blend as well
+        whenever the blend is doing something. It is two at the default and
+        three while blended, and the count has now been wrong in both
+        directions: the first version of this note claimed two when the engine
+        ran all three, and an audit corrected it to three. The honest answer is
+        that it depends on which of the two gates is being asked, which is why
+        `blendIsIdentity` now says in its own note what it decides. The slots
+        that are latent are the lookahead ones that cost far more than any of
+        this in their own `processBlock`. */
     inline bool canSkipDryTap (double dry, const GainRamp::Ramp& ramp, int delaySamples) noexcept
     {
         return delaySamples <= 0 && blendIsIdentity (dry, ramp);
