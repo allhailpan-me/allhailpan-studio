@@ -31,6 +31,58 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.14.0
 
+**Every effect slot has a Mix control, which is what parallel compression has
+always needed and what this studio had no way of doing at all.**
+
+Squashing a vocal flat and then blending the squashed version back under the
+untouched one is how a vocal gets loud without sounding small, and it is the
+same trick on a drum bus, on a room mic, and on anything you want the weight of
+without the sound of. Until now there was no way to do it in here. A plugin
+with its own mix knob could do it for itself, and plenty have none: everything
+else had to go out to another insert on a send, which costs you a strip, a
+return and a routing to set up, and which does not work at all on something
+that has to sit in series with the rest of the chain.
+
+There is now a knob and a figure on every slot in the effect rack. 100 % is the
+effect on its own, which is what every slot in every project you have saved
+does and will keep doing until you touch it. Pull it down and the signal that
+went into the plugin comes back up underneath what came out of it: 50 % is half
+and half, 0 % sounds like the plugin is switched off. So a compressor set far
+harder than you would ever use it, blended at 30 %, is a vocal that sits up
+instead of one that is squashed, and a saturator at 20 % is weight rather than
+distortion.
+
+Two things about it are worth knowing, because neither of them is visible.
+
+The level does not move as you turn it. A blend of a signal with a processed
+copy of itself holds its level all the way across the travel, which is the
+whole point of a mix knob: if it got louder as you turned it down, every
+comparison you made with it would be a comparison with a volume change, and
+louder always sounds better. The cost of that choice is at the other end: a
+reverb or a pitch shifter sounds nothing like what went in, and blending one of
+those half and half comes out about 3 dB quieter than either on its own, so turn
+it up. That is the right way round, because a reverb that got quieter is
+obvious and a compressor that got louder is not.
+
+And it does not thin the sound out. Some plugins, mastering limiters and linear
+phase equalisers especially, hold your audio back by a few thousand samples
+while they look ahead at it. Blending the processed sound against the untouched
+one without accounting for that is adding a signal to a delayed copy of itself,
+which is a comb filter: a plugin holding back 64 samples would put a complete
+cancellation at 375 Hz and another every 750 Hz above it, and one holding back
+4096 would smear the whole thing. The symptom would be that the mix knob sounds
+hollow on some plugins and fine on others, which is the worst kind of problem to
+have because nothing about it points at the knob. The untouched side is delayed
+to match whatever the plugin says it needs, so the two sides are the same moment
+of your performance however much lookahead is in front of them, and the slot
+costs the same delay at every position of the control.
+
+It reaches a bounce from the same line that plays it, it moves with the plugin
+when you drag an effect to another slot or another strip, and it is saved with
+the project. A project with a blend set on any slot will not open in v0.14.0 or
+earlier, for the same reason as the width: an older build would drop the setting
+and play you a serial compressor where you had set up a parallel one.
+
 **A stereo width on every mixer strip, which is the control this studio could
 tell you that you needed and could not give you.**
 
