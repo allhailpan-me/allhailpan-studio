@@ -163,6 +163,23 @@
     at all, at v5.16: "JSFX: fix PDC glitches on playback start/latency
     changes/wet-dry change".
 
+    AND THE MOVE CAN BE DEFERRED, which is what makes this worth more than a
+    paragraph about a click. `AudioEngine::serviceLatencyReports` refuses to
+    recompute while a take or a bounce is running, deliberately, because a
+    figure that moved partway through a capture would put a join in the middle
+    of a performance. For `fxLatency` the cost of that refusal is a strip
+    sitting a few milliseconds out of line, which is the documented trade. For
+    this line the cost is different in kind: the dry leg stays at the old figure
+    while the plugin hands back the new one, so the blend sums `x[n-N_old]`
+    against a wet leg arriving at `N_new` and combs for the rest of the take.
+    Tracking a vocal with a bus compressor at half blend, with its lookahead
+    switched on mid-take from nothing to 64 samples, puts the first null at
+    375 Hz and a notch every 750 Hz above it until the recording stops. That is
+    the same comb this whole section exists to prevent, arriving through a
+    deferral rather than through a missing delay. Written down because nothing
+    said it anywhere, and because the deferral is right: the remedy is not to
+    recompute during a take.
+
     The same clearing happens on any recompute of the compensation graph, which
     a bypass anywhere in the mixer causes, and the first version of this
     paragraph said that cost was already paid because every compensated path is
@@ -175,6 +192,16 @@
     leg to silence for 85 ms at 48 kHz when somebody clicks a bypass on another
     strip, which is the whole mix at half level for that long, on an action
     that was silent before this control existed.
+
+    One flush is 85 ms. A recompute arriving faster than the line refills is
+    not, and that is the half an audit added: this line refills at one sample
+    per sample, so a flush every 4800 samples leaves a 4096 sample leg silent
+    for 85 per cent of a gesture, and a flush at or inside its own delay leaves
+    it silent for all of one. `AudioEngine::setSend` used to recompute on a send
+    LEVEL, and a send fader has no step, so dragging one was a flush per pixel.
+    It recomputes only on a destination now, which is what the graph actually
+    depends on. The figures are measured on the real line by
+    `SlotMixDryLegTest`.
 
     The class of problem is genuinely older than this control and the fix
     belongs to every align at once: `LatencyDelay::prepare` resets

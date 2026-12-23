@@ -331,6 +331,18 @@ public:
             // Shown only where there is something to blend. On an empty slot
             // there is no signal path to put a figure on, and a control that
             // did nothing would read as one that was broken.
+            //
+            // A MISSING PLUGIN IS HIDDEN BY THE SAME TEST AND IS NOT AN EMPTY
+            // SLOT, which an audit noticed and which is left as it is on
+            // purpose. getFx returns nothing for one, so a project opened on a
+            // machine without the plugin shows no knob while the control
+            // genuinely holds whatever was saved. That figure is read back by
+            // ProjectIO and written out again, which is the round trip the
+            // loader's own note is about, so nothing is lost: it is invisible
+            // rather than gone, and the row above it already says the plugin is
+            // missing. Showing a live blend on a plugin that is not there would
+            // invite somebody to change it, and a blend is the one thing about
+            // that slot they cannot hear the effect of.
             mix->setVisible (engine.getFx (selected, k) != nullptr);
 
             if (auto* plugin = engine.getFx (selected, k))
