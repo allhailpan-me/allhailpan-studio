@@ -168,12 +168,12 @@ MUTATIONS = [
      '            section.k = std::pow (section.ratio, -power);'),
 
     ('pole not prewarped', 'the tangent that keeps a pole where it was designed',
-     '            section.g = std::tan (pi * section.poleHz * shift / rate);',
-     '            section.g = pi * section.poleHz * shift / rate;'),
+     '                section.g = std::tan (pi * section.poleHz * shift / rate);',
+     '                section.g = pi * section.poleHz * shift / rate;'),
 
     ('prewarp with a factor of two', 'the half in the bilinear prewarp',
-     '            section.g = std::tan (pi * section.poleHz * shift / rate);',
-     '            section.g = std::tan (2.0 * pi * section.poleHz * shift / rate);'),
+     '                section.g = std::tan (pi * section.poleHz * shift / rate);',
+     '                section.g = std::tan (2.0 * pi * section.poleHz * shift / rate);'),
 
     ('no makeup gain', 'the level the slope is not supposed to move',
      '        makeup = 1.0 / magnitudeAt (centre);',
@@ -185,8 +185,8 @@ MUTATIONS = [
 
     # ---- magnitudeAt(): the design the makeup is taken from ---------------
     ('magnitude reads the asked for pole', 'where the running filter really has it',
-     '            const double pole = std::atan (section.g) * rate / pi;',
-     '            const double pole = section.poleHz;'),
+     '                section.poleWarped = std::atan (section.g) * rate / pi;',
+     '                section.poleWarped = section.poleHz;'),
 
     ('k not squared in the magnitude', 'a magnitude is a root of a sum of squares',
      '            const double numerator = std::sqrt (1.0 + section.k * section.k\n'
@@ -230,6 +230,32 @@ MUTATIONS = [
     ('makeup not applied', 'the normalisation never reaching the output',
      '        return value * makeup;',
      '        return value;'),
+
+    # ---- the guard on the pole design, added 2026-12-24 -------------------
+    # A guard that skips work is a fault the moment it skips work that was
+    # needed, so each way of getting it wrong is tried here. CLAUDE.md's note
+    # on the voice's own caches is about exactly this: safe only if it is
+    # forgotten at the right moments.
+    ('the guard never notices a direction change',
+     'the poles redesigned when the slope crosses zero',
+     '        if (shift != appliedShift)',
+     '        if (appliedShift != appliedShift)'),
+
+    ('the guard is not forgotten on a re-prepare',
+     'the poles redesigned for a new sample rate',
+     '        appliedShift = std::numeric_limits<double>::quiet_NaN();',
+     '        appliedShift = 1.0;'),
+
+    ('the shift ignored in the held pole', 'where a shifted pole really sits',
+     '                section.poleWarped = std::atan (section.g) * rate / pi;',
+     '                section.poleWarped = section.poleHz * shift;'),
+
+    ('k moved behind the guard', 'the one thing that does depend on the slope',
+     '        for (auto& section : sections)\n'
+     '            section.k = std::pow (section.ratio, power);',
+     '        if (shift != appliedShift)\n'
+     '            for (auto& section : sections)\n'
+     '                section.k = std::pow (section.ratio, power);'),
 
     ('reset does nothing', 'the state a note start clears',
      '        for (auto& section : sections)\n            section.state = 0.0;',
