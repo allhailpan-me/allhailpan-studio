@@ -1164,6 +1164,304 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-24: a panner on each send, and the link that every reference spells differently
+
+### Status: being built
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **A panner on each aux send** | **Chosen.** `SendTap.h` already names it as a separate feature and names its established default, every file it needs is free of the nine open hardening pull requests, and it is the one thing standing between this mixer and a reverb that is not nailed to wherever the guitar is panned. |
+| A send mute | **Rejected tonight on scope, and it is the next send job.** Three of the four references ship it (Avid: a send window carries "send level, pan, automation, and mute controls"; Reaper's send right click menu has Mute send; Cubase has a per send on/off plus Bypass Sends), and Ardour's own source calls its absence a defect in a comment on `Route::send_enable_controllable`, including that its send enable is not click free. It is separable from the panner: it touches no pan arithmetic, and it needs the level ramp this studio already has. |
+| More than two sends per insert | **Rejected on the file hold, and it is the clearest "weaker than the norm" left in the mixer.** Reaper and Studio One have as many as you like, Cubase eight, Pro Tools ten, and this studio has two. `kNumSends` is declared in `Project.h:25`, which #77 and #79 hold. |
+| A compressor | **Rejected on the lane rule for the fifth night.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66 and `Fx/Plugin.h` still does not exist, so the directory is mid construction by hand exactly as the lane says. |
+| A tempo map, timeline markers, automating a send or a mute, copying an effect | **Rejected on the file hold, unchanged from 12-23 and 12-20.** All four need `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`, and the nine hardening pull requests have held all three since 2026-11-13. |
+| Host level plugin presets as `.vstpreset` | **Rejected on a risk the 12-23 entry did not name.** JUCE's VST3 instance does not hand back a VST3 component state: `getStateInformation` returns JUCE's own wrapper format, so writing a file with a `.vstpreset` extension out of it would produce something no other host can read while looking like the published format. A format that is almost right is this project's named failure mode. |
+| A per send pan, checked in the code first | **Confirmed absent before being believed**, which is CLAUDE.md's rule: `AudioEngine::ChannelCtl` carries `sendTo`, `sendLevel` and `sendTap` per send and nothing else. |
+
+### What is being built
+
+A pan control on each of the two sends of each of the sixteen inserts, with a
+link to the strip's own pan that ships on, so that nothing any saved project
+does moves until somebody unlinks a send.
+
+### Where the behaviour came from
+
+Ardour was read from source, at `master` `1d4d45a0`, which is the only one of
+the references this sandbox could read first hand. Every documentation host
+for Avid, Steinberg, Reaper and Apple refuses this egress proxy, so those were
+read through a fetch tool that reports a manual's wording rather than
+transcribing it. **That is recorded here as a limit on those four citations:
+the wordings below are reported rather than verified character by character,
+and anything quoted from them should be re-read by somebody who can open the
+page.** Ardour's are from the file and line given and are exact.
+
+- **Ardour ships the link on.** `libs/ardour/ardour/rc_configuration_vars.inc.h:152`:
+  `CONFIG_VARIABLE (bool, link_send_and_route_panner, "link-send-and-route-panner", true)`.
+  The preference's own label, `gtk2_ardour/rc_option_editor.cc:4813`, is "Link
+  panners of Aux and External Sends with main panner by default", and the
+  "by default" is load bearing: the global is read once, in the `PannerShell`
+  constructor, and the state is per send and saved per send thereafter
+  (`panner_shell.cc:68-88`, `get_state` writes `linked-to-route`).
+- **What Ardour links is the control object, not the panner and not the
+  output.** A send role `PannerShell` holds two `Pannable`s and returns one of
+  them: `_panlinked ? _pannable_route : _pannable_internal`
+  (`panner_shell.h:71`). The route's own `Pannable` is handed in at
+  construction (`route.cc:3655` for an aux send), so a linked send computes its
+  own gains from the same `pan_azimuth_control` the strip's main outs panner
+  reads. There is one position and two panners, not one panner.
+- **Ardour's link is therefore bidirectional, and it is alone in that.** The
+  send's widget stays live and is only recoloured: `stereo_panner.cc:298` and
+  `mono_panner.cc:151` consult `is_linked_to_route()` to pick a fill colour and
+  nothing else. Avid's is a one way follow that disables the send's own
+  controls: Pro Tools First Help 12.0 on the FMP button says it "determines
+  whether or not panning for the send follows the panning settings of the
+  track", and that when it is enabled "the Panning controls in the Send window
+  become unavailable". Logic's is a one way follow too, and it ships a separate
+  "Copy Pan to Send" command for when a snapshot rather than a link is wanted.
+  Cubase's wording is "the send panners follow the channel's pan".
+- **Granularity differs three ways.** Per send in Ardour, Pro Tools and Logic;
+  per channel in Cubase, whose Link Panners covers every send on the channel at
+  once and whose preference is "Activate 'Link Panners' for New Tracks".
+- **Reaper has no link at all.** A send carries volume and pan faders
+  (User Guide section 2.24), the send modes are Post-Fader (Post Pan),
+  Pre-Fader (Post FX) and Pre FX with Post-Fader the default (section 2.24,
+  5.12), and nothing in the routing or grouping chapters relates a send's pan
+  to the track's. So an unconditionally independent send pan is a shipped
+  behaviour in a major studio rather than an omission, which is worth knowing
+  before treating the link as mandatory.
+- **A stereo send is a balance control, not a constant power panner, in every
+  reference that can be read on it.** Ardour selects a panner by the path's own
+  channel counts and takes the highest priority exact match
+  (`panner_manager.cc:169-203`): for 2 in and 2 out that is "Stereo Balance" at
+  priority 25, ahead of "Equal Power Stereo" at 20
+  (`panner_balance.cc:59-66`, `panner_2in2out.cc:61-68`), and the pre 6.0
+  compatibility branch that used to force the equal power one does not fire on
+  a current session. Its arithmetic, `panner_balance.cc:121-140`, is linear
+  attenuation of the opposite leg with no boost and no centre compensation, and
+  each input leg reaches only its own output. Cubase documents its Stereo
+  Balance Panner as "activated by default", and Reaper's default pan mode is
+  "Stereo balance/mono pan". Constant power is the mono to stereo case only.
+- **A panner has no latency and must not reach the compensation graph.** Nothing
+  in `libs/panners` or `panner_shell.cc` mentions latency at all, and
+  `Send::signal_latency` depends only on the send's own delay line figures.
+  Confirmed negatively from the source, which is the strongest form this answer
+  comes in. One subtlety worth copying if a send pan is ever automated:
+  `InternalSend::run` reads the panner's automation at `start_sample + latency`,
+  where the latency is the send's thru delay, so the gains are instantaneous
+  and the position they are computed from is not.
+
+### The one thing no reference settles, because this engine is not shaped like any of them
+
+In Ardour, Pro Tools, Cubase and Reaper the strip's own pan lives at the end of
+the strip and a send is tapped **before** it, so a send's panner is the only
+panner in its path. In Ardour that is structural: the route's pan is inside the
+`_main_outs` `Delivery`, which `route.cc:876` keeps at the end of the processor
+list.
+
+This engine is the other way round. `processInsert` applies solo, the fader and
+the pan as one pair of gains per sample and `routeSends` copies out of the
+result, which is why `SendTap.h` can say the post fader send here is Reaper's
+"Post-Fader (Post Pan)" in its exact sense. So a panner applied on top of that
+copy would apply a law **twice**, and for a balance control that is
+`(1 + 2p_strip)` times `(1 + 2p_send)` per leg, which is not what any of the
+four products does.
+
+**The decision, and it is this project's rather than the literature's:**
+
+**Corrected after the audit, which found this entry describing a design that was
+considered and not the one built.** The two bullets here first read "linked means
+the send carries the strip's panned output" and "unlinked means the send is taken
+before the pan", which would have been two code paths and a source buffer that
+changed under a link toggle, and a link toggle is a thing somebody does while
+listening. What was built is uniform, and the third bullet is why.
+
+- **The pan is a stage of the send's own, always.** Every send is taken before
+  the pan: out of the pre fader copy at the pre fader tap and out of a new post
+  fader, pre pan copy at the post fader tap, with the stage applying a pair of
+  gains to it.
+- **Following the strip means the stage reproduces what that tap carried before
+  it existed**, which is the strip's own pair at the post fader tap and exactly
+  unity at the pre fader one. That is why no saved project moves. Not "centre",
+  which is unity only under some of the laws: see `SendPan.h`.
+- **Which is why it is uniform rather than two paths.** Switching the source
+  buffer on a link toggle would be a step in the middle of whatever is playing
+  that no ramp can cover, and the one thing a new control in this studio must
+  not do is click when it is used. One buffer and one ramped pair makes a link
+  toggle a pan move like any other.
+- **Its own position means the send's position**, under the same law and the
+  same mode the strip's pan control is set to. Only the position is independent,
+  which is Logic's "pan type and position" link read the one way that does not
+  invent a second mode setting: the send is a copy of the same source material,
+  so what that source is, a mono signal to place or a stereo recording to
+  balance, cannot differ between them.
+- **The direction is one way, following Pro Tools, Logic and Cubase rather than
+  Ardour.** A send's knob that silently moves the strip's pan is a surprise, and
+  three of the four references disable or merely follow rather than share.
+
+**What it costs, stated rather than left to be found.** A send's own samples are
+no longer bit identical to the release before this: the pan is now associated as
+`(source * level) * pan` where it was `source * (level * pan)`, which differs in
+the last bit on about a third of samples, plus a rounding of the level that
+depends on which of the two gain branches a block took. About one part in ten
+million, below every meter in the studio and below the dither on any export, and
+it is the price of the pan being a stage rather than something a buffer carries.
+The strip's own output is unchanged bit for bit, and the audit established that
+by reading the multiply rather than by trusting this sentence.
+
+The property that whole design rests on, and that the test asserts: **an
+unlinked send whose position equals the strip's must come out bit identical to
+a linked one.** That is what proves the law is applied once rather than twice,
+and it is the check a double application cannot pass.
+
+### Deliberately not taken
+
+- **Ardour's reset to centre on the first unlink.** `PannerShell::set_linked_to_route`
+  copies no position in either direction: it flips the flag and rebuilds the
+  panner over the other `Pannable`, and because a fresh internal one has no
+  state every panner constructor resets it to centre
+  (`panner_balance.cc:78`). So Ardour's first unlink jumps to centre and its
+  second returns to wherever the send was left. That is a side effect of
+  `_has_state` rather than a designed behaviour, and this studio keeps the
+  send's own position across every link and unlink, saved even while linked, so
+  that unlinking cannot throw away a position the file was holding.
+- **Ardour's equal power quadratic**, and the reason is a convention trap worth
+  recording. `panner_2in2out.cc` computes `g(p) = p (s p + 1 - s)` with
+  `s = 2 - 4 * 10^(-3/20)`, which puts each leg at exactly -3.000 dB at centre
+  rather than at `1/sqrt(2)`, so its summed power is +0.0103 dB at centre and
+  the law departs from constant power by up to 0.0897 dB at p = 0.8584. Reaper's
+  manual says of its own -3 dB setting that it "corresponds exactly to equal
+  power". Those two cannot both be true to better than a tenth of a decibel.
+  This studio's `PanLaw.h` is reused unchanged and says which convention it
+  holds; nothing here adopts a second one.
+- **A width control on the send**, which Ardour's 2 in 2 out panner carries and
+  its stereo balance panner does not. The strip has a width of its own and the
+  send is taken after it.
+
+### What the audit found, which was the transient behaviour and not the steady state
+
+The auditor could not fault the steady state. It traced the strip's own output
+and confirmed it is bit identical to `main`, confirmed a linked pre fader send is
+exactly unity and skipped, and enumerated the two copy guards by hand over every
+tap transition and both destination arms to establish that `routeSends` can never
+read a copy `processInsert` declined. It also checked the JUCE assumptions
+against the real 9.0.3 headers rather than against memory, which is what this
+project asks: `getBoolAttribute` returns the caller's default only for an absent
+attribute, `getDoubleAttribute` the same, `readDoubleValue` does return a quiet
+NaN for text beginning `nan`, and `pan-own` is a legal identifier.
+
+What it found was in the transients, and two of them were audible.
+
+**One. The pan was applied on top of the tap crossfade, so a linked send changing
+tap was no longer a convex combination of two steady states.** The identity the
+first version rested on is true of the arithmetic and false of the premise:
+multiplying a convex sum by one gain per channel is exact, and the gain it
+multiplied the DEPARTING side by was the pan belonging to the tap being arrived
+at. For a send following the strip the pan is part of each side's resolved state
+and it differs between the two taps, unity at one and the strip's pair at the
+other. Measured, with the strip in pan mode under a compensated law and the fader
+down: 1.90, 2.59 and 3.01 dB above the louder of the two steady states at -3,
+-4.5 and -6 dB compensated, bounded by the law's own reciprocal centre gain. In
+balance mode, which is the default, there is no overshoot and the departing leg
+instead collapses over the pan's millisecond and a half rather than the
+crossfade's five, which is not the trajectory the crossfade exists to guarantee.
+Fixed by holding the departing tap's pan and latching the arriving one, exactly
+as the level beside it is held and latched, so each side is a resolved steady
+state again.
+
+**Two. The send's pan ramps were not latched on any of the four paths that latch
+the level ramp and leave.** The header claimed a linked send follows the strip
+sample for sample because "both ramps start from the same pair, chase the same
+target and move by the same amount". The second and third clauses are true and
+the first was the one nothing was keeping: the strip's pan ramps advance in
+`processInsert` on every block and the send's advance only on a block that
+reaches the pan stage. So a strip whose pan was moved while a send sat with no
+destination held a pan from before the move, and pointing that send somewhere
+faded it in on the wrong side and swung it across over the next millisecond and a
+half, arriving through `sendAlign` up to 85 ms after the click that caused it.
+Fixed with a `settlePan` called on every path out of that loop that feeds
+nothing, which is the treatment the level ramp already had.
+
+**Three. `isTransparent` had no test and no mutation entry**, and it is the guard
+that decides whether the pan multiply happens at all. The auditor mutated it two
+ways, inverted and given a tolerance, compiled with the sanitizers as
+`Tests/run.sh` has them, and both SURVIVED the whole suite. Neither is a no-op in
+the engine: inverted, a linked post fader send on an off centre strip reports
+itself transparent with its ramps settled, the stage is skipped, and the send
+carries no pan at all, which is precisely the regression this feature undoes. The
+test now asserts the exactness from both sides and three mutations are in the
+script.
+
+**Four, and it is the one worth the most as a habit.** The paragraph above
+`isTransparent` justified the skip by saying it was "the common case by a long
+way: every send in every project saved before this existed follows the strip, and
+at the pre fader tap following the strip is exactly unity". The first clause is
+true, and the second cites the tap that is NOT the default, so the sentence
+reasoned correctly about the pre fader tap and concluded about every send. The
+skip is in fact every send whose strip is centred, plus every pre fader one. That
+is the same shape as the sentence this file already keeps from the spectrum
+research, which reasoned correctly about a bin and concluded about a band.
+
+**Five. This entry described the design that was rejected on the way**, which is
+corrected above with the correction left visible.
+
+**Six. The post fader, pre pan copy was taken by every insert on every block of
+every project**, sends wired or not, because the post fader tap is the default and
+the predicate asked nothing else. About 1.4 million float copies a second at
+48 kHz, paid by somebody who has never touched a send. Narrowed on the
+destination, which the pre fader copy deliberately is not, with the asymmetry and
+its reason written at both.
+
+**Seven. `SendTap.h` was left substantially stale by this change**, including
+`carriesPan`, which the audit was asked to suspect and which deserved it. That
+header said the engine "applies the fader, the pan and the cut in one multiply"
+and that there is therefore "no tap here that carries the fader without the pan",
+and predicted that "the day a per send panner arrives it is `carriesPan` that
+stops being the same question as `carriesFader`". The day arrived on this branch
+and nothing in the header moved. It now says which of its two functions is a
+claim about a buffer and which is a claim about what a send ends up carrying.
+
+**Eight. `GainRamp::nextSplit` carried a reason that is not true**, that the level
+has to be advanced before the pan because "a ramp advanced in a different order
+would give a different sample". The auditor moved the pan advances ahead of the
+level and watched every test pass: four independent ramps, each reading only its
+own value, so the order is immaterial and the COUNT is the thing that matters. A
+reader who believed that sentence would have gone looking for a sequencing hazard
+that is not there.
+
+**Nine. The linked send's pan slider was a readout of the strip's pan that nothing
+updated when the strip's pan moved**, so moving a strip's pan left the slider
+under it showing the old position while its own tooltip said it was showing the
+strip's. Fixed at the strip's own handler.
+
+Also found and fixed: `latchGainRamps` cleared the pre fader copy's ready flag and
+not the pre pan one, defending one of two buffers in the same position for no
+stated reason; `ctl.panMode` was read twice per insert per block, so a mode change
+landing between the two reads would have mixed one block with the strip under one
+mode and an unlinked send under the other, which is the two opinions about one
+atomic that every latch in `processInsert` exists to refuse; `prepare`'s unity
+latch of the pan ramps was described as preventing a send being "silent for ever"
+when `latchGainRamps` relatches them at the end of the same function, so it is
+silent for no blocks at all; and the claim that the two gain branches produce the
+same copy bit for bit, which they do not.
+
+### What could not be sourced, named as such
+
+- The shipped default of Pro Tools' "Sends (Pans) Default to Follow Main Pan",
+  and of Cubase's "Activate 'Link Panners' for New Tracks". Neither is stated on
+  any page that could be reached. **Ardour's `true` is the only sourced
+  default**, and it is also the only one that moves no saved project here.
+- Whether Pro Tools' FMP re-applies the law or inherits an already panned
+  output, which is the question this engine had to answer for itself above.
+- Whether a Reaper send pan obeys the project pan law: section 2.5 does not say
+  what the law applies to, and chapter 11 was past the fetch limit.
+- Logic's documented default, and whether its link is live or a copy. The
+  existence of "Copy Pan to Send" implies live, which is an inference and is
+  recorded as one.
+- The Ardour manual's own account of any of this: that page returned a
+  provenance refusal. Everything above is from the source.
+
 ## 2026-12-23: a mix control on every effect slot, and the dry leg nobody documents
 
 ### What was looked at

@@ -488,12 +488,44 @@ namespace GainRamp
         Ramp solo { 1.0 };
         Ramp fader, left, right;
 
-        Pair next (const Targets& t, double levelStep, double panStep) noexcept
+        /** The same answer as `next`, with the level kept apart from the pan.
+
+            A send's pan is a stage of its own, so `routeSends` needs the copy
+            this strip would be without its pan: the level, and then the pan
+            pair separately. See SendPan.h for why the two cannot be one
+            multiply any more.
+
+            `next` is written in terms of this rather than beside it, so that
+            the two cannot drift: a second copy of the multiply order would be
+            two chances to associate it differently, and the difference is a
+            rounding step on every sample of every send. */
+        struct Split
         {
+            double level = 1.0, left = 1.0, right = 1.0;
+
+            Pair pair() const noexcept  { return { level * left, level * right }; }
+        };
+
+        Split nextSplit (const Targets& t, double levelStep, double panStep) noexcept
+        {
+            // Four independent ramps, each advanced exactly once per sample.
+            // The ORDER is immaterial and an audit proved it, by moving the pan
+            // advances ahead of the level and watching every test pass: a Ramp
+            // reads only its own value, its target and the step. What matters
+            // is the COUNT, which is why `next` is written in terms of this
+            // rather than beside it: a caller that wanted the level and the
+            // pair from two separate calls would advance all four twice and
+            // give the copy and the strip two different halves of one move.
             const double level = solo.next (t.solo, levelStep) * fader.next (t.fader, levelStep);
 
-            return { level * left .next (t.left,  panStep),
-                     level * right.next (t.right, panStep) };
+            return { level,
+                     left .next (t.left,  panStep),
+                     right.next (t.right, panStep) };
+        }
+
+        Pair next (const Targets& t, double levelStep, double panStep) noexcept
+        {
+            return nextSplit (t, levelStep, panStep).pair();
         }
 
         bool settled (const Targets& t) const noexcept
@@ -508,9 +540,17 @@ namespace GainRamp
             change the gain by a rounding step as it settles. */
         Pair gains() const noexcept
         {
-            const double level = solo.value * fader.value;
+            return splitGains().pair();
+        }
 
-            return { level * left.value, level * right.value };
+        /** What `gains` is made of, for the caller that needs the level without
+            the pan. The settled counterpart of `nextSplit`, which advances
+            nothing, so the only thing this has to get right is the
+            decomposition itself: GainRampTest pins it by asserting that the
+            pair is the level times each pan gain. */
+        Split splitGains() const noexcept
+        {
+            return { solo.value * fader.value, left.value, right.value };
         }
 
         void latch (const Targets& t) noexcept
