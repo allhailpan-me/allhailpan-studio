@@ -7,6 +7,295 @@ Newest first.
 
 ---
 
+## 2026-12-24: the noise colour, which is the one filter here with a published definition
+
+### What is being looked at
+
+`Source/Fx/Tilt.h`, the spectral tilt, and `Tests/TiltTest.cpp`.
+
+### Why this target
+
+The brief's second heading. The first is exhausted for the tenth time:
+`Fx/Unit.h` is still the only JUCE free header in `Source` with no test and
+nothing in the tree includes it. The third was taken this morning for #128,
+which arrived with 1129 lines of test, 38 mutations and a full auditor pass on
+its transients, and reading it again tonight would be repeating a night that
+has already happened.
+
+`Fx/Tilt.h` had never been audited. No night had read it, there was no mutation
+script for it, and it is the filter that turns the instrument's white noise into
+pink and brown: `Synth/Voice.h` owns one per voice and `PanOneParams.h` exposes
+it as a knob, so it is reachable from the front panel of the shipped
+instrument. Its header published nine measured numbers and its test was 387
+lines against a 453 line header, the sixth lowest ratio in the suite.
+
+What was visible before a single mutation, and what chose it:
+
+- `TiltTest::gainAt` built a fresh `Tilt`, prepared it and set the slope, for
+  every single measurement. So every number in the whole test came from a filter
+  in its initial state. `reset()` was never called and a slope was never changed
+  on a running filter, and those are the only two things `Synth/Voice.h` ever
+  does to it.
+- `magnitudeAt` was documented as exposed "because a test that wants to know
+  what the filter is supposed to do should be able to ask rather than assume",
+  and no test asked. The makeup gain is computed through it.
+- The tolerance on the slope was 0.25 dB an octave against a header publishing
+  three decimal places, and three numbers were doing the work of sixteen.
+
+### What was tried
+
+43 mutations, in `Research/tilt-mutations.py`, compiled with the sanitizers
+exactly as `Tests/run.sh` has them. The first 39 ran against the test as it
+stood: **35 caught, 4 survived**. Four more were added afterwards against the
+guard this night put into `setSlope`, because a guard that skips work is a
+fault the moment it skips work that was needed. Against the test as it now
+stands, **43 tried, 40 caught, 0 failed to compile, 3 survived**, all three
+established below as genuine no-ops with a measurement behind each.
+
+### The fault that is in the signal
+
+**A setter on the modulation path redesigning what `prepare` had already
+fixed.** `setSlope` recomputed every section's pole on every call: a tangent
+and an arctangent per section, eight or nine sections depending on the sample
+rate. None of that depends on the slope. A pole depends on its own frequency,
+on the sample rate, and on a shift that depends only on the DIRECTION of the
+slope, so a slope change that does not cross zero leaves every pole exactly
+where it was.
+
+That is a fault rather than an untidiness because of the one caller. The noise
+colour is a declared modulation destination, and `Synth/Voice.h` line 641 reads
+it per sample:
+
+    nextNoise (modulated (destination.noiseColour, patch.noiseColour))
+
+with `nextNoise` pushing the slope whenever it has moved. So any patch that
+points an LFO, an envelope or a slope at the noise colour calls `setSlope` once
+a sample, for every sounding voice. Measured on the real header, 2 million
+samples a run:
+
+| the colour | ns a sample | sixteen voices at 48 kHz |
+|---|---|---|
+| sitting still | 35.6 | 2.7 per cent of a core |
+| modulated, before | 272.9 to 443.9 | 21.0 per cent |
+| modulated, after | 203.3 to 301.9 | 16.1 per cent |
+
+The machine this ran on has two cores and the timings scatter, so the figure
+that does not scatter is the operation count: per call, 8 tangents, 8
+arctangents, 8 powers and 16 square roots before, and 8 powers and 16 square
+roots after, with the tangents and arctangents taken only when the slope
+crosses zero. This is the same fault CLAUDE.md records taking out of
+`Saturator::setDrive` and out of the voice's own retuning, both of which were
+worth a fifth of a core, and it is in the same place for the same reason: a
+setter that is also a modulation destination.
+
+It is a saving and not a change. The tangent of an argument that has not moved
+returns the double it returned before, so the output is bit identical with the
+guard and without it, which was checked directly against the pre-fix header
+over 130000 values across all five sample rates with the slope swept through
+zero in both directions, a re-prepare and a reset in the middle. `TiltTest`
+now pins that property from the inside as well, by reaching each slope both
+directly and from the far side of zero and comparing bit patterns.
+
+### The faults that are in the claims
+
+**1. The published ripple table was never a measurement of this filter.** The
+header printed:
+
+    asked       -1.5    -3.0    -4.5    -6.0
+    measures    -1.48   -2.97   -4.47   -5.98
+    ripple       0.11    0.15    0.17    0.14  dB
+
+The gradients are right. The ripples are not, and not by drift: the filter in
+the tree measures 0.163, 0.181, 0.095 and 0.147, so the column published as the
+WORST of the four is in fact the best of the four, by a factor of nearly two.
+That ordering cannot come from the same arrangement at a different time, and it
+does not reproduce at any single sample rate either: at 44.1 kHz the four read
+0.115, 0.133, 0.074 and 0.120.
+
+The shape of how it survived is the part worth keeping. `TiltTest` printed its
+own ripple figures on every run, right beside the header quoting different
+ones, and bounded them at 0.2 dB falling, loose enough that nothing ever
+compared the two. A measured number with a loose bound under it is not a
+checked number.
+
+**2. The rising direction was quoted as one figure for a range over which it
+varies fourfold.** The header said rising "measures within a tenth of a decibel
+per octave of what is asked for as well, but with about 0.30 dB of ripple". At
++3 an octave that is true. The control accepts twelve decibels an octave, and
+across that range:
+
+| asked | measures | ripple |
+|---|---|---|
+| +1.5 | +1.471 to +1.481 | 0.130 |
+| +3.0 | +2.925 to +2.948 | 0.347 |
+| +4.5 | +4.358 to +4.400 | 0.711 |
+| +6.0 | +5.768 to +5.831 | 1.246 |
+| +12.0 | +11.107 to +11.256 | 5.422 |
+
+So "within a tenth of a decibel per octave" fails from +4.5 upward and is out by
+0.89 at the top, and "about 0.30 dB of ripple" is out by a factor of eighteen
+there. And `TiltTest` only ever measured one rising setting, +3.0, which is the
+one setting where the quoted figure holds. That is the same shape as the
+`SpectrumAnalyser` figures this log already keeps: measured in the one
+configuration where everything is comfortable and written down as a general
+property.
+
+The falling direction degrades too, which the header never said: -12 an octave
+holds its gradient to 0.05 but ripples 1.45 dB.
+
+**3. "More sections do not help" was right, and its figures were not.** The
+header said one section every octave and one every three quarters both measure
+0.30 like the shipped one and a half. Measured at every rate, the worst rising
+ripple at +3 is 0.347 as shipped, 0.386 at one a octave and 0.374 at one every
+three quarters: finer is slightly worse, not equal. On the falling slopes it is
+worse by much more, 0.095 against 0.159 and 0.200 at -4.5 an octave, which
+turns a vague claim into a real argument for the spacing: it is the best of the
+three in the direction the filter is specified for.
+
+**4. `magnitudeAt` invited a test to ask it what the filter does, without
+saying where the answer is true.** It evaluates the analogue prototype at the
+frequency it is handed. The running filter is the bilinear transform of that
+prototype, and nothing prewarps the evaluation frequency, so the two part
+company towards Nyquist: 0.75 dB apart at a fifth of the rate at -6 an octave.
+Harmless where it is used, because the makeup gain is taken at the geometric
+centre of the designed span, 465 Hz at 48 kHz, a hundredth of the rate. A trap
+for anyone who asked it about the top of the band.
+
+Writing the check for it turned up a figure nobody had: rising is five times
+worse here too, 0.454 dB at +6 an octave against 0.032 falling, for the same
+structural reason as the ripple. A rising slope shifts every pole up by half
+the section spacing, so its top sections sit closer to Nyquist, which is
+precisely where the missing prewarp bites.
+
+**5. `Synth/Voice.h`'s `nextNoise` described the voice before this filter
+existed.** Its doc comment said "One pole of lowpass on a white source, which
+is 3 dB per octave rather than the 3 dB per octave pink is", a sentence that
+does not resolve, and concluded "It is not pink and does not claim to be". The
+body beneath it is the tilt cascade and its own inline comment says a half is
+pink and one is brown. A comment claiming the opposite of what the code does,
+which is the fault CLAUDE.md names as this project's recurring one, left where
+it would send the next person looking for a feature that is already there.
+
+### The four survivors, and what each one was
+
+**12, `prepare` no longer re-applies the slope: a gap, and an audible one.**
+`prepare` designs the cascade for the new rate and then re-applies the slope the
+filter already holds. Dropping that last line left the whole suite green,
+because every measurement in the file sets the slope after preparing.
+
+The voice does not. It pushes a slope only when the colour has moved, and the
+"has it moved" guard, `lastNoiseSlope`, belongs to the voice rather than to the
+filter. So a filter that forgot its slope on a re-prepare would never be told
+again: every patch's noise would turn white the moment somebody changed the
+sample rate or the buffer size in Preferences, and stay white until they took
+hold of the colour knob. Nothing errors, nothing looks wrong, and the one
+control that would fix it is the one nobody would touch, because the knob is
+already where they want it.
+
+Closed by `aSampleRateChangeKeepsTheSlope`, which does to the filter exactly
+what `Synth::Voice::setSampleRate` does and nothing else, then asks what it
+measures.
+
+**38, `reset()` does nothing: a gap, and an audible one.** The voice calls it on
+every note start. The lowest section of the cascade has its pole at 10 Hz, so a
+state left behind decays over something like a tenth of a second. Measured, by
+giving a used filter and a fresh one the same new note and differencing them:
+
+| slope | a missed reset adds | down to a hundredth of that after |
+|---|---|---|
+| -3 an octave | 0.0236, which is 32.6 dB down | 54 ms |
+| -6 an octave | 0.0809, which is 21.8 dB down | 73 ms |
+
+A low frequency excursion 21.8 dB down arriving under the attack of every note
+that happens to reuse a voice is a thump, which is the fault CLAUDE.md's note
+about a DC offset into a gate is about.
+
+Closed by `resetClearsTheState`, which checks bit patterns rather than a
+tolerance, because the claim is exact: a filter that has been reset is a filter
+in its initial state, so it must answer the same input with the same bits as one
+that was just built.
+
+**13, `prepare` no longer calls `reset()`: a genuine no-op.** `prepare` does
+`sections.assign (n, Section {})` before it, and `assign` replaces every element
+with a copy of the value whatever the size was, so the state is already zero by
+the time `reset()` runs. The call is defensive and costs nothing, and removing
+it changes no output at any rate or slope. Kept, because it is the line somebody
+would look for.
+
+**40, the held pole is taken as `poleHz * shift` rather than back out of the
+tangent: a genuine no-op, and the comment above it was a false distinction.**
+This mutation was written against code this night added, expecting it to be
+caught, and it exposed something better than a gap.
+
+`setSlope` sets `g = tan (pi * poleHz * shift / rate)` and then recovers
+`poleWarped = atan (g) * rate / pi`, and the comment above it said that this
+gives "where the running filter really has the pole rather than where it was
+asked for". It does not, because those two are the same thing: the arctangent
+inverts the tangent. Measured over every pole this filter can place at all five
+sample rates, shifted and not, 67 of 84 come back bit identical and the other 17
+differ by at most 1.4e-16 relative, which is the last place of a double.
+
+Which is the point of prewarping, said the wrong way round. The pole IS where it
+was asked for, and that is a property to state rather than a discrepancy to
+correct. The round trip is kept, because it is the honest way to ask the
+question and now costs an arctangent only when the slope changes direction, and
+because replacing it would move the makeup gain by an ulp and so give up the bit
+exactness against the released build that the rest of this change holds. The
+comment is now the measurement instead of the claim.
+
+**4, `ceil` becomes `floor` in the section count: a genuine no-op in behaviour,
+and a broken rule.** It drops one section at every rate, taking the spacing from
+1.34 to 1.49 octaves up to 1.51 to 1.71, so the stated "one section every one
+and a half octaves" stops being true at every one of the five rates. What it
+does not do is change anything measurable: the ripple moves by up to 0.02 dB and
+in both directions, 0.115 to 0.124 at -1.5 and 0.095 to 0.076 at -4.5. That is
+consistent with the header's own finding that the ripple is insensitive to the
+spacing, and it means the 1.5 cannot be pinned by a measurement because the
+design does not depend on it tightly enough to notice. Recorded as a no-op
+rather than closed with a check on the section count, which would be a test of
+the code's spelling rather than of what it produces.
+
+### What the new checks are worth
+
+Three of the four mutations aimed at the guard added this night were caught;
+the fourth is survivor 40 above, which turned out to be a no-op and a better
+result than a catch.
+`the guard never notices a direction change` and `the guard is not forgotten on
+a re-prepare` are the two ways a cache like this goes wrong, and CLAUDE.md's
+note on the voice's own caches is about exactly the second one. The guard is
+seeded with a quiet NaN in `prepare` for the same reason and in the same way.
+Both are caught, the second by the sample rate check written for survivor 12,
+which is the same fault wearing different clothes.
+
+### Where the test ended up
+
+- Five sample rates rather than four. 88.2 kHz was missing from a list whose
+  whole purpose is that a figure from one rate is not a property of the filter.
+- Nine slope settings rather than six, covering both directions rather than one
+  rising setting.
+- A gradient and a ripple bound per setting, from the probe's measurement of all
+  five rates with about fifteen per cent over it, instead of three numbers for
+  sixteen cases. Falling is held ten times tighter than it was. The old rising
+  ripple bound had 0.003 dB of margin on it, which is a test that would go red on
+  a libm that rounds differently.
+- Four checks that did not exist: `reset()`, the slope across a sample rate
+  change, the designed response against the running filter, and the guard.
+- `Tests/TiltProbe.cpp`, so the published table can be rechecked rather than
+  trusted. Not run by `run.sh`, as a probe should not be.
+
+### What is still not proven
+
+The ripple figures are a property of this arrangement of sections and nothing
+derives them from the design, so a change to the spacing or the span will move
+them and the bounds will need remeasuring rather than reasoning about. The probe
+is there to make that a minute's work. And `magnitudeAt` is still the prototype
+rather than the filter: it would be possible to prewarp the evaluation frequency
+and have it agree everywhere, which is a change to what the function means and
+so not a hardening night's business, but it is the obvious next step for anybody
+who wants to ask it about the top of the band.
+
+---
+
 ## 2026-12-23: the slot mix as the engine applies it, which nothing compiles
 
 ### What is being looked at
