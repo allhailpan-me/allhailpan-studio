@@ -928,12 +928,26 @@ private:
         }
     }
 
-    /** Noise, coloured.
+    /** Noise, coloured: white at nothing, pink at a half, brown at one.
 
-        One pole of lowpass on a white source, which is 3 dB per octave rather
-        than the 3 dB per octave pink is, and is the difference between noise
-        that sits under a sound and noise that sits on top of it. It is not
-        pink and does not claim to be.
+        A real slope through `Fx/Tilt.h`, which is designed for the rate it is
+        given, and pink here is pink by its published definition: equal energy
+        in every octave, measured against that definition rather than against
+        another implementation of it.
+
+        This comment used to say the opposite. It described one pole of lowpass
+        on a white source and stated that the result "is not pink and does not
+        claim to be", which was true of the voice that shipped before the tilt
+        arrived and false of every line beneath it since. The 2026-12-24
+        hardening night found it still saying so, next to a body whose own
+        inline comment says a half is pink. Left alone it would have sent the
+        next person looking for a missing feature that is already here, or
+        worse, let them "fix" it back.
+
+        The colour is clamped to the falling half deliberately. `Fx/Tilt.h`
+        accepts twelve decibels an octave either way, and measures its
+        published figures falling while degrading as it rises, so the upward
+        direction is not offered here.
     */
     double nextNoise (double colour) noexcept
     {

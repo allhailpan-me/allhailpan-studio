@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <limits>
 #include <vector>
 
 //==============================================================================
@@ -55,26 +56,47 @@
     louder, which would make a tone control into a volume control.
 
     **A falling slope is what this is specified for, and a rising one is
-    looser.** Measured in `TiltTest`, which fits a least squares line through
-    the response in log frequency and reads both its gradient and the scatter
-    about it. Falling, at every sample rate from 44.1 to 192 kHz:
+    looser.** Measured by `Tests/TiltProbe.cpp` and bounded by `TiltTest`,
+    which fits a least squares line through the response in log frequency and
+    reads both its gradient and the scatter about it. The worst of the five
+    sample rates this studio opens at, which are 44.1, 48, 88.2, 96 and 192
+    kHz, since a figure from one rate is not a property of the filter:
 
-        asked       -1.5    -3.0    -4.5    -6.0
-        measures    -1.48   -2.97   -4.47   -5.98
-        ripple       0.11    0.15    0.17    0.14  dB
+        asked      -1.5   -3.0   -4.5   -6.0   +1.5   +3.0   +4.5   +6.0
+        measures  -1.479 -2.972 -4.472 -5.978 +1.471 +2.925 +4.358 +5.768
+              to  -1.486 -2.983 -4.487 -5.994 +1.481 +2.948 +4.400 +5.831
+        ripple     0.163  0.181  0.095  0.147  0.130  0.347  0.711  1.246
 
-    Rising measures within a tenth of a decibel per octave of what is asked
-    for as well, but with about 0.30 dB of ripple rather than 0.15. The
-    reason is structural rather than a matter of spacing: a section is flat
-    below its pole and at `k` above it, so its transition runs between the
-    pole and the pole over `k`, which falls on the far side of the pole when
-    `k` rises. Shifting the pole up by half the section spacing puts most of
-    it back, from 0.64 dB to 0.30, and what is left does not improve with
-    more sections: one every octave and one every three quarters of an octave
-    both measure 0.30 as well. Since the thing this was built for is a noise
-    colour, which runs from white through pink to brown and never upward,
-    that is where the design effort went and the header says so rather than
-    quoting one figure for both.
+    Two things that table is here to say plainly, because the figures it
+    replaced said neither. The first is that falling holds its gradient to
+    about two hundredths of a decibel an octave and its ripple under two
+    tenths of a decibel, and that this is true at every rate rather than at
+    one. The second is that **rising degrades as it is pushed**, and keeps
+    degrading past the end of this table: the control accepts twelve decibels
+    an octave either way, and at the ends of that range it measures -11.95 to
+    -12.00 with 1.45 dB of ripple falling, against +11.11 to +11.26 with 5.42
+    dB rising. So "a rising slope is looser" is not one figure. It is a
+    direction the design does not serve, quoted here across the range the
+    control will accept rather than at the one setting that flatters it.
+
+    The reason is structural rather than a matter of spacing: a section is
+    flat below its pole and at `k` above it, so its transition runs between
+    the pole and the pole over `k`, which falls on the far side of the pole
+    when `k` rises. Shifting the pole up by half the section spacing puts
+    about half of it back, from 0.640 dB to 0.347 at +3 an octave, and what
+    is left does not improve with more sections. Measured at every rate, the
+    worst rising ripple at +3 is 0.347 dB at a section every one and a half
+    octaves, 0.386 at one every octave and 0.374 at one every three quarters:
+    finer spacing is slightly worse, not better. On the falling slopes it is
+    worse by more, 0.095 against 0.159 and 0.200 at -4.5 an octave, so the
+    spacing this ships with is the best of the three in the direction that
+    matters rather than merely adequate.
+
+    Since the thing this was built for is a noise colour, which runs from
+    white through pink to brown and never upward, that is where the design
+    effort went and the header says so rather than quoting one figure for
+    both. `Synth/Voice.h` clamps its colour to the falling half for that
+    reason.
 
     No JUCE.
 */
@@ -129,6 +151,18 @@ public:
         stepRoot = std::sqrt (step);
         centre = std::sqrt (lowest * highest);
 
+        // A quiet NaN compares unequal to everything including itself, so the
+        // guard in `setSlope` is forgotten here and the poles are designed
+        // again for the new rate. Seeded the same way, and for the same
+        // reason, as the caches in `Synth/Voice.h`: a guard on a value that
+        // has not moved is only safe if it is forgotten at the moments the
+        // value it was computed from does.
+        appliedShift = std::numeric_limits<double>::quiet_NaN();
+
+        // Re-applies the slope the filter is already set to, which is what
+        // makes a sample rate change keep the sound: `Synth/Voice.h` pushes a
+        // slope only when the colour moves, so a filter that forgot its slope
+        // here would run flat until somebody touched the knob.
         setSlope (slopeDbPerOctave);
         reset();
     }
@@ -155,15 +189,46 @@ public:
         //
         // Shifting the pole up by half the spacing when the slope rises puts
         // the transition back where it belongs. Measured, it takes the
-        // ripple on a rising slope from 0.64 dB to a tenth of that, which
-        // is the same as the falling case gets.
+        // ripple on a rising slope from 0.64 dB to about half of that.
         const double shift = power < 0.0 ? stepRoot : 1.0;
 
-        for (auto& section : sections)
+        // Where the poles sit depends on the pole, the sample rate and that
+        // shift, and the shift depends only on the DIRECTION of the slope. So
+        // a slope change that does not cross zero leaves every pole exactly
+        // where it was, and recomputing it is a tangent and an arctangent per
+        // section thrown away.
+        //
+        // That is worth a guard rather than being merely untidy, because the
+        // noise colour is a modulation destination: `Synth/Voice.h` calls this
+        // once a sample, for every voice whose patch points anything at it. A
+        // modulated colour measured 300.8 ns a sample against 35.6 still, so
+        // 23.1 per cent of a core over sixteen voices against 2.7, which is
+        // the same order as the three items CLAUDE.md records taking out of
+        // this voice for the same reason.
+        //
+        // It is a saving and not a change: the tangent of an argument that has
+        // not moved returns the double it returned before, so the output is
+        // bit identical with the guard and without it. `TiltTest` asserts that
+        // rather than leaving it as an argument.
+        if (shift != appliedShift)
         {
-            section.k = std::pow (section.ratio, power);
-            section.g = std::tan (pi * section.poleHz * shift / rate);
+            appliedShift = shift;
+
+            for (auto& section : sections)
+            {
+                section.g = std::tan (pi * section.poleHz * shift / rate);
+
+                // The pole back out of its prewarped tangent, which is where
+                // the running filter really has it rather than where it was
+                // asked for. Held beside `g` because `magnitudeAt` is called
+                // from here on every slope change and would otherwise take
+                // that arctangent again for an argument that has not moved.
+                section.poleWarped = std::atan (section.g) * rate / pi;
+            }
         }
+
+        for (auto& section : sections)
+            section.k = std::pow (section.ratio, power);
 
         makeup = 1.0 / magnitudeAt (centre);
     }
@@ -182,6 +247,25 @@ public:
         Exposed because the normalisation needs it and because a test that
         wants to know what the filter is supposed to do should be able to ask
         rather than assume.
+
+        **It is the prototype, so say where it agrees with the filter it
+        describes.** The poles are placed by their prewarped tangents, so the
+        running filter has each one exactly where it was asked for, and this
+        reads them back out of that tangent rather than trusting the request.
+        What it does not do is prewarp the frequency it is asked about, and
+        the running filter is the bilinear transform of the prototype, so the
+        two part company as the frequency approaches Nyquist. Measured, they
+        agree to 0.032 dB up to a twentieth of the sample rate and to 0.04 dB
+        up to a tenth of it, and then diverge: 0.29 dB at a fifth of the rate
+        at -3 an octave and 0.75 dB there at -6.
+
+        That is harmless where it is used and a trap where it is not. The
+        makeup gain is taken at the geometric centre of the designed span,
+        which is 465 Hz at 48 kHz, a hundredth of the rate, so the
+        normalisation is unaffected. A caller asking this about the top of
+        the band is asking about the prototype and not about what it will
+        hear. `TiltTest` pins the agreement where it is relied on rather than
+        leaving the figure in this comment with nothing producing it.
     */
     double magnitudeAt (double hz) const noexcept
     {
@@ -189,12 +273,10 @@ public:
 
         for (const auto& section : sections)
         {
-            // The pole, back out of its prewarped tangent, which is where
-            // the running filter really has it rather than where it was
-            // asked for.
-            const double pole = std::atan (section.g) * rate / pi;
-
-            const double atPole = hz / pole;
+            // Where the running filter really has the pole, rather than where
+            // it was asked for: `setSlope` took the prewarped tangent back out
+            // and held it.
+            const double atPole = hz / section.poleWarped;
 
             // One first order shelf: unity below the pole, `k` above it.
             const double numerator = std::sqrt (1.0 + section.k * section.k
@@ -237,6 +319,7 @@ private:
     {
         double poleHz = 1000.0; /**< where the pole was designed */
         double g = 0.0;         /**< that pole, prewarped, after any shift */
+        double poleWarped = 0.0;/**< `g` taken back out: where the filter has it */
         double ratio = 1.0;     /**< the pole over the zero, below one */
         double k = 1.0;         /**< the ratio raised to the power wanted */
         double state = 0.0;
@@ -248,6 +331,7 @@ private:
     double slopeDbPerOctave = 0.0;
     double power = 0.0;
     double stepRoot = 1.0;
+    double appliedShift = 0.0;  /**< the shift the poles above were designed for */
     double centre = 1000.0;
     double makeup = 1.0;
 };
