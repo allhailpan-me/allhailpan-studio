@@ -347,6 +347,30 @@ under the v0.14.0 heading already, and the three platform builds are green on
 each. It is in tonight's summary to the owner as something he can simply say
 yes to.
 
+## Open question: the release body is silently truncated, and one file is being asked to be two things
+
+Recorded here as well as inside the v0.15.0 release entry above, because that
+entry is where it was found and this is where a night looking for work will see
+it. The figures and the evidence are up there; what is open is the decision.
+
+GitHub caps a release body at 125 000 characters, `RELEASE_NOTES.md` is 165 175,
+and `softprops/action-gh-release` truncates rather than refusing. So v0.12.0,
+v0.13.0, v0.14.0 and v0.15.0 all published a body of exactly 124 999 characters
+that stops mid sentence seven versions back, and v0.11.0 is the last complete
+one. Nothing recent is lost, because the file is newest first.
+
+What is not decided, and should not be decided by whoever is mid release:
+whether to split the history into a `CHANGELOG.md` the body links to, how many
+versions the body should carry, and whether the workflow should fail rather than
+truncate when `body_path` is over the cap. The last of those is the part that
+makes this stop being a thing somebody has to remember: a limit enforced by
+silent truncation is not enforced at all, and `fail_on_unmatched_files: true`
+already guards the archives while nothing guards the body.
+
+Whoever takes it should also decide whether to reissue the v0.12.0 to v0.14.0
+bodies once the file is split, which is a `PATCH` to each release rather than a
+rebuild of anything.
+
 ## Open question: a missing plugin's bypass is written away on a round trip
 
 `ProjectIO` writes the `FX` element for a plugin that is not installed on this
