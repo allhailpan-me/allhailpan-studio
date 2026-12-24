@@ -218,11 +218,31 @@ public:
             {
                 section.g = std::tan (pi * section.poleHz * shift / rate);
 
-                // The pole back out of its prewarped tangent, which is where
-                // the running filter really has it rather than where it was
-                // asked for. Held beside `g` because `magnitudeAt` is called
-                // from here on every slope change and would otherwise take
-                // that arctangent again for an argument that has not moved.
+                // The pole back out of its prewarped tangent. Held beside `g`
+                // because `magnitudeAt` is called from here on every slope
+                // change and would otherwise take that arctangent again for an
+                // argument that has not moved.
+                //
+                // This line used to carry, and `magnitudeAt` used to repeat,
+                // the claim that it gives "where the running filter really has
+                // the pole rather than where it was asked for". That is a
+                // distinction with nothing in it, and mutation 40 in
+                // Research/tilt-mutations.py is how that was established:
+                // replacing the whole round trip with `poleHz * shift` changes
+                // nothing any test can see, because `g` is the tangent of
+                // exactly that and the arctangent inverts it. Measured over
+                // every pole this filter can place at all five sample rates,
+                // shifted and not, 67 of 84 come back bit identical and the
+                // other 17 differ by at most 1.4e-16 relative, which is the
+                // last place of a double.
+                //
+                // So prewarping is exactly invertible, which is the point of
+                // prewarping: the filter has each pole where it was asked for,
+                // and that is a thing to say rather than a correction to
+                // apply. The round trip stays because it is the honest way to
+                // ask the question and now costs an arctangent only when the
+                // slope changes direction, but nobody should read it as
+                // fixing a discrepancy.
                 section.poleWarped = std::atan (section.g) * rate / pi;
             }
         }
@@ -249,10 +269,11 @@ public:
         rather than assume.
 
         **It is the prototype, so say where it agrees with the filter it
-        describes.** The poles are placed by their prewarped tangents, so the
-        running filter has each one exactly where it was asked for, and this
-        reads them back out of that tangent rather than trusting the request.
-        What it does not do is prewarp the frequency it is asked about, and
+        describes.** The poles are placed by their prewarped tangents, which is
+        exactly invertible, so the running filter has each one precisely where
+        it was asked for: see the note in `setSlope`, which measured that round
+        trip rather than asserting it. What this does not do is prewarp the
+        frequency it is asked about, and
         the running filter is the bilinear transform of the prototype, so the
         two part company as the frequency approaches Nyquist. Measured, on a
         falling slope they agree to 0.032 dB up to a tenth of the sample rate

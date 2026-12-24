@@ -48,7 +48,9 @@ What was visible before a single mutation, and what chose it:
 exactly as `Tests/run.sh` has them. The first 39 ran against the test as it
 stood: **35 caught, 4 survived**. Four more were added afterwards against the
 guard this night put into `setSlope`, because a guard that skips work is a
-fault the moment it skips work that was needed.
+fault the moment it skips work that was needed. Against the test as it now
+stands, **43 tried, 40 caught, 0 failed to compile, 3 survived**, all three
+established below as genuine no-ops with a measurement behind each.
 
 ### The fault that is in the signal
 
@@ -220,6 +222,27 @@ the time `reset()` runs. The call is defensive and costs nothing, and removing
 it changes no output at any rate or slope. Kept, because it is the line somebody
 would look for.
 
+**40, the held pole is taken as `poleHz * shift` rather than back out of the
+tangent: a genuine no-op, and the comment above it was a false distinction.**
+This mutation was written against code this night added, expecting it to be
+caught, and it exposed something better than a gap.
+
+`setSlope` sets `g = tan (pi * poleHz * shift / rate)` and then recovers
+`poleWarped = atan (g) * rate / pi`, and the comment above it said that this
+gives "where the running filter really has the pole rather than where it was
+asked for". It does not, because those two are the same thing: the arctangent
+inverts the tangent. Measured over every pole this filter can place at all five
+sample rates, shifted and not, 67 of 84 come back bit identical and the other 17
+differ by at most 1.4e-16 relative, which is the last place of a double.
+
+Which is the point of prewarping, said the wrong way round. The pole IS where it
+was asked for, and that is a property to state rather than a discrepancy to
+correct. The round trip is kept, because it is the honest way to ask the
+question and now costs an arctangent only when the slope changes direction, and
+because replacing it would move the makeup gain by an ulp and so give up the bit
+exactness against the released build that the rest of this change holds. The
+comment is now the measurement instead of the claim.
+
 **4, `ceil` becomes `floor` in the section count: a genuine no-op in behaviour,
 and a broken rule.** It drops one section at every rate, taking the spacing from
 1.34 to 1.49 octaves up to 1.51 to 1.71, so the stated "one section every one
@@ -234,11 +257,15 @@ the code's spelling rather than of what it produces.
 
 ### What the new checks are worth
 
-The four mutations aimed at the guard added this night: all four caught.
+Three of the four mutations aimed at the guard added this night were caught;
+the fourth is survivor 40 above, which turned out to be a no-op and a better
+result than a catch.
 `the guard never notices a direction change` and `the guard is not forgotten on
 a re-prepare` are the two ways a cache like this goes wrong, and CLAUDE.md's
 note on the voice's own caches is about exactly the second one. The guard is
 seeded with a quiet NaN in `prepare` for the same reason and in the same way.
+Both are caught, the second by the sample rate check written for survivor 12,
+which is the same fault wearing different clothes.
 
 ### Where the test ended up
 
