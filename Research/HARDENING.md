@@ -7,6 +7,49 @@ Newest first.
 
 ---
 
+## 2026-12-24: the noise colour, which is the one filter here with a published definition
+
+### What is being looked at
+
+`Source/Fx/Tilt.h` and `Tests/TiltTest.cpp`. In progress.
+
+### Why this target
+
+The brief's second heading. The first is exhausted for the tenth time:
+`Fx/Unit.h` is still the only JUCE free header in `Source` with no test and
+nothing in the tree includes it. The third was taken this morning for #128,
+which arrived with 1129 lines of test, 38 mutations and a full auditor pass
+on its transients, and reading it again tonight would be repeating a night
+that has already happened.
+
+`Fx/Tilt.h` has never been audited. No night has read it, there is no
+mutation script for it in `Research/`, and it is the filter that turns the
+instrument's white noise into pink and brown: `Synth/Voice.h` owns one per
+voice and `PanOneParams.h` exposes it as a knob, so it is reachable from the
+front panel of the shipped instrument. Its header publishes nine measured
+numbers and its test is 387 lines against a 453 line header, the sixth
+lowest ratio in the suite.
+
+What is already visible before a single mutation, and what chose it:
+
+- `TiltTest::gainAt` builds a fresh `Tilt`, prepares it and sets the slope,
+  for every single measurement. So every number in the whole test is taken
+  from a filter in its initial state. `reset()` is never called, a slope is
+  never changed on a running filter, and those are the only two things
+  `Synth/Voice.h` ever does to it.
+- `magnitudeAt` is documented as exposed "because a test that wants to know
+  what the filter is supposed to do should be able to ask rather than
+  assume", and no test asks. The makeup gain is computed through it, so if
+  it is wrong the level is wrong.
+- The tolerance on the slope is 0.25 dB an octave against a header that
+  publishes three decimal places, and the level check allows 0.6 dB.
+
+### What was tried
+
+In progress.
+
+---
+
 ## 2026-12-23: the slot mix as the engine applies it, which nothing compiles
 
 ### What is being looked at
