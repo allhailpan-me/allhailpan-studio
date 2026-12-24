@@ -254,18 +254,31 @@ public:
         reads them back out of that tangent rather than trusting the request.
         What it does not do is prewarp the frequency it is asked about, and
         the running filter is the bilinear transform of the prototype, so the
-        two part company as the frequency approaches Nyquist. Measured, they
-        agree to 0.032 dB up to a twentieth of the sample rate and to 0.04 dB
-        up to a tenth of it, and then diverge: 0.29 dB at a fifth of the rate
-        at -3 an octave and 0.75 dB there at -6.
+        two part company as the frequency approaches Nyquist. Measured, on a
+        falling slope they agree to 0.032 dB up to a tenth of the sample rate
+        and then diverge, reaching 0.29 dB at a fifth of the rate at -3 an
+        octave and 0.75 dB there at -6.
+
+        Rising is worse, and for a reason worth knowing rather than a
+        tolerance worth widening: a rising slope shifts every pole up by half
+        the section spacing, so its top sections sit closer to Nyquist, which
+        is precisely where the prewarping this does not do is what matters.
+        Up to a tenth of the rate it is 0.147 dB at +3 an octave and 0.454 at
+        +6, against 0.032 falling.
 
         That is harmless where it is used and a trap where it is not. The
         makeup gain is taken at the geometric centre of the designed span,
-        which is 465 Hz at 48 kHz, a hundredth of the rate, so the
-        normalisation is unaffected. A caller asking this about the top of
-        the band is asking about the prototype and not about what it will
-        hear. `TiltTest` pins the agreement where it is relied on rather than
-        leaving the figure in this comment with nothing producing it.
+        which is 465 Hz at 48 kHz, a hundredth of the rate and so deep inside
+        the agreeing region: measured, the running filter really is unity
+        there to 0.004 dB on any falling slope, 0.010 at +3 an octave and
+        0.040 at +6. That is the number the normalisation is worth, and it is
+        two orders tighter than the 0.6 dB the level check allows, which is
+        why it is worth asking for separately.
+
+        A caller asking this about the top of the band is asking about the
+        prototype and not about what it will hear. `TiltTest` pins the
+        agreement where it is relied on rather than leaving the figure in this
+        comment with nothing producing it.
     */
     double magnitudeAt (double hz) const noexcept
     {

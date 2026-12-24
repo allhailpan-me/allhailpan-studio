@@ -25,6 +25,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -57,11 +58,25 @@ constexpr double pi = 3.14159265358979323846;
     sampled point off the top of the wave: the wavefolder's probe learned
     that the hard way and read 0.69 dB low with nothing wrong.
 */
-double gainAt (double rate, double slope, double hz)
+double gainAt (double rate, double slope, double hz,
+               const Fx::Tilt* existing = nullptr)
 {
+    // Normally a fresh filter. `existing` measures one that is already set up,
+    // by copy so that its state is not disturbed, which is how the check on a
+    // sample rate change asks a filter what it is doing without preparing it
+    // again and so re-applying the very thing it is testing for.
     Fx::Tilt tilt;
-    tilt.prepare (rate);
-    tilt.setSlope (slope);
+
+    if (existing != nullptr)
+    {
+        tilt = *existing;
+        tilt.reset();
+    }
+    else
+    {
+        tilt.prepare (rate);
+        tilt.setSlope (slope);
+    }
 
     const int settle = (int) (rate * 0.3);
     const int measure = (int) (rate * 0.3);
@@ -87,12 +102,48 @@ void theSlopeIsTheSlope()
 {
     std::printf ("the slope, measured\n");
 
-    for (double rate : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    // What each setting is allowed, from Tests/TiltProbe.cpp's measurement of
+    // all five rates rather than one blanket figure for every setting at one
+    // rate. The 2026-12-24 hardening night put this table here: before it, the
+    // slope was held to 0.25 dB an octave everywhere and the ripple to 0.2
+    // falling and 0.35 rising, which is three numbers doing the work of
+    // sixteen. Falling is held ten times tighter than it was, because falling
+    // is what the filter is specified for and it really does track to a few
+    // hundredths. Rising is held to what it actually achieves, which gets
+    // worse the harder it is pushed and is quoted that way in the header
+    // instead of being averaged into one figure that holds at +3 and nowhere
+    // else.
+    //
+    // Each bound is the worst of the five rates with about fifteen per cent
+    // over it, so a real regression fails and a libm that rounds differently
+    // does not. The old +3 ripple bound had 0.003 dB of margin on it.
+    struct Allowed { double asked, gradient, ripple; };
+
+    const Allowed allowed[]
+    {
+        { 0.0,  0.02, 0.03 },   // measures +0.001, ripple 0.013
+        { -1.5, 0.05, 0.19 },   // measures -1.479 to -1.486, ripple to 0.163
+        { -3.0, 0.05, 0.21 },   // measures -2.972 to -2.983, ripple to 0.181
+        { -4.5, 0.05, 0.12 },   // measures -4.472 to -4.487, ripple to 0.095
+        { -6.0, 0.05, 0.18 },   // measures -5.978 to -5.994, ripple to 0.147
+        { 1.5,  0.05, 0.16 },   // measures +1.471 to +1.481, ripple to 0.130
+        { 3.0,  0.10, 0.40 },   // measures +2.925 to +2.948, ripple to 0.347
+        { 4.5,  0.18, 0.80 },   // measures +4.358 to +4.400, ripple to 0.711
+        { 6.0,  0.28, 1.40 },   // measures +5.768 to +5.831, ripple to 1.246
+    };
+
+    // Every rate the studio opens a device at. 88.2 was missing, which is the
+    // one gap that matters in a list like this: the whole argument for
+    // designing the filter rather than copying a coefficient set is that the
+    // sets in circulation are specified at one rate.
+    for (double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
     {
         std::printf ("  at %.0f Hz\n", rate);
 
-        for (double wanted : { 0.0, -1.5, -3.0, -4.5, -6.0, 3.0 })
+        for (const Allowed& bound : allowed)
         {
+            const double wanted = bound.asked;
+
             // Across the range anybody listens in, kept clear of the ends of
             // the designed span where the response is legitimately turning
             // over into flat.
@@ -141,28 +192,16 @@ void theSlopeIsTheSlope()
                          " ripple %s dB\n",
                          wanted, gradient, show (worstRipple).c_str());
 
-            if (std::fabs (gradient - wanted) > 0.25)
+            if (std::fabs (gradient - wanted) > bound.gradient)
                 fail ("asked for " + show (wanted) + " dB an octave at "
-                      + show (rate) + " Hz and measured " + show (gradient));
+                      + show (rate) + " Hz and measured " + show (gradient)
+                      + ", outside the " + show (bound.gradient) + " allowed");
 
-            // Held by direction, because the two are not the same and
-            // pretending they are would mean one threshold loose enough to
-            // say nothing about the other.
-            //
-            // A falling slope, which is what pink and brown are and what
-            // the noise colour uses, stays inside 0.17 dB of its own line
-            // at every rate. A rising one is about three times that, and
-            // more sections do not help: one every octave and one every
-            // three quarters of an octave both measure 0.30, so what is
-            // left is not the staircase but the shelf transition sitting
-            // slightly differently when it rises. Said plainly in the
-            // header rather than averaged away here.
-            const double allowed = wanted > 0.0 ? 0.35 : 0.2;
-
-            if (worstRipple > allowed)
+            if (worstRipple > bound.ripple)
                 fail ("the response wanders " + show (worstRipple)
                       + " dB from its own straight line at " + show (wanted)
-                      + " dB an octave");
+                      + " dB an octave, outside the " + show (bound.ripple)
+                      + " allowed");
         }
     }
 }
@@ -332,6 +371,314 @@ void flatIsFlat()
         fail ("a slope of nothing is not transparent: off by " + show (worst));
 }
 
+//==============================================================================
+/** `reset()` really clears the state, which nothing asked before.
+
+    The whole of the rest of this file builds a fresh `Tilt` for every single
+    measurement, so until the 2026-12-24 hardening night every number in it came
+    from a filter in its initial state and `reset()` could have been an empty
+    function. Mutation 38 in `Research/tilt-mutations.py` empties it and the
+    suite passed.
+
+    It is not a no-op. `Synth/Voice.h` calls it on every note start, and the
+    lowest section of this cascade has its pole at 10 Hz, so a state left behind
+    decays over something like a tenth of a second. Measured, a voice reused
+    without the reset carries up to 0.0809 of full scale of the previous note
+    into the new one at brown, which is 21.8 dB down and still a hundredth of
+    that 73 ms later: a low frequency excursion arriving under the attack of
+    every note that happens to reuse a voice. A thump, in other words, which is
+    the fault CLAUDE.md's note about a DC offset into a gate is about.
+
+    Checked as a bit pattern rather than a tolerance, because the claim is
+    exact: a filter that has been reset is a filter in its initial state, so it
+    must answer the same input with the same bits as one that was just built.
+*/
+void resetClearsTheState()
+{
+    std::printf ("reset\n");
+
+    const double rate = 48000.0;
+
+    for (double slope : { 0.0, -3.0, -6.0, 4.5 })
+    {
+        Fx::Tilt used;
+        used.prepare (rate);
+        used.setSlope (slope);
+
+        std::mt19937 rng (4242);
+        std::uniform_real_distribution<double> white (-1.0, 1.0);
+
+        for (int i = 0; i < 200000; ++i)
+            used.process (white (rng));
+
+        used.reset();
+
+        Fx::Tilt fresh;
+        fresh.prepare (rate);
+        fresh.setSlope (slope);
+
+        // How far the two have to be fed before a difference could no longer
+        // be blamed on the state: several times the slowest section's own
+        // decay.
+        std::mt19937 again (99);
+        double worst = 0.0;
+
+        for (int i = 0; i < (int) (rate * 0.5); ++i)
+        {
+            const double in = white (again);
+            const double a = used.process (in);
+            const double b = fresh.process (in);
+
+            if (std::memcmp (&a, &b, sizeof (double)) != 0)
+                worst = std::max (worst, std::fabs (a - b));
+        }
+
+        std::printf ("    %+5.1f dB an octave: a reset filter answers a fresh one"
+                     " bit for bit%s\n", slope,
+                     worst > 0.0 ? "  NO" : "");
+
+        if (worst > 0.0)
+            fail ("after reset() the filter is not in its initial state at "
+                  + show (slope) + " dB an octave: off by " + show (worst));
+    }
+}
+
+/** A sample rate change keeps the slope, which nothing asked either.
+
+    `prepare` designs the cascade for the new rate and then re-applies the slope
+    the filter is already set to. Mutation 12 drops that last step and the whole
+    suite passed, because every measurement here sets the slope after preparing.
+
+    What makes it a fault rather than an untidiness is the one caller. The voice
+    pushes a slope only when the colour has moved:
+
+        if (slope != lastNoiseSlope) { lastNoiseSlope = slope; setSlope (slope); }
+
+    and `lastNoiseSlope` belongs to the voice, not to the filter. So a filter
+    that forgot its slope on a re-prepare would never be told again: every
+    patch's noise would turn white the moment somebody changed the sample rate
+    or the buffer size in Preferences, and stay white until they took hold of
+    the colour knob. Nothing would error and nothing would look wrong.
+*/
+void aSampleRateChangeKeepsTheSlope()
+{
+    std::printf ("the slope across a sample rate change\n");
+
+    for (double slope : { -3.0, -6.0 })
+    {
+        Fx::Tilt tilt;
+        tilt.prepare (48000.0);
+        tilt.setSlope (slope);
+
+        // Exactly what Synth::Voice::setSampleRate does to it, and nothing
+        // else: no second setSlope, because the voice does not make one.
+        tilt.prepare (96000.0);
+
+        if (tilt.getSlope() != slope)
+            fail ("a re-prepare forgot the slope: asked " + show (slope)
+                  + ", reports " + show (tilt.getSlope()));
+
+        // And the filter really does fall at it, rather than merely reporting
+        // it: the figure the engine would hear.
+        const double low = gainAt (96000.0, slope, 200.0, &tilt);
+        const double high = gainAt (96000.0, slope, 3200.0, &tilt);
+        const double perOctave = 20.0 * std::log10 (high / low) / 4.0;
+
+        std::printf ("    %+5.1f dB an octave asked before the change,"
+                     " %+6.3f measured after it\n", slope, perOctave);
+
+        if (std::fabs (perOctave - slope) > 0.1)
+            fail ("after a sample rate change the filter measures "
+                  + show (perOctave) + " dB an octave where " + show (slope)
+                  + " was asked for");
+    }
+}
+
+/** The designed response agrees with the filter it describes, where the filter
+    relies on it.
+
+    `magnitudeAt` is documented as exposed so that "a test that wants to know
+    what the filter is supposed to do should be able to ask rather than assume",
+    and until this check no test asked. It matters because the makeup gain is
+    computed through it: if the design and the filter disagreed at the
+    normalising frequency, every slope would move the level and the only thing
+    that would notice is the level check below, which allows 0.6 dB.
+
+    They do disagree, and the header now says where. `magnitudeAt` evaluates the
+    analogue prototype at the frequency asked for, while the running filter is
+    the bilinear transform of that prototype, so the two part company towards
+    Nyquist: 0.75 dB apart at a fifth of the sample rate at -6 an octave. The
+    normalisation is taken at a hundredth of the rate, which is deep inside the
+    region where they agree to a few hundredths. This check pins that region
+    rather than leaving the figure in a comment with nothing producing it.
+*/
+void theDesignAgreesWithTheFilter()
+{
+    std::printf ("the designed response against the running filter\n");
+
+    // Per direction, because the agreement is not one figure either. A rising
+    // slope shifts every pole up by half the section spacing, so its top
+    // sections sit closer to Nyquist, where the prewarping the prototype does
+    // not do is exactly what bites. Measured: falling agrees to 0.032 dB up to
+    // a tenth of the rate, +3 an octave to 0.147 and +6 to 0.454.
+    struct Agreement { double slope, acrossTheBand, atTheCentre; };
+
+    const Agreement agreement[]
+    {
+        { -1.5, 0.05, 0.02 },   // agrees to 0.022 across, 0.001 at the centre
+        { -3.0, 0.05, 0.02 },   // 0.032, 0.002
+        { -6.0, 0.05, 0.02 },   // 0.028, 0.004
+        { 3.0,  0.20, 0.02 },   // 0.147, 0.010
+        { 6.0,  0.55, 0.06 },   // 0.454, 0.040
+    };
+
+    for (double rate : { 48000.0, 192000.0 })
+    {
+        for (const Agreement& bound : agreement)
+        {
+            const double slope = bound.slope;
+
+            Fx::Tilt tilt;
+            tilt.prepare (rate);
+            tilt.setSlope (slope);
+
+            const double centre = std::sqrt (10.0 * rate * 0.45);
+
+            // At the normalising frequency itself, which is the one the makeup
+            // gain is taken at, and where the two must agree or the level moves
+            // with the slope.
+            const double atCentre = 20.0 * std::log10 (gainAt (rate, slope, centre));
+
+            if (std::fabs (atCentre) > bound.atTheCentre)
+                fail ("the normalising frequency is not unity at " + show (slope)
+                      + " dB an octave: " + show (atCentre) + " dB");
+
+            // And across the region the header claims agreement over.
+            double worst = 0.0;
+            double worstHz = 0.0;
+
+            for (double hz = 40.0; hz <= rate * 0.1; hz *= 2.0)
+            {
+                const double designed = 20.0 * std::log10 (tilt.magnitudeAt (hz)
+                                                             / tilt.magnitudeAt (centre));
+                const double measured = 20.0 * std::log10 (gainAt (rate, slope, hz));
+
+                if (std::fabs (designed - measured) > worst)
+                {
+                    worst = std::fabs (designed - measured);
+                    worstHz = hz;
+                }
+            }
+
+            std::printf ("    %.0f Hz, %+5.1f dB an octave: unity at the centre to"
+                         " %.3f dB, design and filter agree to %.3f dB up to a"
+                         " tenth of the rate\n",
+                         rate, slope, std::fabs (atCentre), worst);
+
+            if (worst > bound.acrossTheBand)
+                fail ("the designed magnitude and the running filter differ by "
+                      + show (worst) + " dB at " + show (worstHz) + " Hz, inside"
+                        " the band the makeup gain is taken from");
+        }
+    }
+}
+
+/** Setting a slope twice over gives the same filter as setting it once.
+
+    This pins the guard `setSlope` keeps. Where the poles sit depends on the
+    direction of the slope and not on its size, so a slope change that does not
+    cross zero leaves them alone and the tangents are not taken again. That
+    saves real work on a modulated colour, and it is only a saving and not a
+    change if the guard is forgotten exactly when the direction flips.
+
+    The method is two filters fed identical samples, where one of them is handed
+    an extra slope on the far side of zero before each real one. `setSlope` does
+    not touch the state, so the two differ only through their coefficients, and
+    a guard that failed to notice a direction change would leave the second
+    filter with the poles of the slope before it. Compared as bit patterns,
+    because "the same filter" is an exact claim.
+*/
+void settingASlopeTwiceOverChangesNothing()
+{
+    std::printf ("the guard on the pole design\n");
+
+    const double rate = 48000.0;
+
+    Fx::Tilt plain;
+    Fx::Tilt detoured;
+    plain.prepare (rate);
+    detoured.prepare (rate);
+
+    std::mt19937 rng (31337);
+    std::uniform_real_distribution<double> white (-1.0, 1.0);
+
+    long compared = 0;
+    double worst = 0.0;
+
+    for (int step = 0; step < 240; ++step)
+    {
+        // A sweep that crosses zero in both directions, which is the only
+        // place the guard can be wrong, and that sits exactly on zero twice.
+        const double slope = -6.0 * std::cos (2.0 * pi * (double) step / 80.0);
+
+        plain.setSlope (slope);
+
+        // The same slope, but reached from the other side of zero, so the
+        // guard has to have noticed.
+        detoured.setSlope (-slope - (slope == 0.0 ? 1.0 : 0.0));
+        detoured.setSlope (slope);
+
+        for (int i = 0; i < 64; ++i)
+        {
+            const double in = white (rng);
+            const double a = plain.process (in);
+            const double b = detoured.process (in);
+
+            ++compared;
+
+            if (std::memcmp (&a, &b, sizeof (double)) != 0)
+                worst = std::max (worst, std::fabs (a - b));
+        }
+    }
+
+    std::printf ("    %ld samples over a slope sweep through zero, reached"
+                 " directly and from the far side: %s\n",
+                 compared, worst > 0.0 ? "they differ" : "bit identical");
+
+    if (worst > 0.0)
+        fail ("reaching a slope from the other side of zero gives a different"
+              " filter: off by " + show (worst));
+}
+
+/** The slope is clamped, and the clamp is what the header says it is. */
+void theSlopeIsClamped()
+{
+    std::printf ("the clamp\n");
+
+    Fx::Tilt tilt;
+    tilt.prepare (48000.0);
+
+    for (double asked : { 12.5, 50.0, 1.0e6 })
+    {
+        tilt.setSlope (asked);
+
+        if (tilt.getSlope() != 12.0)
+            fail ("asked for " + show (asked) + " dB an octave and the filter"
+                    " reports " + show (tilt.getSlope()) + " rather than 12");
+    }
+
+    for (double asked : { -12.5, -50.0, -1.0e6 })
+    {
+        tilt.setSlope (asked);
+
+        if (tilt.getSlope() != -12.0)
+            fail ("asked for " + show (asked) + " dB an octave and the filter"
+                    " reports " + show (tilt.getSlope()) + " rather than -12");
+    }
+
+    std::printf ("    held to twelve decibels an octave either way\n");
+}
+
 void nothingUnreasonableBreaksIt()
 {
     std::printf ("out of range use\n");
@@ -372,6 +719,11 @@ int main()
     theSlopeIsTheSlope();
     theSlopeDoesNotMoveTheLevel();
     minusThreeIsPink();
+    resetClearsTheState();
+    aSampleRateChangeKeepsTheSlope();
+    theDesignAgreesWithTheFilter();
+    settingASlopeTwiceOverChangesNothing();
+    theSlopeIsClamped();
     nothingUnreasonableBreaksIt();
 
     std::printf ("\n");
