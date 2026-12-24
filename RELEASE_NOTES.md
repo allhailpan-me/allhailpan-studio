@@ -31,6 +31,40 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.14.0
 
+**Each send has its own pan now, so a reverb no longer arrives wherever the
+part is sitting.**
+
+Pan a guitar hard left and send it to a reverb, and until now the reverb came
+back hard left too, because a send has always been a copy of the strip taken
+after the pan knob. That is right for a lot of things and wrong for the most
+ordinary reverb move there is: you want the part on one side and the wet return
+spread across the middle. There was nothing in here that could do it.
+
+There is a pan slider under each send's amount now, with a small button beside
+it that says link or own. Link is what every send in every project you have
+saved is already doing: it follows the strip, so nothing you have mixed moves
+and the slider just shows you where the strip is sitting. Press it to own and
+the slider becomes the send's own position, and the send stays where you put it
+whatever the strip's pan does afterwards. Press it back and it follows again;
+the position you set is kept, so switching back to own brings it back rather
+than starting from the middle. Whether the control is a balance or a panner, and
+which law it follows, is the strip's own setting, because a send is a copy of
+the same source and what that source is cannot differ between them.
+
+Two things worth knowing. A pre fader send has never carried the strip's pan,
+which is part of what pre fader is for, so with link on there its slider is
+showing you the strip and the send is carrying none of it; switch to own and you
+can place it. And moving a send's pan while something is playing travels like
+every other control in here rather than jumping, including switching the link,
+which is a thing you will do while listening to the reverb that is in the wrong
+place.
+
+A project saved with a send moved off the strip will not open in v0.14.0 or
+earlier, which is deliberate: an older build would drop the position and play
+you a send nailed back to wherever the part is panned, which on a hard panned
+guitar is the whole width of the image. That is now the fourth setting in a row
+in that position, with the slot mix, the width and the VCA masters.
+
 **Every effect slot has a Mix control, which is what parallel compression has
 always needed and what this studio had no way of doing at all.**
 
