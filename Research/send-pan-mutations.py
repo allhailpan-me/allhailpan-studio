@@ -54,6 +54,26 @@ TESTS = ["SendPanTest.cpp", "SendTapTest.cpp"]
 
 # (short name, what it breaks, header, text to find, text to put there)
 MUTATIONS = [
+    # ---- whether the stage runs at all ------------------------------------
+    # Added after the 2026-12-24 audit, which found both of these surviving the
+    # whole suite while neither is a no-op in the engine: inverted, a linked
+    # post fader send on an off centre strip reports itself transparent, the
+    # mixing loop skips the pan, and the send carries no pan at all.
+    ('transparency inverted', 'the pan stage is skipped exactly where it is needed',
+     'SendPan.h',
+     '        return g.left == 1.0 && g.right == 1.0;',
+     '        return g.left != 1.0 || g.right != 1.0;'),
+
+    ('transparency given a tolerance', 'a send a rounding step off unity is skipped',
+     'SendPan.h',
+     '        return g.left == 1.0 && g.right == 1.0;',
+     '        return std::abs (g.left - 1.0) < 1.0e-9 && std::abs (g.right - 1.0) < 1.0e-9;'),
+
+    ('transparency reads one leg only', 'a pan on the right leg alone is skipped',
+     'SendPan.h',
+     '        return g.left == 1.0 && g.right == 1.0;',
+     '        return g.left == 1.0;'),
+
     # ---- which position the stage uses, which is the whole control --------
     ('target branches swapped', 'a linked send pans itself and an unlinked one follows the strip',
      'SendPan.h',

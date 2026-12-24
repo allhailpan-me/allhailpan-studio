@@ -997,6 +997,18 @@ private:
             pan.onValueChange = [this]
             {
                 owner.engine.insert (index).pan.store ((float) pan.getValue());
+
+                // A send that is following this strip shows this position
+                // rather than its own, so moving this has to move that: without
+                // it the slider underneath went on showing where the pan used
+                // to be, while its own tooltip said it was showing the strip's
+                // position. It corrected itself on the next strip selection,
+                // which is the shape of stale readout this project keeps
+                // finding. No reentrancy to guard: refreshSends sets the send
+                // sliders with dontSendNotification.
+                if (index == owner.selected)
+                    owner.refreshSends();
+
                 owner.edited();
             };
 

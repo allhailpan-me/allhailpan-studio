@@ -183,13 +183,20 @@ namespace SendPan
     /** Whether a pan stage does nothing at all, so the mixing loop can leave
         it out.
 
-        The common case by a long way, and it will stay so: every send in every
-        project saved before this existed follows the strip, and at the pre
-        fader tap following the strip is exactly unity. Compared against one
-        rather than against a tolerance, because the question is whether the
-        multiply can be skipped and only an exact one can be. A gain a rounding
-        step away from unity is a multiply that has to happen, which is the same
-        discipline `StereoWidth::isUnity` applies next door.
+        Two cases reach it, and an audit corrected the first version of this
+        paragraph for claiming more: a linked PRE fader send, which is exactly
+        unity under every mode and law, and a linked send on a strip whose pan
+        is centred, which is unity under a balance control and under a
+        compensated panner law. A linked POST fader send on an off centre strip
+        is not transparent, and the post fader tap is the default, so the skip
+        is not "every send in every project saved before this existed": it is
+        every send whose strip is centred, plus every pre fader one.
+
+        Compared against one rather than against a tolerance, because the
+        question is whether the multiply can be skipped and only an exact one
+        can. A gain a rounding step away from unity is a multiply that has to
+        happen, which is the same discipline `StereoWidth::isUnity` applies next
+        door.
 
         It is asked of the gains rather than of the `Control`, because a send
         that follows a panned strip has a `Control` at centre and a stage that

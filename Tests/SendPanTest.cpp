@@ -789,6 +789,85 @@ void checkCopyGuard (Sink& sink)
 // which is what every send in every project saved before this header existed
 // was doing. The flag is stored as "has its own panner" for exactly this
 // reason, so the default has to be checked rather than read.
+// WHETHER THE STAGE CAN BE SKIPPED, which is the guard that decides whether the
+// pan multiply happens at all.
+//
+// It had no check and no mutation entry in the first version of this file, and
+// an audit proved what that cost: inverting the comparison, and replacing it
+// with a tolerance, both SURVIVED the whole suite. Neither is a no-op in the
+// engine. Inverted, a linked post fader send on an off centre strip reports
+// itself transparent with its ramps settled, the mixing loop skips the stage,
+// and the send carries no pan at all: precisely the regression the whole
+// feature undoes, with every test passing.
+//
+// So the exactness is asserted from both sides: unity is transparent, and the
+// nearest representable double to unity on either leg is not.
+void checkTransparency (Sink& sink)
+{
+    sink.check (SendPan::isTransparent (SendPan::unity()),
+                "unity is not reported transparent");
+    sink.check (SendPan::isTransparent ({ 1.0, 1.0 }), "a unity pair is not reported transparent");
+
+    // Both signs of zero, since a position of -0.0 is reachable and the pair it
+    // gives must still be judged by value rather than by bits.
+    sink.check (SendPan::isTransparent ({ 1.0 + -0.0, 1.0 }),
+                "unity reached past a negative zero is not reported transparent");
+
+    const double justUnder = std::nextafter (1.0, 0.0);
+    const double justOver  = std::nextafter (1.0, 2.0);
+
+    // One rounding step is a multiply that has to happen. A tolerance here
+    // would skip it, which is a send a rounding step away from where it was
+    // told to be and nothing to say so.
+    sink.check (! SendPan::isTransparent ({ justUnder, 1.0 }),
+                "a left gain one step under unity is reported transparent");
+    sink.check (! SendPan::isTransparent ({ 1.0, justUnder }),
+                "a right gain one step under unity is reported transparent");
+    sink.check (! SendPan::isTransparent ({ justOver, 1.0 }),
+                "a left gain one step over unity is reported transparent");
+    sink.check (! SendPan::isTransparent ({ 1.0, justOver }),
+                "a right gain one step over unity is reported transparent");
+
+    // The cases the engine actually meets, which is what makes the two
+    // assertions above more than arithmetic. A hard panned balance pair and a
+    // compensated panner's own ceiling must both be refused, and a centred pair
+    // under every mode and law must be accepted exactly when it is unity.
+    sink.check (! SendPan::isTransparent ({ 1.0, 0.0 }),
+                "a hard panned pair is reported transparent");
+    sink.check (! SendPan::isTransparent ({ 1.0, 0.25 }),
+                "an off centre balance pair is reported transparent");
+    sink.check (! SendPan::isTransparent ({ 0.0, 1.4142135623730951 }),
+                "a compensated panner's hard pair is reported transparent");
+
+    int transparentCentres = 0;
+
+    for (const auto mode : modes)
+        for (const auto law : allLaws())
+        {
+            const auto centred = PanLaw::gains (mode, law, SendPan::centre);
+            const bool unity   = centred.left == 1.0 && centred.right == 1.0;
+
+            sink.check (SendPan::isTransparent (centred) == unity,
+                        "isTransparent disagrees with the pair a centred position gives");
+
+            if (unity)
+                ++transparentCentres;
+        }
+
+    // Both answers have to occur over that sweep, or the equality above is
+    // being satisfied by one of them alone: the uncompensated laws are 3 dB
+    // down on both legs at centre and are not transparent, which is the same
+    // fact "unity is not centre" is about.
+    const int total = (int) ((sizeof (modes) / sizeof (modes[0])) * allLaws().size());
+
+    sink.check (transparentCentres > 0 && transparentCentres < total,
+                "a centred position is transparent under all laws or none: "
+                  + num ((double) transparentCentres) + " of " + num ((double) total));
+
+    std::printf ("  transparency: a centred position is unity under %d of %d mode and law pairs\n",
+                 transparentCentres, total);
+}
+
 void checkDefaults (Sink& sink)
 {
     const SendPan::Control fresh {};
@@ -1027,6 +1106,9 @@ int main()
 
     std::printf ("8. the defaults, which are what every saved project is\n");
     checkDefaults (real);
+
+    std::printf ("8b. whether the stage can be skipped\n");
+    checkTransparency (real);
 
     std::printf ("9. the chain\n");
     checkSample (real);

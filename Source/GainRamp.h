@@ -508,10 +508,14 @@ namespace GainRamp
 
         Split nextSplit (const Targets& t, double levelStep, double panStep) noexcept
         {
-            // The level first, because the pan ramps must be advanced after it
-            // whichever caller asked: a ramp advanced in a different order
-            // would give a different sample, and both callers run on the same
-            // block.
+            // Four independent ramps, each advanced exactly once per sample.
+            // The ORDER is immaterial and an audit proved it, by moving the pan
+            // advances ahead of the level and watching every test pass: a Ramp
+            // reads only its own value, its target and the step. What matters
+            // is the COUNT, which is why `next` is written in terms of this
+            // rather than beside it: a caller that wanted the level and the
+            // pair from two separate calls would advance all four twice and
+            // give the copy and the strip two different halves of one move.
             const double level = solo.next (t.solo, levelStep) * fader.next (t.fader, levelStep);
 
             return { level,
@@ -540,8 +544,10 @@ namespace GainRamp
         }
 
         /** What `gains` is made of, for the caller that needs the level without
-            the pan. The settled counterpart of `nextSplit`, and written the
-            same way round for the same reason. */
+            the pan. The settled counterpart of `nextSplit`, which advances
+            nothing, so the only thing this has to get right is the
+            decomposition itself: GainRampTest pins it by asserting that the
+            pair is the level times each pan gain. */
         Split splitGains() const noexcept
         {
             return { solo.value * fader.value, left.value, right.value };

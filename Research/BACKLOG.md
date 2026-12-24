@@ -1270,18 +1270,45 @@ four products does.
 
 **The decision, and it is this project's rather than the literature's:**
 
-- **Linked means the send carries the strip's panned output**, which is exactly
-  what every send in this studio has always done. So the default costs nothing,
-  changes no saved project and adds no arithmetic to the common case.
-- **Unlinked means the send is taken before the pan and panned by its own
-  position**, under the same law and the same mode the strip's own pan control
-  is set to. Only the position is independent, which is Logic's "pan type and
-  position" link read the one way that does not invent a second mode setting:
-  the send is a copy of the same source material, so what the source is, a mono
-  signal to place or a stereo recording to balance, cannot differ between them.
+**Corrected after the audit, which found this entry describing a design that was
+considered and not the one built.** The two bullets here first read "linked means
+the send carries the strip's panned output" and "unlinked means the send is taken
+before the pan", which would have been two code paths and a source buffer that
+changed under a link toggle, and a link toggle is a thing somebody does while
+listening. What was built is uniform, and the third bullet is why.
+
+- **The pan is a stage of the send's own, always.** Every send is taken before
+  the pan: out of the pre fader copy at the pre fader tap and out of a new post
+  fader, pre pan copy at the post fader tap, with the stage applying a pair of
+  gains to it.
+- **Following the strip means the stage reproduces what that tap carried before
+  it existed**, which is the strip's own pair at the post fader tap and exactly
+  unity at the pre fader one. That is why no saved project moves. Not "centre",
+  which is unity only under some of the laws: see `SendPan.h`.
+- **Which is why it is uniform rather than two paths.** Switching the source
+  buffer on a link toggle would be a step in the middle of whatever is playing
+  that no ramp can cover, and the one thing a new control in this studio must
+  not do is click when it is used. One buffer and one ramped pair makes a link
+  toggle a pan move like any other.
+- **Its own position means the send's position**, under the same law and the
+  same mode the strip's pan control is set to. Only the position is independent,
+  which is Logic's "pan type and position" link read the one way that does not
+  invent a second mode setting: the send is a copy of the same source material,
+  so what that source is, a mono signal to place or a stereo recording to
+  balance, cannot differ between them.
 - **The direction is one way, following Pro Tools, Logic and Cubase rather than
   Ardour.** A send's knob that silently moves the strip's pan is a surprise, and
   three of the four references disable or merely follow rather than share.
+
+**What it costs, stated rather than left to be found.** A send's own samples are
+no longer bit identical to the release before this: the pan is now associated as
+`(source * level) * pan` where it was `source * (level * pan)`, which differs in
+the last bit on about a third of samples, plus a rounding of the level that
+depends on which of the two gain branches a block took. About one part in ten
+million, below every meter in the studio and below the dither on any export, and
+it is the price of the pan being a stage rather than something a buffer carries.
+The strip's own output is unchanged bit for bit, and the audit established that
+by reading the multiply rather than by trusting this sentence.
 
 The property that whole design rests on, and that the test asserts: **an
 unlinked send whose position equals the strip's must come out bit identical to
@@ -1311,6 +1338,113 @@ and it is the check a double application cannot pass.
 - **A width control on the send**, which Ardour's 2 in 2 out panner carries and
   its stereo balance panner does not. The strip has a width of its own and the
   send is taken after it.
+
+### What the audit found, which was the transient behaviour and not the steady state
+
+The auditor could not fault the steady state. It traced the strip's own output
+and confirmed it is bit identical to `main`, confirmed a linked pre fader send is
+exactly unity and skipped, and enumerated the two copy guards by hand over every
+tap transition and both destination arms to establish that `routeSends` can never
+read a copy `processInsert` declined. It also checked the JUCE assumptions
+against the real 9.0.3 headers rather than against memory, which is what this
+project asks: `getBoolAttribute` returns the caller's default only for an absent
+attribute, `getDoubleAttribute` the same, `readDoubleValue` does return a quiet
+NaN for text beginning `nan`, and `pan-own` is a legal identifier.
+
+What it found was in the transients, and two of them were audible.
+
+**One. The pan was applied on top of the tap crossfade, so a linked send changing
+tap was no longer a convex combination of two steady states.** The identity the
+first version rested on is true of the arithmetic and false of the premise:
+multiplying a convex sum by one gain per channel is exact, and the gain it
+multiplied the DEPARTING side by was the pan belonging to the tap being arrived
+at. For a send following the strip the pan is part of each side's resolved state
+and it differs between the two taps, unity at one and the strip's pair at the
+other. Measured, with the strip in pan mode under a compensated law and the fader
+down: 1.90, 2.59 and 3.01 dB above the louder of the two steady states at -3,
+-4.5 and -6 dB compensated, bounded by the law's own reciprocal centre gain. In
+balance mode, which is the default, there is no overshoot and the departing leg
+instead collapses over the pan's millisecond and a half rather than the
+crossfade's five, which is not the trajectory the crossfade exists to guarantee.
+Fixed by holding the departing tap's pan and latching the arriving one, exactly
+as the level beside it is held and latched, so each side is a resolved steady
+state again.
+
+**Two. The send's pan ramps were not latched on any of the four paths that latch
+the level ramp and leave.** The header claimed a linked send follows the strip
+sample for sample because "both ramps start from the same pair, chase the same
+target and move by the same amount". The second and third clauses are true and
+the first was the one nothing was keeping: the strip's pan ramps advance in
+`processInsert` on every block and the send's advance only on a block that
+reaches the pan stage. So a strip whose pan was moved while a send sat with no
+destination held a pan from before the move, and pointing that send somewhere
+faded it in on the wrong side and swung it across over the next millisecond and a
+half, arriving through `sendAlign` up to 85 ms after the click that caused it.
+Fixed with a `settlePan` called on every path out of that loop that feeds
+nothing, which is the treatment the level ramp already had.
+
+**Three. `isTransparent` had no test and no mutation entry**, and it is the guard
+that decides whether the pan multiply happens at all. The auditor mutated it two
+ways, inverted and given a tolerance, compiled with the sanitizers as
+`Tests/run.sh` has them, and both SURVIVED the whole suite. Neither is a no-op in
+the engine: inverted, a linked post fader send on an off centre strip reports
+itself transparent with its ramps settled, the stage is skipped, and the send
+carries no pan at all, which is precisely the regression this feature undoes. The
+test now asserts the exactness from both sides and three mutations are in the
+script.
+
+**Four, and it is the one worth the most as a habit.** The paragraph above
+`isTransparent` justified the skip by saying it was "the common case by a long
+way: every send in every project saved before this existed follows the strip, and
+at the pre fader tap following the strip is exactly unity". The first clause is
+true, and the second cites the tap that is NOT the default, so the sentence
+reasoned correctly about the pre fader tap and concluded about every send. The
+skip is in fact every send whose strip is centred, plus every pre fader one. That
+is the same shape as the sentence this file already keeps from the spectrum
+research, which reasoned correctly about a bin and concluded about a band.
+
+**Five. This entry described the design that was rejected on the way**, which is
+corrected above with the correction left visible.
+
+**Six. The post fader, pre pan copy was taken by every insert on every block of
+every project**, sends wired or not, because the post fader tap is the default and
+the predicate asked nothing else. About 1.4 million float copies a second at
+48 kHz, paid by somebody who has never touched a send. Narrowed on the
+destination, which the pre fader copy deliberately is not, with the asymmetry and
+its reason written at both.
+
+**Seven. `SendTap.h` was left substantially stale by this change**, including
+`carriesPan`, which the audit was asked to suspect and which deserved it. That
+header said the engine "applies the fader, the pan and the cut in one multiply"
+and that there is therefore "no tap here that carries the fader without the pan",
+and predicted that "the day a per send panner arrives it is `carriesPan` that
+stops being the same question as `carriesFader`". The day arrived on this branch
+and nothing in the header moved. It now says which of its two functions is a
+claim about a buffer and which is a claim about what a send ends up carrying.
+
+**Eight. `GainRamp::nextSplit` carried a reason that is not true**, that the level
+has to be advanced before the pan because "a ramp advanced in a different order
+would give a different sample". The auditor moved the pan advances ahead of the
+level and watched every test pass: four independent ramps, each reading only its
+own value, so the order is immaterial and the COUNT is the thing that matters. A
+reader who believed that sentence would have gone looking for a sequencing hazard
+that is not there.
+
+**Nine. The linked send's pan slider was a readout of the strip's pan that nothing
+updated when the strip's pan moved**, so moving a strip's pan left the slider
+under it showing the old position while its own tooltip said it was showing the
+strip's. Fixed at the strip's own handler.
+
+Also found and fixed: `latchGainRamps` cleared the pre fader copy's ready flag and
+not the pre pan one, defending one of two buffers in the same position for no
+stated reason; `ctl.panMode` was read twice per insert per block, so a mode change
+landing between the two reads would have mixed one block with the strip under one
+mode and an unlinked send under the other, which is the two opinions about one
+atomic that every latch in `processInsert` exists to refuse; `prepare`'s unity
+latch of the pan ramps was described as preventing a send being "silent for ever"
+when `latchGainRamps` relatches them at the end of the same function, so it is
+silent for no blocks at all; and the claim that the two gain branches produce the
+same copy bit for bit, which they do not.
 
 ### What could not be sourced, named as such
 

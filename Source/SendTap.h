@@ -47,22 +47,29 @@
     Main Pan)", Cubase's Link Panners, Ardour's `link-send-and-route-panner`.
 
     Which settles what this engine already is rather than only what it gains.
-    `AudioEngine::processInsert` applies the fader, the pan and the cut in one
-    multiply and `routeSends` copies out of the result, so the send this studio
-    has always had is a **post fader, post pan** send in Reaper's exact sense:
-    a named, documented, default behaviour rather than an accident. The new tap
-    skips that whole multiply, which is Reaper's "Pre-Fader (Post FX)" exactly.
+    The send this studio has always had is a **post fader, post pan** send in
+    Reaper's exact sense: a named, documented, default behaviour rather than an
+    accident. The new tap skips the fader and the pan both, which is Reaper's
+    "Pre-Fader (Post FX)" exactly.
 
     The asymmetry is therefore deliberate and is not something to apologise for
-    in a later tidy up: a post fader send here carries the strip's pan because
-    it is copied out of the panned buffer, and a pre fader send does not,
-    because it is copied out of the buffer before it. That is precisely the
-    distinction Reaper's two names assert. A per send panner is a separate
-    feature, and if one is ever added the established default is to follow the
-    strip (Ardour's `link-send-and-route-panner` ships true), which means
-    applying the same pan gains to the send's own copy rather than reading the
-    panned buffer. Those are not the same code path and they differ by a pan
-    law, so keep them straight.
+    in a later tidy up: a post fader send here carries the strip's pan and a pre
+    fader send does not. That is precisely the distinction Reaper's two names
+    assert.
+
+    **HOW it carries it changed on 2026-12-24, and this paragraph is the one to
+    read before trusting any sentence in this header about buffers.** Until then
+    `processInsert` applied the fader, the pan and the cut in one multiply and
+    `routeSends` copied out of the result, so a post fader send carried the pan
+    by being a copy of a panned buffer. The per send panner this header predicted
+    then arrived, and it could not be built that way: a panner on top of that
+    copy applies a law twice. So the pan became a stage of the send's own, and
+    `routeSends` now reads a post fader, PRE PAN copy and applies a pair of gains
+    to it, which for a send following the strip is the strip's own pair. The
+    behaviour each tap carries is unchanged, which is why no saved project moved.
+    What changed is that there is now a buffer carrying the fader without the
+    pan, which the paragraph on `carriesFader` and `carriesPan` below says there
+    is not. See `SendPan.h`, which owns all of it.
 
     A TAP POINT MUST NEVER REACH THE COMPENSATION GRAPH
 
@@ -194,20 +201,31 @@ namespace SendTap
     }
 
     //==========================================================================
-    /** Whether the strip's fader and pan are in the copy this tap takes.
+    /** Whether the strip's fader and pan reach a send at this tap.
 
-        Both answers come from the one fact that the engine applies all three in
-        a single multiply, so there is no tap here that carries the fader
-        without the pan or the other way round. They are two functions rather
-        than one because they are two claims about the behaviour, they are what
-        the test names, and the day a per send panner arrives it is
-        `carriesPan` that stops being the same question as `carriesFader`.
+        The two were once one question, because the engine applied both in a
+        single multiply and a send was a copy of the result. **That day came**:
+        the per send panner the paragraph above describes arrived on 2026-12-24,
+        and these two are no longer claims about the same thing.
+
+        `carriesFader` is still a statement about the buffer: the post fader
+        copy has the fader and the cut in it and the pre fader copy does not.
+
+        `carriesPan` is now a statement about what a send ENDS UP carrying, not
+        about what its source buffer holds. Neither buffer holds the pan any
+        more. What it answers is the one question the link turns on: what
+        following the strip has to reproduce at this tap, which is the strip's
+        own pair at the post fader tap and exactly unity at the pre fader one.
+        `SendPan::target` is its only caller outside the tests, and SendPan.h
+        is where that is argued.
     */
     inline bool carriesFader (Tap tap) noexcept  { return tap == Tap::postFader; }
     inline bool carriesPan   (Tap tap) noexcept  { return tap == Tap::postFader; }
 
     /** Which of the two buffers a send at this tap is copied out of: the one
-        taken before the multiply, or the insert's own output after it.
+        taken before the fader, or the post fader, pre pan one. Neither is the
+        insert's own output any more, which it was until the pan became a stage
+        of the send's own: see the paragraph on that above.
 
         A one line function because of what inverting it would do rather than
         because it earns its own name. It is the quietest possible breakage of
