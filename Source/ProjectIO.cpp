@@ -274,7 +274,34 @@ namespace
     // Written for every insert including the master, like the width and unlike
     // the trim, because the master has effect slots of its own and a blend on a
     // bus compressor is the most ordinary use of this control there is.
-    constexpr int formatVersion = 18;
+    // 19 adds a pan per send, and the link to the strip's own pan that decides
+    // whether it is used. SendPan.h has the four references, the three ways
+    // they spell the link, and the question this engine had to answer that none
+    // of them asks.
+    //
+    // Two attributes, and both are written for every send that has a
+    // destination. The position is saved even while the send is following the
+    // strip, so that unlinking tomorrow finds the position the send was left at
+    // rather than centre; Ardour keeps its unlinked position in state for the
+    // same reason (Delivery::get_state, delivery.cc:494-497). Both absent,
+    // which is every project written before this existed, is a send following
+    // the strip from centre, which is exactly what those sends were doing:
+    // following the strip reproduces each tap's own behaviour rather than
+    // approximating it, so an older project opens and sends identically.
+    //
+    // What an older build does with it is the 16, 17 and 18 case. It drops both
+    // attributes, so a reverb send somebody had placed off to one side comes
+    // back nailed to wherever the strip is panned, which on a hard panned
+    // guitar is the whole width of the image. That is audible and it is not a
+    // preference, so the bump is what stops the previous release opening the
+    // file and sounding plausible. It is the fourth setting in a row in that
+    // position, which is worth knowing when the notes are written.
+    //
+    // Not written for insert 0, because the master has no send of its own:
+    // ProjectIO writes a send element only for a send with a destination and
+    // insert 0 has none, which is the same reason updateSolo leaves its row
+    // empty.
+    constexpr int formatVersion = 19;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -709,6 +736,14 @@ void ProjectIO::resetEngine (AudioEngine& engine)
             // inherited by the next project the moment somebody points that
             // send somewhere.
             ctl.sendTap[(size_t) k].store (SendTap::defaultTap);
+
+            // And the pan, which leaks exactly as far: a send moved off the
+            // strip's pan in one session, left on a strip with no destination,
+            // and inherited by the next project the moment somebody points that
+            // send somewhere. Both halves of it, because following the strip
+            // from a position of centre is what a new project means.
+            ctl.sendPan[(size_t) k].store ((float) SendPan::centre);
+            ctl.sendPanOwn[(size_t) k].store (SendPan::Control{}.ownPanner);
         }
         for (auto& b : ctl.bypass)
             b.store (false);
@@ -1066,6 +1101,16 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
                 // absent case is still handled on load, which is what every
                 // project saved before this existed looks like.
                 send->setAttribute ("tap", SendTap::tapToStored (ctl.sendTap[(size_t) k].load()));
+
+                // The pan, always and both halves of it, for the reason above
+                // and one of its own: the position is saved even while the send
+                // is following the strip, so that unlinking a send in a project
+                // reopened tomorrow finds the position it was left at rather
+                // than centre. Ardour saves its unlinked position separately
+                // from the link flag for the same reason (Delivery::get_state,
+                // delivery.cc:494-497).
+                send->setAttribute ("pan", (double) ctl.sendPan[(size_t) k].load());
+                send->setAttribute ("pan-own", ctl.sendPanOwn[(size_t) k].load() ? 1 : 0);
             }
 
         for (int k = 0; k < kNumFxSlots; ++k)
@@ -1614,6 +1659,24 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                 // version cannot model.
                 engine.setSendTap (i, k, SendTap::tapFromStored (
                     send->getIntAttribute ("tap", SendTap::tapToStored (SendTap::defaultTap))));
+
+                // The pan, afterwards and for the same reason: it recomputes
+                // nothing either. Both attributes absent, which is every
+                // project written before this existed, reads as a send
+                // following the strip from centre, which is exactly what those
+                // projects were doing.
+                //
+                // The position goes through the engine, which makes it sound
+                // before it is stored: getDoubleAttribute hands back the
+                // caller's default only when the attribute is ABSENT, and
+                // String::getDoubleValue gives a quiet NaN for text beginning
+                // "nan", so a hand typed one arrives here as a NaN and a clamp
+                // in front of it would be a pair of comparisons that are all
+                // false. SendPan::sanitise is what refuses it. See the open
+                // question in Research/BACKLOG.md about the rest of this loop,
+                // which this attribute deliberately does not wait for.
+                engine.setSendPan (i, k, (float) send->getDoubleAttribute ("pan", SendPan::centre));
+                engine.setSendPanOwn (i, k, send->getBoolAttribute ("pan-own", SendPan::Control{}.ownPanner));
             }
 
             for (auto* fx : e->getChildWithTagNameIterator ("FX"))

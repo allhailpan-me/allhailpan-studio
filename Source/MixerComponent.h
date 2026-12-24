@@ -204,6 +204,42 @@ public:
             tap->setWantsKeyboardFocus (false);
             tap->onClick = [this, k] { toggleSendTap (k); };
             addAndMakeVisible (tap);
+
+            // WHERE THIS SEND SITS IN THE STEREO FIELD. The same slider class
+            // the strip's own pan uses, so the two read and are typed into
+            // identically: a send is placed in the same field by the same
+            // words. SendPan.h has what the control means and where it came
+            // from.
+            auto* pan = sendPan.add (new PanSlider());
+            pan->setSliderStyle (juce::Slider::LinearHorizontal);
+            pan->setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 20);
+            pan->setRange (-1.0, 1.0, ControlText::panStep);
+            pan->setDoubleClickReturnValue (true, SendPan::centre);
+            pan->setColour (juce::Slider::trackColourId, Ahp::bone);
+            pan->setColour (juce::Slider::backgroundColourId, Ahp::panel3);
+            pan->setColour (juce::Slider::textBoxTextColourId, Ahp::bone);
+            pan->setColour (juce::Slider::textBoxOutlineColourId, Ahp::panel3);
+            pan->setColour (juce::Slider::textBoxBackgroundColourId, Ahp::panel2);
+            pan->setColour (juce::Slider::textBoxHighlightColourId, Ahp::panel3);
+            pan->setWantsKeyboardFocus (false);
+            pan->onValueChange = [this, k] { pushSendPan (k); };
+            addAndMakeVisible (pan);
+
+            // And whether it is used at all. A button rather than a menu item,
+            // for the reason the tap button is one: a send stuck to a strip's
+            // pan is something to see at a glance while mixing, not something
+            // to go and find out.
+            //
+            // The direction is one way, which is three of the four references
+            // against Ardour: while this is on, the slider beside it shows what
+            // the strip is doing and cannot be moved. Pro Tools does exactly
+            // that with its FMP button, whose own help says the send window's
+            // pan controls "become unavailable".
+            auto* link = sendPanLink.add (new juce::TextButton());
+            link->setWantsKeyboardFocus (false);
+            link->setClickingTogglesState (true);
+            link->onClick = [this, k] { toggleSendPanLink (k); };
+            addAndMakeVisible (link);
         }
 
         routing.setColour (juce::Label::textColourId, Ahp::muted);
@@ -490,6 +526,56 @@ public:
                        "project setting on a strip's own menu, and it is off."));
 
             sendTap[k]->setEnabled (valid);
+
+            // THE PAN, and the link that decides whether the slider is the
+            // send's own position or a readout of the strip's.
+            //
+            // While the send follows the strip the slider shows the strip's
+            // position rather than the send's, which is what a one way follow
+            // looks like from outside and is why it is disabled rather than
+            // merely recoloured. The send's own position is still in the
+            // project all the while, so unlinking brings it back rather than
+            // starting from centre: see SendPan.h, where that is recorded as a
+            // decision taken the other way from Ardour.
+            const auto sendPanControl = engine.getSendPan (selected, k);
+            const bool follows = SendPan::followsStrip (sendPanControl);
+
+            sendPan[k]->setValue (follows ? (double) ctl.pan.load() : sendPanControl.position,
+                                  juce::dontSendNotification);
+
+            // Enabled on the same test as everything else in the row, and then
+            // on the link as well. A pre fader send is the case worth knowing
+            // about: following the strip there means no pan at all rather than
+            // the strip's, because a pre fader send is taken before the pan and
+            // always has been, so the slider shows the strip's position and the
+            // send is carrying none of it. The tooltip says so rather than
+            // leaving somebody to work it out from a greyed control.
+            sendPanLink[k]->setEnabled (valid);
+            sendPanLink[k]->setToggleState (follows, juce::dontSendNotification);
+            sendPanLink[k]->setButtonText (follows ? "link" : "own");
+            sendPan[k]->setEnabled (valid && ! follows);
+
+            sendPanLink[k]->setTooltip (
+                follows
+                  ? (SendTap::carriesPan (tap)
+                       ? juce::String ("This send follows the strip's pan, which is what it has "
+                                       "always done and what Ardour and Cubase ship. The slider "
+                                       "beside it is showing the strip's position. Switch to own "
+                                       "to place the send somewhere else, which is how a reverb "
+                                       "comes off a hard panned part without arriving hard "
+                                       "panned.")
+                       : juce::String ("This send follows the strip, and at the pre fader tap that "
+                                       "means it carries no pan at all: a pre fader send is taken "
+                                       "before the pan. The slider is showing the strip's position, "
+                                       "which this send is not using. Switch to own to place it."))
+                  : juce::String ("This send has its own position, independent of the strip's pan. "
+                                  "Switch back to link and it follows the strip again; the position "
+                                  "you set here is kept and comes back when you switch to own."));
+
+            sendPan[k]->setTooltip (
+                "Where this send sits in the stereo field. Type a figure, or double click for "
+                "centre. Balance or panner, and the law, are the strip's own: a send is a copy "
+                "of the same source, so what that source is cannot differ between them.");
         }
 
         sendsTitle.setText (selected == 0 ? "sends   (the master has nowhere to send to)"
@@ -544,6 +630,41 @@ public:
 
         sendAmount[k]->setEnabled (valid);
         sendTap[k]->setEnabled (valid);
+
+        // And the pan row, for exactly the reason the tap is here: wiring a
+        // destination is the moment somebody reaches for where the send sits,
+        // and leaving these greyed out on an audible send would be the same
+        // fault that one was.
+        sendPanLink[k]->setEnabled (valid);
+        sendPan[k]->setEnabled (valid && ! SendPan::followsStrip (engine.getSendPan (selected, k)));
+
+        if (onEdited)
+            onEdited();
+    }
+
+    void pushSendPan (int k)
+    {
+        engine.setSendPan (selected, k, (float) sendPan[k]->getValue());
+
+        if (onEdited)
+            onEdited();
+    }
+
+    void toggleSendPanLink (int k)
+    {
+        // Read back rather than taken from the button's own toggle state, so
+        // that what is stored is what the engine has: the button toggles itself
+        // on click and refreshSends sets it from the engine, and taking the
+        // button's word for it would be two opinions about one bool.
+        const bool follows = SendPan::followsStrip (engine.getSendPan (selected, k));
+
+        engine.setSendPanOwn (selected, k, follows);
+
+        // The whole row, because unlinking changes what the slider is showing
+        // as well as whether it can be moved: linked it reads the strip's
+        // position, unlinked it reads the send's own, and the two are different
+        // numbers.
+        refreshSends();
 
         if (onEdited)
             onEdited();
@@ -618,7 +739,20 @@ public:
             sendTap[k]->setBounds (row.removeFromRight (40).reduced (0, 3));
             row.removeFromRight (6);
             sendAmount[k]->setBounds (row);
-            rack.removeFromTop (4);
+            rack.removeFromTop (2);
+
+            // The pan on a row of its own under the level, rather than squeezed
+            // into the one above it. That row is already down to 30 pixels of
+            // track at an ordinary window width and a third control in it would
+            // leave nothing draggable at all; the readout is what makes either
+            // of them exact at any width, and two readouts do not fit on one
+            // line next to a destination list.
+            auto panRow = rack.removeFromTop (22);
+            panRow.removeFromLeft (110);                  // under the amount, clear of the list
+            sendPanLink[k]->setBounds (panRow.removeFromRight (40).reduced (0, 2));
+            panRow.removeFromRight (6);
+            sendPan[k]->setBounds (panRow);
+            rack.removeFromTop (6);
         }
 
         rack.removeFromTop (8);
@@ -3428,6 +3562,8 @@ private:
     juce::OwnedArray<juce::ComboBox>   sendDest;
     juce::OwnedArray<SendLevelSlider>  sendAmount;
     juce::OwnedArray<juce::TextButton> sendTap;
+    juce::OwnedArray<PanSlider>        sendPan;
+    juce::OwnedArray<juce::TextButton> sendPanLink;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixerComponent)
 };

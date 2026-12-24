@@ -928,6 +928,42 @@ void AudioEngine::setSendTap (int insertIndex, int sendIndex, SendTap::Tap tap) 
     controls[(size_t) insertIndex].sendTap[(size_t) sendIndex].store (tap);
 }
 
+void AudioEngine::setSendPan (int insertIndex, int sendIndex, float position) noexcept
+{
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts)
+        || ! juce::isPositiveAndBelow (sendIndex, kNumSends))
+        return;
+
+    // Made sound before it is stored rather than after it is read. A control
+    // cannot send a NaN, but a project file can, and a position that reaches
+    // this atomic unchecked is one the audio thread has to check on every block
+    // of every send for ever. The same reasoning Preferences.h sets out for a
+    // settings file: the bound belongs where the value arrives.
+    //
+    // No graph update of either kind, for the reasons setSendTap gives and one
+    // more: a pair of gains has no latency, confirmed negatively from Ardour,
+    // where the whole panner family never mentions it. See SendPan.h.
+    controls[(size_t) insertIndex].sendPan[(size_t) sendIndex]
+        .store ((float) SendPan::sanitise ((double) position));
+}
+
+void AudioEngine::setSendPanOwn (int insertIndex, int sendIndex, bool ownPanner) noexcept
+{
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts)
+        || ! juce::isPositiveAndBelow (sendIndex, kNumSends))
+        return;
+
+    // The position is left exactly where it is, which is the decision Ardour
+    // takes the other way and is recorded as a decision in SendPan.h and in the
+    // backlog. Ardour's first unlink jumps to centre, because it rebuilds the
+    // panner over a Pannable that has no state yet and every panner constructor
+    // resets one of those; its second unlink returns to where the send was
+    // left. That is a side effect of `_has_state` rather than a designed
+    // behaviour, and a send whose position is thrown away by a click somewhere
+    // else is worse than one that remembers it.
+    controls[(size_t) insertIndex].sendPanOwn[(size_t) sendIndex].store (ownPanner);
+}
+
 void AudioEngine::setMuteAffectsPreFaderSends (bool shouldAffect)
 {
     muteAffectsPreFaderSends.store (shouldAffect);
@@ -1024,7 +1060,9 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
         auto& ctl  = controls[(size_t) i];
         auto& slot = insertSlots[(size_t) i];
 
-        stripRamps[(size_t) i].latch (insertTargets (i, law));
+        const auto stripTargets = insertTargets (i, law);
+
+        stripRamps[(size_t) i].latch (stripTargets);
 
         // The input stage too, and for the same reason as everything else in
         // this function: a bounce taken straight after a polarity flip would
@@ -1091,6 +1129,27 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
                 valid ? SendTap::levelTarget (tap, (double) ctl.sendLevel[(size_t) sendIndex].load(),
                                               (double) preFaderSendGain[(size_t) i].load())
                       : 0.0);
+
+            // And the send's pan, for the reason this whole function exists: a
+            // bounce taken straight after somebody moved a send off the strip's
+            // pan would otherwise travel from the strip's position to the
+            // send's across the front of the file.
+            //
+            // Through SendPan::target rather than off the position, for the
+            // same reason the level above goes through SendTap::levelTarget: a
+            // send that follows the strip has a position of its own that it is
+            // not using, and latching to that would put every linked send at
+            // centre for the length of the render.
+            {
+                const auto pan = SendPan::target ({ (double) ctl.sendPan[(size_t) sendIndex].load(),
+                                                    ctl.sendPanOwn[(size_t) sendIndex].load() },
+                                                  tap,
+                                                  { stripTargets.left, stripTargets.right },
+                                                  ctl.panMode.load(), law);
+
+                slot.sendPanLeft [(size_t) sendIndex].latch (pan.left);
+                slot.sendPanRight[(size_t) sendIndex].latch (pan.right);
+            }
 
             // Nothing is fading, so there is nothing left to drain. A render
             // that inherited a flush would spend its first blocks emptying a
@@ -2417,6 +2476,25 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
         // asked for and the audio thread may not allocate.
         ins.preFaderScratch.setSize (2, cap, false, true, true);
         ins.preFaderReady = false;
+
+        // The post fader, pre pan copy, on the same terms and for the same
+        // reason: the audio thread is where it would first be asked for, and
+        // the audio thread may not allocate.
+        ins.prePanScratch.setSize (2, cap, false, true, true);
+        ins.prePanReady = false;
+
+        // The send pan ramps start at unity rather than at zero, which is what
+        // a value initialised Ramp would be. Zero is silence, so a slot that
+        // reached the audio thread with them where a default constructor left
+        // them would send nothing at all until something moved. Done here in a
+        // loop rather than in the member's initialiser so that it stays right
+        // if kNumSends ever changes: a braced list one short would leave the
+        // new send silent, which is the quietest possible way to be wrong.
+        for (int s = 0; s < kNumSends; ++s)
+        {
+            ins.sendPanLeft [(size_t) s].latch (1.0);
+            ins.sendPanRight[(size_t) s].latch (1.0);
+        }
         for (auto& f : ins.fx)
             if (f.plugin != nullptr)
             {
@@ -4131,12 +4209,30 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     if (index >= 1)
     {
         bool wantsPreFader = false;
+        bool wantsPrePan   = false;
 
         for (int s = 0; s < kNumSends; ++s)
         {
             const auto tap = ctl.sendTap[(size_t) s].load();
 
             slot.sendTapLatched[(size_t) s] = tap;
+
+            // And the other copy, which every send that is not at the pre fader
+            // tap reads, whether it follows the strip or not. The pan became a
+            // stage of the send's own rather than something the post fader
+            // buffer carries: see SendPan.h for the double application that
+            // would otherwise be, and for why a linked send is the same as no
+            // send pan at all rather than a special case of one.
+            //
+            // The three clauses are the three taps a send can be reading inside
+            // one block, exactly as for the copy above, and the predicate is in
+            // SendPan.h beside the reasoning for the same reason.
+            wantsPrePan = wantsPrePan
+                       || SendPan::prePanCopyWanted (
+                              tap,
+                              slot.sendActiveTap[(size_t) s],
+                              slot.sendTapFade[(size_t) s],
+                              slot.sendFadeFrom[(size_t) s]);
 
             // Three reasons to need the copy, and the second two are what make
             // the crossfade in routeSends possible at all.
@@ -4188,6 +4284,17 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
             slot.preFaderScratch.copyFrom (0, 0, slot.buffer, 0, 0, numSamples);
             slot.preFaderScratch.copyFrom (1, 0, slot.buffer, 1, 0, numSamples);
         }
+
+        // Decided here and taken further down, because the copy it wants does
+        // not exist yet: it is this buffer after the width and after the level
+        // but before the pan, so the only place it can be taken is inside the
+        // multiply that applies them. The flag is set here so that both halves
+        // read one answer, in one block, from one set of atomics: the taps have
+        // just been latched above and reading them again later would be a
+        // second opinion on which buffer a send is coming out of.
+        slot.prePanReady = wantsPrePan
+                        && slot.prePanScratch.getNumChannels() >= 2
+                        && slot.prePanScratch.getNumSamples() >= numSamples;
     }
 
     // THE WIDTH OF THE STEREO IMAGE, which is here because here is the only
@@ -4361,13 +4468,56 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
     const auto targets = insertTargets (index, law);
     auto&      ramps   = stripRamps[(size_t) index];
 
+    // WHERE EACH SEND'S PAN STAGE IS TRAVELLING, resolved here because here is
+    // the one place that knows both halves: the strip's own pan pair, which a
+    // send following the strip travels to, and the mode and law it was worked
+    // out under. Read once, from one set of atomics, in one block, and obeyed
+    // by routeSends: the same discipline the tap latch above applies, and for
+    // the same failure, which is the two functions disagreeing about one send
+    // inside one block.
+    //
+    // Insert 0 has no sends of its own, so its row is left alone rather than
+    // resolved and ignored, which is what updateSolo and updateLatency do with
+    // the same row.
+    if (index >= 1)
+    {
+        const PanLaw::Gains stripPan { targets.left, targets.right };
+        const auto mode = ctl.panMode.load();
+
+        for (int s = 0; s < kNumSends; ++s)
+            slot.sendPanLatched[(size_t) s]
+                = SendPan::target ({ (double) ctl.sendPan[(size_t) s].load(),
+                                     ctl.sendPanOwn[(size_t) s].load() },
+                                   slot.sendTapLatched[(size_t) s],
+                                   stripPan, mode, law);
+    }
+
     // Nothing is moving, so the block is one exact constant multiply per
     // channel and a steady mix comes out the same every time. This is the
     // common case by a long way: a mix is listened to far more often than it
     // is adjusted.
     if (ramps.settled (targets))
     {
-        const auto gain = ramps.gains();
+        const auto split = ramps.splitGains();
+        const auto gain  = split.pair();
+
+        // THE POST FADER, PRE PAN COPY, which is what a send at the post fader
+        // tap reads. Taken here because here is the only place it exists: after
+        // the width and after the level, and before the pan. See SendPan.h for
+        // why the pan had to become a stage of the send's own, which is that
+        // applying one on top of the panned buffer would apply a law twice.
+        //
+        // The level is applied to the copy rather than the pair, so what the
+        // send reads is this strip without its pan rather than this strip
+        // without anything. A send has always carried the fader at this tap and
+        // SendTap.h is where that is argued; nothing here changes it.
+        if (slot.prePanReady)
+        {
+            slot.prePanScratch.copyFrom (0, 0, slot.buffer, 0, 0, numSamples);
+            slot.prePanScratch.copyFrom (1, 0, slot.buffer, 1, 0, numSamples);
+            slot.prePanScratch.applyGain (0, 0, numSamples, (float) split.level);
+            slot.prePanScratch.applyGain (1, 0, numSamples, (float) split.level);
+        }
 
         slot.buffer.applyGain (0, 0, numSamples, (float) gain.left);
         slot.buffer.applyGain (1, 0, numSamples, (float) gain.right);
@@ -4389,12 +4539,37 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
         auto* left  = slot.buffer.getWritePointer (0);
         auto* right = slot.buffer.getWritePointer (1);
 
+        // Null where no send wants the copy, which is the common case and is
+        // tested per sample rather than by writing this loop out twice. A
+        // branch on a pointer that does not change inside the block is free
+        // next to four ramps and two multiplies, and a second copy of the loop
+        // would be a second chance to associate the multiply differently: the
+        // strip's own samples have to come out of this branch bit for bit the
+        // same as out of the one above, and the same as before any of this.
+        auto* preL = slot.prePanReady ? slot.prePanScratch.getWritePointer (0) : nullptr;
+        auto* preR = slot.prePanReady ? slot.prePanScratch.getWritePointer (1) : nullptr;
+
         for (int i = 0; i < numSamples; ++i)
         {
-            const auto gain = ramps.next (targets, levelStep, panStep);
+            // One advance of the four ramps, read two ways. Asking for the
+            // level and the pair separately would advance them twice and give
+            // the copy and the strip two different halves of the same move.
+            const auto split = ramps.nextSplit (targets, levelStep, panStep);
+            const auto gain  = split.pair();
 
-            left [i] = (float) ((double) left [i] * gain.left);
-            right[i] = (float) ((double) right[i] * gain.right);
+            // Read before either is written, because the copy is taken from the
+            // same samples the strip's own multiply consumes.
+            const double sourceL = (double) left [i];
+            const double sourceR = (double) right[i];
+
+            if (preL != nullptr)
+            {
+                preL[i] = (float) (sourceL * split.level);
+                preR[i] = (float) (sourceR * split.level);
+            }
+
+            left [i] = (float) (sourceL * gain.left);
+            right[i] = (float) (sourceR * gain.right);
         }
     }
 
@@ -5393,8 +5568,18 @@ void AudioEngine::routeSends (int index, int numSamples)
         const bool needsPreFaderCopy
             = SendTap::preFaderCopyWantedWhileRouting (tap, fade, slot.sendFadeFrom[(size_t) s]);
 
+        // And the other copy, on the same terms. activeTap rather than tap is
+        // passed for the second argument even though the two are equal by here,
+        // every change above having been written down: passing tap twice would
+        // read as a degenerate call that somebody would later be tempted to
+        // simplify away, and the clause it stands for is the one that keeps the
+        // copy being taken through the block routeSends notices a change in.
+        const bool needsPrePanCopy
+            = SendPan::prePanCopyWanted (tap, activeTap, fade, slot.sendFadeFrom[(size_t) s]);
+
         if (slot.sendScratch.getNumChannels() < 2 || slot.sendScratch.getNumSamples() < numSamples
-            || (needsPreFaderCopy && ! slot.preFaderReady))
+            || (needsPreFaderCopy && ! slot.preFaderReady)
+            || (needsPrePanCopy && ! slot.prePanReady))
         {
             // No scratch to copy through, so this block cannot be sent at all.
             // A gap in a send is a gap whatever the ramp does, so it is put
@@ -5405,9 +5590,15 @@ void AudioEngine::routeSends (int index, int numSamples)
         }
 
         // The whole of the difference between the two taps, in one choice of
-        // buffer. slot.buffer has had the fader, the pan and the cut applied to
-        // it by processInsert; preFaderScratch is the copy processInsert took
-        // before that multiply.
+        // buffer. prePanScratch has had the fader and the cut applied to it by
+        // processInsert and not the pan; preFaderScratch is the copy taken
+        // before all three.
+        //
+        // NEITHER OF THEM IS slot.buffer ANY MORE, and that is the change the
+        // pan stage made. A send used to be copied out of the strip's own
+        // output, which is where the pan already was, and a panner on top of
+        // that would have applied a law twice: SendPan.h has the arithmetic and
+        // the four references whose signal flow does not have this problem.
         //
         // Written as a function of the tap rather than as a ternary spelled out
         // here, because inverting this one choice is the quietest possible
@@ -5415,7 +5606,7 @@ void AudioEngine::routeSends (int index, int numSamples)
         // time, at a plausible level, and the only symptom is a send that
         // follows a fader it was told not to follow. See SendTap::sourceIsPreFader.
         const auto& source = SendTap::sourceIsPreFader (tap) ? slot.preFaderScratch
-                                                             : slot.buffer;
+                                                             : slot.prePanScratch;
 
         juce::AudioBuffer<float> copy (slot.sendScratch.getArrayOfWritePointers(), 2, numSamples);
 
@@ -5429,7 +5620,7 @@ void AudioEngine::routeSends (int index, int numSamples)
             // it carries the measurement of what applying one gain to a blend
             // of two buffers did instead.
             const auto& from = SendTap::sourceIsPreFader (slot.sendFadeFrom[(size_t) s])
-                                 ? slot.preFaderScratch : slot.buffer;
+                                 ? slot.preFaderScratch : slot.prePanScratch;
 
             const auto* fromL = from.getReadPointer (0);
             const auto* fromR = from.getReadPointer (1);
@@ -5492,6 +5683,61 @@ void AudioEngine::routeSends (int index, int numSamples)
                 const float g = (float) ramp.next (target, levelStep);
                 left [i] *= g;
                 right[i] *= g;
+            }
+        }
+
+        // THE SEND'S OWN PAN STAGE, applied to the copy rather than folded into
+        // the gains above, and that is exact rather than convenient.
+        //
+        // The pan is a per channel multiply and everything above it is a sum of
+        // the same two buffers under per side gains, so multiplying afterwards
+        // is the same number as multiplying each source first: the blend stays
+        // convex, both ends stay exact, and the crossfade keeps every property
+        // SendTap::fadeSample is written to have. Folding the pan into the fade
+        // gains would have needed a pair per side of the fade, which is the
+        // arrangement that header measured a burst out of.
+        //
+        // Both channels out of one advance, because a pan that reached the two
+        // sides at different rates is a send whose image moves whenever
+        // anything else about it does. The same figure the strip's own pan
+        // travels at, which is what makes a send that follows the strip follow
+        // it sample for sample rather than merely arrive where it did.
+        //
+        // Skipped exactly when it does nothing, which is a linked pre fader
+        // send and, until somebody moves one, every send in every project saved
+        // before this existed. Exact unity rather than a tolerance, because the
+        // question is whether the multiply can be left out and only an exact
+        // one can: see SendPan::isTransparent.
+        {
+            const auto panTarget = slot.sendPanLatched[(size_t) s];
+
+            auto& panL = slot.sendPanLeft [(size_t) s];
+            auto& panR = slot.sendPanRight[(size_t) s];
+
+            const bool idle = SendPan::isTransparent (panTarget)
+                           && panL.settled (panTarget.left)
+                           && panR.settled (panTarget.right);
+
+            if (! idle)
+            {
+                const double panStep = GainRamp::stepPerSample (sampleRate, GainRamp::panSeconds);
+
+                if (panL.settled (panTarget.left) && panR.settled (panTarget.right))
+                {
+                    copy.applyGain (0, 0, numSamples, (float) panL.value);
+                    copy.applyGain (1, 0, numSamples, (float) panR.value);
+                }
+                else
+                {
+                    auto* left  = copy.getWritePointer (0);
+                    auto* right = copy.getWritePointer (1);
+
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        left [i] = (float) ((double) left [i] * panL.next (panTarget.left,  panStep));
+                        right[i] = (float) ((double) right[i] * panR.next (panTarget.right, panStep));
+                    }
+                }
             }
         }
 

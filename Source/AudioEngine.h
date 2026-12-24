@@ -20,6 +20,7 @@
 #include "ControlRoom.h"
 #include "GainRamp.h"
 #include "SoloGraph.h"
+#include "SendPan.h"
 #include "SendTap.h"
 #include "StripInput.h"
 #include "SlotMix.h"
@@ -411,7 +412,27 @@ public:
         // existed means by saying nothing, so the static_assert below is what
         // keeps those three facts from drifting apart.
         std::array<std::atomic<SendTap::Tap>, kNumSends> sendTap {};
+
+        // Where each send sits in the stereo field, and whether it takes that
+        // from the strip or from its own position. SendPan.h has the whole of
+        // it: the four studios that spell the link four ways, why this engine
+        // had to answer a question none of them asks, and the property the
+        // design rests on.
+        //
+        // Stored as "has its own panner" rather than as "linked", because a
+        // value initialised bool is false and false has to mean what every
+        // saved project meant by saying nothing, which is following the strip.
+        // The same discipline the tap above states for its own default, and the
+        // static_assert below is what keeps it from drifting.
+        std::array<std::atomic<float>, kNumSends> sendPan {};
+        std::array<std::atomic<bool>,  kNumSends> sendPanOwn {};
     };
+
+    static_assert (SendPan::Control{}.ownPanner == false
+                     && SendPan::Control{}.position == SendPan::centre,
+                   "a value initialised send pan must follow the strip from centre: it is what "
+                   "an older project, a fresh insert and a cleared mixer all come out as, and "
+                   "it is the one state that changes nothing about what a send has always done");
 
     static_assert (SendTap::Tap{} == SendTap::defaultTap,
                    "a value initialised sendTap must be the default tap: it is what an "
@@ -771,6 +792,28 @@ public:
         position (Route::update_signal_latency), and SendTap.h has the
         derivation and says which tap would break it. */
     void setSendTap (int insert, int sendIndex, SendTap::Tap tap) noexcept;
+
+    /** Where a send sits in the stereo field, and whether it follows the strip.
+
+        Neither of these recomputes the compensation graph, and that is the
+        finding rather than an omission: a pair of gains is instantaneous. See
+        SendPan.h, which confirms it negatively from the one reference that can
+        be read, Ardour, where nothing in the whole panner family mentions
+        latency and a send's own figure depends only on its delay lines. */
+    void setSendPan (int insert, int sendIndex, float position) noexcept;
+    void setSendPanOwn (int insert, int sendIndex, bool ownPanner) noexcept;
+
+    SendPan::Control getSendPan (int insert, int sendIndex) const noexcept
+    {
+        if (! juce::isPositiveAndBelow (insert, kNumInserts)
+            || ! juce::isPositiveAndBelow (sendIndex, kNumSends))
+            return {};
+
+        const auto& ctl = controls[(size_t) insert];
+
+        return { (double) ctl.sendPan[(size_t) sendIndex].load(),
+                 ctl.sendPanOwn[(size_t) sendIndex].load() };
+    }
 
     SendTap::Tap getSendTap (int insert, int sendIndex) const noexcept
     {
@@ -1408,6 +1451,45 @@ private:
         // already reasons about.
         juce::AudioBuffer<float> preFaderScratch;
         bool                     preFaderReady = false;
+
+        // The post fader, pre pan copy, which is what a send at the post fader
+        // tap reads now that the pan is a stage of the send's own. Taken on the
+        // same terms as the pre fader copy above and refused on the same terms:
+        // a block that finds no copy sends nothing rather than reading a buffer
+        // this block did not fill. SendPan::prePanCopyWanted is the question,
+        // and it is asked in SendPan.h rather than spelled here because nothing
+        // in this file can be compiled where it was written.
+        juce::AudioBuffer<float> prePanScratch;
+        bool                     prePanReady = false;
+
+        // One pan ramp per side per send, travelling at the same step the
+        // strip's own pan ramps use.
+        //
+        // That shared step is what makes a send that follows the strip follow
+        // it sample for sample rather than merely arrive where it did: both
+        // ramps start from the same pair, chase the same target and move by the
+        // same amount, so they produce the same sequence. A lag would be
+        // inaudible and would quietly make a linked send something other than
+        // what SendPan.h says it is, which is the half of that claim no test
+        // without JUCE can see.
+        // Latched to unity by prepare rather than here: a Ramp's own default is
+        // zero, which is silence, so a braced list that fell one short of
+        // kNumSends would leave the new send silent for ever.
+        std::array<GainRamp::Ramp, kNumSends> sendPanLeft {};
+        std::array<GainRamp::Ramp, kNumSends> sendPanRight {};
+
+        // The pair each send's pan stage is travelling toward, resolved once
+        // per block by processInsert and obeyed by routeSends.
+        //
+        // Latched for exactly the reason the tap beside it is: the two
+        // functions must not be able to disagree about one send inside one
+        // block. It also has to be resolved where the strip's own pan pair is
+        // known, since that is what a send following the strip is travelling
+        // to, and that pair is a product of the same insertTargets call the
+        // strip's own ramps are latched from. Value initialised is unity,
+        // because PanLaw::Gains is, so a send whose insert has not run yet is
+        // transparent rather than silent.
+        std::array<PanLaw::Gains, kNumSends> sendPanLatched {};
 
         // Audio thread only. Latched once per block in processInsert and read
         // in routeSends, rather than both functions reading the atomic.
