@@ -62,6 +62,16 @@ setting in a row, after the VCA masters and the width, that an older build
 drops silently rather than refuses, which is what the file version bumps are
 for. The notes say so for all three.
 
+**Updated on 2026-12-24: a fifth user visible change has merged, and macOS is
+green on the shipping tree rather than inferred.** The per send panner (#128) is
+on `main`, and `RELEASE_NOTES.md` now leads the "Since v0.14.0" section with it.
+Its own run had all four jobs green, `macos-latest` included, on a real runner
+with all fifteen steps, after one re-run of the job that had timed out in
+allocation: so the macOS evidence for this tree is direct rather than taken from
+a byte identical earlier commit, which is what the 12-22 entry had to settle
+for. The file version is now 19, and the pan is the fourth setting in a row that
+an older build would drop; the notes say so.
+
 **So the condition for whoever picks this up is: dispatch it, then verify what
 came out.** The verification is not optional and none of it is done here,
 because there is nothing yet to verify. Count the three archives, fetch each
