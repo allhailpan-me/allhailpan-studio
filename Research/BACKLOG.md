@@ -1,5 +1,102 @@
 # Research backlog
 
+## Standing question: ANSWERED on 2026-12-24 by dispatching, publishing and verifying v0.15.0, whose one fault is in the release body rather than in the build
+
+**The two entries below are superseded as to their conclusion and sound as to
+their evidence.** The dispatch that they record as refused twice was made today
+and was not refused: the call went through first time, from a session that was
+asked for it and allowed it. There is now a `v0.15.0` tag at `dad503f`, a
+published release with all three archives on it, and `releases/latest` pointing
+at it.
+
+**The decision, made from the evidence rather than from the entries below.**
+`git rev-list --count v0.14.0..HEAD` gave **23**, not the ten the 12-22 entry
+counted, because thirteen more commits have landed in two days. **Five of the 23
+are things the owner would notice**, and all five are the mixer: `d99eb8a`
+(#122) the four VCA masters, `9273a58` (#123) a strip's fader and its VCA
+assignment written as one change, `be97ac5` (#124) the stereo width, `5912be3`
+(#126) the per slot mix, and `ae1a0a4` (#128) the per send panner. The rest are
+hardening with nothing audible in it (#121 the wavefolder, #125 the gain ramp,
+#127 the slot mix engine) and prose. Five features is a minor bump, so v0.15.0.
+
+**The CI evidence is direct on `main` this time, which no previous entry here
+could say.** Run **51580944612**, the push run for `ae1a0a4`, finished
+**completed/success on all four jobs**: `tests`, `ubuntu-latest`,
+`windows-latest` and `macos-latest`, the last on a real runner with all fifteen
+steps. The tree that shipped, `dad503f`, differs from `ae1a0a4` only in
+`RELEASE_NOTES.md`, this file, and the deletion of `resE.txt`. None of those
+three compiles and CMake does not glob, so the shipped code is byte for byte
+what that run built green. The 12-22 entry had to argue macOS from a byte
+identical earlier commit; this did not.
+
+**One inaccuracy was found in the notes and fixed before dispatching**
+(`dad503f`). The summary paragraph at the top of `RELEASE_NOTES.md` still
+opened on the stereo width, which was the newest thing when it was last
+rewritten on 12-22, and neither the slot mix nor the send panner appeared in it
+anywhere. The release body would therefore have introduced v0.15.0 by its third
+newest feature. It now leads with the send pan, then the slot mix, then the
+width and the masters. The same paragraph said "A project saved with either"
+and named two settings where there are four, 16 through 19, so it now names
+what each of the four would sound like coming back off an older build. The
+"Since v0.14.0" section itself was checked claim by claim against `SendPan.h`,
+`SlotMix.h`, `MixerComponent.h` and `ProjectIO.cpp` and needed nothing: the
+link and own button, the slider reading the strip while linked, the pre fader
+asymmetry, the position kept across a switch, the linear law holding level on a
+correlated pair and costing 3 dB on an uncorrelated one, the 375 Hz first null
+from 64 samples and a notch every 750 Hz above it, and the dry leg delayed to
+the plugin's reported latency are all exactly what the headers say.
+
+**macOS timed out in allocation twice in this one run before a third attempt
+got a runner.** Cancelled, empty `runner_name`, zero steps, which is the
+signature this span keeps meeting. The remedy stayed a re-run of that one job
+through `POST /actions/jobs/{id}/rerun`, never a second dispatch of the same
+tag. Worth carrying forward: between the first timeout and the success, the
+release sat published with Windows and Linux on it and `releases/latest`
+already moved, so the website's macOS link resolved to `v0.15.0` and returned
+**404** for about forty minutes, where before the dispatch it resolved to
+v0.14.0 and worked. A partly attached release is worse for the platform that is
+missing than no release at all, because the redirect moves on the first
+attachment rather than on the last.
+
+**The verification, each item.**
+
+- Three archives attached: `ALLHAILPAN-Studio-Windows.zip` (6 463 580 bytes),
+  `-macOS.zip` (11 121 899) and `-Linux.zip` (8 380 736). All three fetched
+  through `releases/latest` to a final 200 and all three carry `PK\x03\x04`.
+- ASIO, read out of the release run's own Windows log rather than off a green
+  tick. Job 159449782726, 12:56:05Z: `-- ASIO support enabled from
+  D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK`.
+- `releases/latest` resolves to `v0.15.0` for all three names, and
+  `releases/latest` itself reports `v0.15.0`.
+- The release is `draft=false`, `prerelease=false`, at `target_commitish`
+  `dad503f`, and `refs/tags/v0.15.0` on the remote is that same commit.
+
+**THE ONE REAL FAULT, and it is not this release's: the release body is
+silently truncated, and has been for four releases.** GitHub caps a release
+body at 125 000 characters. `RELEASE_NOTES.md` is now 165 175, so the published
+body is **124 999 characters and stops mid sentence**, inside the v0.8.0 era
+paragraph about a soloed vocal keeping its reverb: 41 930 characters of the
+oldest history are not on the release page at all. Checked back through the
+releases, the body length is exactly 124 999 for **v0.12.0, v0.13.0, v0.14.0
+and v0.15.0**, and 118 407 for v0.11.0, which is the last complete one. So the
+notes outgrew the limit between v0.11.0 and v0.12.0 and three releases have
+published a truncated body since without anybody noticing.
+
+Nothing about v0.15.0 is lost: the summary, the downloads table, the warnings,
+the known limitations and the whole "Since v0.14.0" section are at the top of
+the file and are published in full, and the cut lands seven versions back. So
+this is not a reason to pull v0.15.0 and v0.15.0 is no worse off than the three
+before it. It is a reason to stop writing one file that is both the full
+history and the release body, because the failure is exactly the shape this
+repository keeps meeting: present, plausible, and quietly wrong at the end
+where nobody scrolls. The obvious fix, to be decided rather than assumed, is to
+move everything older than the last two or three versions into a `CHANGELOG.md`
+that the body links to, and to have the workflow fail rather than truncate if
+`body_path` is over the cap, since a limit that is enforced by silent
+truncation is not enforced at all.
+
+---
+
 ## Standing question: v0.15.0 is decided and NOT dispatched, because the dispatch itself was refused
 
 **Correcting the entry below before anybody reads it as a release.** The
