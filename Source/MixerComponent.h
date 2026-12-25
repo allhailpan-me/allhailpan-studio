@@ -246,7 +246,7 @@ public:
             // the bus and loses the amount on the way. A reverb set up over
             // several minutes should come back at the amount it was set to.
             //
-            // A button for the reason the other two in this row are buttons,
+            // A button for the reason the tap and the pan link are buttons,
             // and it is the strongest case of the three: a send that is wired,
             // at a level, pointed at the right bus and delivering nothing is
             // the one state of a mixer that looks entirely correct.
@@ -616,8 +616,8 @@ public:
                 sending
                   ? juce::String ("This send is delivering. Switch it off to stop it without "
                                   "losing the amount, the tap or the position: the level stays "
-                                  "exactly where it is and the send fades out over five "
-                                  "milliseconds rather than cutting.")
+                                  "exactly where it is and the send fades out rather than "
+                                  "cutting.")
                   : juce::String ("This send is switched off and delivering silence. The amount "
                                   "beside it is still this send's own and can be set while it is "
                                   "off. Switching it back on fades it in at that amount."));

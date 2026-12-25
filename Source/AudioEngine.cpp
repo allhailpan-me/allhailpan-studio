@@ -873,8 +873,8 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
     // loader comes through this function too, so a file holding a figure this
     // build cannot reach is held at the ceiling instead of reaching the audio
     // thread.
-    controls[(size_t) insertIndex].sendLevel[(size_t) sendIndex]
-        .store ((float) SendLevel::clampGain ((double) level));
+    const float wasAt = controls[(size_t) insertIndex].sendLevel[(size_t) sendIndex]
+        .exchange ((float) SendLevel::clampGain ((double) level));
 
     // ONLY WHEN THE DESTINATION MOVED, which is the same argument setSendTap
     // below makes for itself and which was missing here. LatencyGraph::Insert
@@ -903,6 +903,44 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
     {
         const juce::SpinLock::ScopedLockType lock (graphLock);
         updateLatency();
+    }
+    else
+    {
+        // THE SOLO CLOSURE STILL HAS TO FOLLOW THE AMOUNT, which the paragraph
+        // above does not cover and which SoloGraph.h claimed was already
+        // happening. It was not: updateLatency calls updateSolo at the end of
+        // itself, so the destination branch got both and an amount change got
+        // neither. Found by the audit of the send switch, since the switch
+        // raised the same question one field over.
+        //
+        // The closure depends on the amount only through "is it above
+        // nothing", so the recompute is needed only where that answer moves,
+        // which is a crossing rather than a drag. Asked through
+        // SoloGraph::sendCarriesAudio rather than by comparing against zero
+        // here, so there is one definition of what counts as a route, and
+        // through SendEnable::deliveredLevel so that a crossing on a send that
+        // is switched off is correctly no crossing at all: it was delivering
+        // nothing before and after.
+        //
+        // updateSolo alone, not updateLatency, for the reason the paragraph
+        // above gives at length: a recompute of the delay lines on every
+        // crossing would flush all 136 slot dry legs for a figure that cannot
+        // have changed.
+        const bool enabled = ! controls[(size_t) insertIndex].sendOff[(size_t) sendIndex].load();
+
+        const auto wasARoute = [&] (float lvl)
+        {
+            return SoloGraph::sendCarriesAudio (insertIndex, to,
+                                                SendEnable::deliveredLevel (enabled, lvl),
+                                                kNumInserts);
+        };
+
+        if (wasARoute (wasAt) != wasARoute (controls[(size_t) insertIndex]
+                                              .sendLevel[(size_t) sendIndex].load()))
+        {
+            const juce::SpinLock::ScopedLockType lock (graphLock);
+            updateSolo();
+        }
     }
 }
 
@@ -976,6 +1014,23 @@ void AudioEngine::setSendEnabled (int insertIndex, int sendIndex, bool enabled) 
     // the tap and the position are what the switch exists to leave alone, and
     // the fade is the ramp routeSends already runs on a target that has moved.
     controls[(size_t) insertIndex].sendOff[(size_t) sendIndex].store (! enabled);
+
+    // THE SOLO CLOSURE, THOUGH, WHICH IS NOT THE SAME QUESTION AS THE DELAY,
+    // and leaving it out was the one real fault the audit of this feature
+    // found. Solo asks which inserts have to stay audible, and a send is a
+    // route for that purpose while it carries audio. A send that has just been
+    // switched off does not, so the closure has to be recomputed or soloing
+    // its destination keeps the sending insert audible at full level: see
+    // SendEnable::deliveredLevel for the measurement.
+    //
+    // updateSolo and NOT updateLatency, which is the whole reason this is
+    // cheap enough to do on a button. updateLatency calls LatencyDelay::prepare
+    // on everything, which empties all 136 slot dry legs whether or not
+    // anything grew, and setSend was fixed once already for doing that on
+    // every pixel of a drag. Nothing here changes a path, so there is nothing
+    // in flight for a recompute to invalidate.
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    updateSolo();
 }
 
 void AudioEngine::setMuteAffectsPreFaderSends (bool shouldAffect)
@@ -1145,10 +1200,11 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
             slot.sendFadePanR[(size_t) sendIndex] = 1.0;
             slot.sendFadeFrom[(size_t) sendIndex] = tap;
 
-            // Through SendEnable::levelTarget rather than off the level, so
-            // that a render of a muted strip with a pre fader send starts at
-            // the level that strip is actually sending at instead of ramping
-            // down to it from the raw knob position.
+            // Not off the raw knob position, so that a render of a muted
+            // strip with a pre fader send starts at the level that strip is
+            // actually sending at instead of ramping down to it across the
+            // front of the file. That part is SendTap::levelTarget's doing and
+            // predates the switch.
             // Through SendEnable::levelTarget, which is the one composition
             // point: a switch honoured in routeSends and not here would be
             // exactly the playback against export divergence CLAUDE.md puts
@@ -1240,7 +1296,18 @@ void AudioEngine::updateSolo()
             // the way down carries no audio and routeSends skips it. See
             // SoloGraph::sendCarriesAudio for what counting it anyway would
             // do to soloing an effects return.
-            entry.sendLevel[(size_t) sendIndex] = ctl.sendLevel[(size_t) sendIndex].load();
+            //
+            // THE AMOUNT IT IS DELIVERING AT, not the amount on the knob, and
+            // the difference is the switch. A send that is switched off carries
+            // no audio for exactly the same reason one turned down carries
+            // none, so it has to arrive here as the same thing: an audit found
+            // this missing and measured what it came to, which was soloing a
+            // reverb bus and hearing the full level dry vocal that feeds it.
+            // SendEnable::deliveredLevel is the one place the two ways of
+            // switching a send off are made indistinguishable.
+            entry.sendLevel[(size_t) sendIndex]
+                = SendEnable::deliveredLevel (! ctl.sendOff[(size_t) sendIndex].load(),
+                                              ctl.sendLevel[(size_t) sendIndex].load());
         }
     }
 
@@ -5705,9 +5772,21 @@ void AudioEngine::routeSends (int index, int numSamples)
         // classes, delivery.cc:325-327 and the same words in send.cc and
         // internal_send.cc: "we need to continue running until the gain has
         // gone to zero".
-        const bool quiet = target <= 0.0 && ramp.settled (0.0);
+        //
+        // The three terms, and what each one left out would click, are in
+        // SendEnable::finished. The predicate is there rather than spelled out
+        // here so that a test pins the real condition: this line used to be
+        // spelled out, and the test asserted a hand written replica of it that
+        // would have gone on passing after the line moved.
+        //
+        // `quiet` is the first two terms on their own, which the flush below
+        // asks for separately: a send whose fade has reached zero is what
+        // starts the line draining, and a send whose line has drained is what
+        // stops it being mixed.
+        const bool rampAtZero = ramp.settled (0.0);
+        const bool quiet      = target <= 0.0 && rampAtZero;
 
-        if (quiet && flush <= 0)
+        if (SendEnable::finished (target, rampAtZero, flush))
         {
             // Nothing is flowing, so there is nothing for a crossfade to be
             // between: a tap changed on a send whose level is already at

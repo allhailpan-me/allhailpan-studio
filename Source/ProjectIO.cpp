@@ -301,6 +301,7 @@ namespace
     // ProjectIO writes a send element only for a send with a destination and
     // insert 0 has none, which is the same reason updateSolo leaves its row
     // empty.
+    //
     // 20 adds the switch on each send: whether it is delivering at all, which
     // is separate from the level it would deliver at. SendEnable.h has what the
     // references call it, why it is a gain of zero rather than a route removal,
@@ -1725,12 +1726,26 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                 // An attribute present but unreadable lands on OFF rather than
                 // on the default, because getBoolAttribute returns its default
                 // only when the attribute is absent and reads anything it
-                // cannot parse as false. That is left as the safe direction
-                // rather than worked around: of the two readings available for
-                // a switch that means nothing, silence is the one that cannot
-                // damage a mix, which is the discipline SoloGraph::safeSoloMuteGain
-                // states and SendPan::sanitise applies to the position next
-                // door.
+                // cannot parse as false. Verified against JUCE 9.0.3,
+                // juce_XmlElement.cpp:596-608, rather than assumed.
+                //
+                // That is left rather than worked around, and the reason is
+                // NOT the one first written here. This comment used to borrow
+                // SoloGraph::safeSoloMuteGain's argument that silence is the
+                // safe reading of a figure that means nothing, and an audit
+                // pointed out that the argument does not transfer: that one
+                // holds because a cut on a monitoring aid is audible
+                // immediately, and this change says twice, in this file and in
+                // MixerComponent.h, that a send delivering nothing is the one
+                // state of a mixer that looks entirely correct. Landing on the
+                // hardest state to notice is not the conservative choice.
+                //
+                // The argument that does hold is that this state is visible on
+                // the strip and one click undoes it, which is not true of a
+                // NaN pan or an unreadable mute gain: the switch says off, the
+                // amount beside it is intact, and turning it back on costs
+                // nothing. A hand edited attribute nobody can parse is worth a
+                // button press.
                 engine.setSendEnabled (i, k, send->getBoolAttribute ("enabled", SendEnable::defaultEnabled));
             }
 

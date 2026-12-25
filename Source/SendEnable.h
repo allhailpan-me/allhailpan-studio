@@ -42,14 +42,22 @@
     saved before this existed opens and sends identically, because the
     attribute is absent from all of them.
 
-    THE SWITCH IS THE OUTERMOST TERM AND BEATS SOLO. In Ardour the zero return
-    is tested before any mute point, any solo and any isolate, so a disabled
-    send is silent on a soloed strip, and there is no per send solo safe
-    anywhere in it. The only per send exemption from a strip's own cut is the
-    pre fader against post fader mute point, which this studio already models
-    as `SoloGraph::Settings::muteAffectsPreFaderSends` and which `SendTap`
-    already applies. This header does not revisit any of that: it sits outside
-    it, and `levelTarget` is ordered so that it cannot do anything else.
+    THE SWITCH BEATS SOLO IN THE GAIN DIRECTION, AND IS NOT OUTSIDE SOLO IN THE
+    OTHER. In Ardour the zero return is tested before any mute point, any solo
+    and any isolate, so a disabled send is silent on a soloed strip, and there
+    is no per send solo safe anywhere in it. The only per send exemption from a
+    strip's own cut is the pre fader against post fader mute point, which this
+    studio already models as `SoloGraph::Settings::muteAffectsPreFaderSends`
+    and which `SendTap` already applies. `levelTarget` is ordered so that
+    whatever the solo closure worked out arrives as `preFaderCutGain` and is
+    never looked at while the switch is off.
+
+    This heading used to end "it sits outside it", full stop, and an audit
+    found that sentence with a real fault behind it. Solo reads a send in the
+    OTHER direction, to decide what has to stay audible, and the switch was
+    invisible to it. `deliveredLevel` below is where the two directions are
+    reconciled, and the lesson is in the heading: a claim to sit outside
+    something is worth checking in both directions before it is written down.
 
     **WHY THIS IS ONE GAIN AND NOT A SECOND RAMP, which is the whole of the
     implementation risk.** `AudioEngine::routeSends` already reduces a send to
@@ -81,9 +89,12 @@
     three of its classes (`delivery.cc:325-332`, `send.cc:245-253`): "we need
     to continue running until the gain has gone to zero". Then the flush pushes
     the tail of the fade out through the alignment line. So switching a send
-    off fades it out over `GainRamp::levelSeconds` and keeps feeding the
+    off fades it out at `GainRamp::levelSeconds`, which is a slew rate rather
+    than a fade length: the time taken is proportional to the gain the send was
+    sitting at, so 5 ms from unity, 15.8 ms from the top of a send's own travel
+    and 1.3 ms from an ordinary reverb send at -12 dB. It keeps feeding the
     destination until the fade has drained, and switching it on fades it in
-    from silence over the same.
+    from silence at the same rate.
 
     Ardour's own `XXX` is worth knowing here, because it is about the half of
     this that is easy to get wrong. `route.cc:6423-6432` says of the enable
@@ -164,5 +175,77 @@ namespace SendEnable
             return 0.0;
 
         return SendTap::levelTarget (tap, sendLevel, preFaderCutGain);
+    }
+
+    //==========================================================================
+    /** The amount a send is actually delivering at, for anything that asks
+        whether this send is a route rather than what gain to apply to it.
+
+        **This exists because the first version of the switch did not have it,
+        and the omission was audible.** `SoloGraph` decides what stays audible
+        when something is soloed, and it counts a send as a route when its
+        amount is above nothing: `SoloGraph::sendCarriesAudio`, whose own
+        comment says it that way because "the amount at nothing is how somebody
+        switches it off". That sentence was true when it was written, and this
+        switch made it half true, so the studio had two ways to switch a send
+        off that behaved oppositely under solo.
+
+        Measured by an audit on the real `SoloGraph::compute`: a vocal on
+        insert 3 sending to a reverb on insert 9, switched off at the button,
+        then insert 9 soloed, left insert 3 at a gain of 1.0 and
+        `soloedByOthers`, so soloing the reverb played the full level dry
+        vocal and the vocal's own strip lit its solo indicator to explain why.
+        Dragging the amount to nothing instead gave 0.0 and silence, which is
+        what the user asked for both times.
+
+        So the two ways are made indistinguishable to anything that asks, here,
+        in one function, rather than by teaching every asker about the switch.
+        That is the reason this is a function rather than an `enabled ? x : 0`
+        at the one call site: the next thing to ask gets the right answer out
+        of the field it was already reading.
+
+        **It is deliberately not `levelTarget`.** This one must not fold in the
+        strip's cut. `SoloGraph` is what works that cut out, so feeding it back
+        in would be circular, and a muted strip's send is still a route: that
+        is what the mute point is for, and
+        `SoloGraph::Settings::muteAffectsPreFaderSends` is where it is decided.
+
+        What `LatencyGraph` does with the switch is the opposite of this and is
+        also deliberate, for the reason the header comment gives: a delay line
+        on a copy that carries nothing is inaudible either way, whereas
+        audibility is the only thing the solo closure decides. `SoloGraph.h`
+        already records that same asymmetry about the amount. */
+    inline float deliveredLevel (bool enabled, float sendLevel) noexcept
+    {
+        return enabled ? sendLevel : 0.0f;
+    }
+
+    //==========================================================================
+    /** Whether a send has finished and can stop being mixed this block.
+
+        `AudioEngine::routeSends` asks this, and it is here rather than spelled
+        out there so that a test can pin the real condition instead of a copy
+        of it. An audit found the copy: the test asserted a hand written
+        replica of the engine's line, which would have gone on passing while
+        describing a condition the engine no longer had. Same discipline and
+        same reason as `SendTap::preFaderCopyWantedWhileRouting` and
+        `SendPan::prePanCopyWanted`, which are the two predicates next door.
+
+        **All three terms are load bearing, and each one left out is a
+        different click.** Skipping on the target alone would cut a send the
+        moment somebody switched it off or pulled it down, with its ramp still
+        at whatever it had reached: Ardour states that rule as a comment on
+        three of its own classes (`delivery.cc:325-332`, `send.cc:245-253`,
+        `internal_send.cc:218-219`), "we need to continue running until the
+        gain has gone to zero". Skipping before the alignment line has drained
+        would truncate whatever is still in flight at the far end of the
+        compensation, which on a destination carrying a lookahead plugin that
+        reports 4096 samples is 85 milliseconds of a fade already heard to
+        start. And `settled` is asked of zero specifically rather than of the
+        target, because a send travelling toward some other level has not
+        finished at all. */
+    inline bool finished (double target, bool rampSettledAtZero, int flush) noexcept
+    {
+        return target <= 0.0 && rampSettledAtZero && flush <= 0;
     }
 }
