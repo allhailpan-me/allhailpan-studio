@@ -29,6 +29,40 @@ Not code-signed, so every operating system will complain. Nothing is wrong with 
 
 Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
+## Since v0.15.0
+
+**Every send has an on and off button now, so you can take a reverb out for a
+chorus and put it back at exactly the amount you had it.**
+
+Until now the only way to stop a send was to pull its amount down to nothing,
+which does the same thing to the bus and loses the setting on the way. If you
+have spent ten minutes getting the amount of plate on a vocal right, winding it
+back to zero to hear the part dry means guessing your way back afterwards. The
+on button is under each send's amount, next to the link button, and switching it
+off leaves the amount, the tap and the position exactly where they are. Switch
+it back on and the send comes back at that amount.
+
+It fades rather than cutting, in both directions, so you can use it while
+something is playing without putting a click on the recording. How long the fade
+takes depends on how loud the send was: a send at unity takes five
+milliseconds, one at the top of its travel about sixteen, and an ordinary reverb
+send sitting twelve decibels down about one. You will not hear any of those as
+anything other than the send stopping.
+
+Two things worth knowing, because neither announces itself. The amount slider
+stays live while a send is switched off, which is deliberate: that amount is
+still this send's own, so you can set a send up before you switch it in, which is
+how most sends get used. And soloing works the way you would expect, which took
+some getting right: solo a reverb bus while the send feeding it is switched off
+and you hear the reverb bus, not the dry part that normally feeds it. The first
+version of this got that wrong and would have played you the full level dry vocal
+under a soloed plate, which is the opposite of what soloing the plate is for.
+
+A project saved with a send switched off will not open in v0.15.0 or earlier.
+That is deliberate rather than an oversight: an older build drops the setting, so
+a send you had switched off for a chorus would come back on, at its saved amount,
+across the whole song.
+
 ## Since v0.14.0
 
 **Each send has its own pan now, so a reverb no longer arrives wherever the

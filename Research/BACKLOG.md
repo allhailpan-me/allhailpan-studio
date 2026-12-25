@@ -1517,6 +1517,27 @@ could not be checked is the manual quote: `Ardour/ardour-manual` is not
 reachable from this session's GitHub access, which is worth adding if a later
 night wants to verify it.
 
+### Shipped, and what the next release has to pick up
+
+Merged as `08e0f06` with `tests`, `ubuntu-latest` and `windows-latest` all
+green and `macos-latest` still queued, which is the standing rule for this
+repository: two platforms green plus the tests, and no FAILURE anywhere.
+
+**No release was cut tonight and the reason is the standing question above it.**
+`RELEASE_NOTES.md` is 165 175 characters against GitHub's 125 000 cap, so four
+releases running have published a body silently cut off mid sentence seven
+versions back. Cutting a fifth before that is addressed adds nothing and the
+change is one feature, where the last four releases carried three to five. The
+note is written and sitting under a new `Since v0.15.0` heading ready for
+whenever the release is cut.
+
+**Two things for whoever cuts it.** The summary paragraph at the top of
+`RELEASE_NOTES.md` is the release body's opening and still leads on the send
+pan and the slot mix, so it needs the switch adding, the way 12-24 had to add
+the slot mix and the send pan before dispatching. And the format version is 20
+now, so the "will not open in an older build" sentence in that paragraph covers
+five settings rather than four.
+
 ### Verification
 
 - `./Tests/run.sh`: all 73 test programs pass with the sanitizers on.
