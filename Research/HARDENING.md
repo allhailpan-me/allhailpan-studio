@@ -33,10 +33,30 @@ the matrix declares six octaves of rate modulation for each, which is what takes
 one from a sweep to an audio rate tone and is the whole reason its edges are
 antialiased at all.
 
+### Mutation testing, first pass: 60 breakages, 40 caught
+
+`Research/lfo-mutations.py`, each mutation compiled with exactly the sanitizer
+flags `Tests/run.sh` uses, and every anchor checked to appear exactly once in
+the header before it is applied.
+
+| Where | Tried | Caught |
+|---|---|---|
+| `blep`, the residual every corrected edge is built from | 12 | 10 |
+| `shapeAt`, which waveform and which correction it gets | 15 | 11 |
+| `pulseAt`, the two edges corrected in opposite directions | 8 | 7 |
+| `advance`, the phase and the once a cycle draw | 5 | 2 |
+| `recalculate`, the rate and the fade | 5 | 3 |
+| the dials and what each clamps to | 4 | 1 |
+| the fade, the retrigger and the reset | 7 | 3 |
+| the generator | 4 | 3 |
+
+The twenty survivors are being judged one at a time, which is the rest of
+tonight. Nothing is being called a no-op without the reason it is one.
+
 ### What is left to do
 
-Everything. This note exists so that a run cut off before the first milestone
-still says what was being looked at.
+Judge each survivor, strengthen the test where the survivors say to, fix
+anything that turns out to be a real fault.
 
 ---
 
