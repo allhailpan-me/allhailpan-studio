@@ -270,8 +270,14 @@ namespace SoloGraph
             forward target, meaning no send. */
         std::vector<int> sendTo;
 
-        /** Per send: how much of this insert goes there. A send at nothing is
-            not a route, for the reason given at `sendCarriesAudio`. */
+        /** Per send: how much of this insert actually goes there. A send at
+            nothing is not a route, for the reason given at `sendCarriesAudio`.
+
+            THE AMOUNT DELIVERED, not the amount on the knob. A send with its
+            own switch off delivers nothing whatever its knob says, and this
+            field has to carry that or soloing its destination keeps the
+            sending insert audible: see `SendEnable::deliveredLevel`, which is
+            what `AudioEngine::updateSolo` fills this from. */
         std::vector<float> sendLevel;
     };
 
@@ -462,16 +468,33 @@ namespace SoloGraph
         `Route::feeds` is about connections and takes no account of a send's
         gain, so an Ardour send turned down is still a propagation edge. Its
         mixer is built differently: a send there is a processor that is present
-        or absent, where here a send is a destination and an amount, and the
-        amount at nothing is how somebody switches it off. `LatencyGraph` does
-        ignore the level, and that is not an inconsistency: a delay line on a
-        copy that carries nothing is inaudible either way, whereas audibility
-        is the only thing this header decides.
+        or absent, where here a send is a destination and an amount.
+        `LatencyGraph` does ignore the level, and that is not an
+        inconsistency: a delay line on a copy that carries nothing is
+        inaudible either way, whereas audibility is the only thing this header
+        decides.
 
-        The price is that the solo closure now depends on a continuous
-        control, so dragging a send amount through zero changes which inserts
-        are audible. That is already a graph change: `AudioEngine::setSend`
-        recomputes on every move of either the destination or the amount.
+        **There are now two ways to switch a send off and this function must
+        not be able to tell them apart.** This paragraph used to say that the
+        amount at nothing was how somebody switched a send off, which was true
+        when it was written. A send also has a switch of its own now, and the
+        amount that reaches this function is therefore the amount the send is
+        DELIVERING at rather than the amount on its knob:
+        `SendEnable::deliveredLevel` is where the two are reconciled and
+        carries the measurement of what the first version of that switch did
+        here, which was to let soloing a reverb bus play the full level dry
+        vocal feeding it. A caller that gathers the knob instead has the bug
+        back.
+
+        The price is that the solo closure depends on a continuous control, so
+        dragging a send amount through zero changes which inserts are audible.
+        `AudioEngine::setSend` recomputes on a crossing of this function's own
+        answer, which is where that can move, and not on every value change:
+        this paragraph used to claim a recompute on every move of either the
+        destination or the amount, and that was wrong in both halves. Only the
+        destination recomputed, and dragging an amount through zero left the
+        closure stale until something else moved. Found by the audit of the
+        send switch and fixed with it.
     */
     inline bool sendCarriesAudio (int from, int to, float level, int numInserts) noexcept
     {

@@ -1295,6 +1295,257 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-25: switching one send off, and the gain it has to be folded into
+
+### Status: built, audited, and one audible fault found by the audit and fixed
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **A per send on/off** | **Chosen.** The 12-24 entry named it "the next send job" and the reasons hold: three of the four references ship it, Ardour's own source calls the absence of a controllable for it a defect, and it is the fifth and last of the controls a send needs (destination, level, tap, pan, and now whether it is delivering at all). Every **source** file it needs is clear of the nine open hardening pull requests; `Research/BACKLOG.md` is not, being in #72's list, but both append in different places. |
+| More than two sends per insert | **Rejected on the file hold for the third night.** Still the clearest "weaker than the norm" left in the mixer: Reaper and Studio One have as many as you like, Cubase eight, Pro Tools ten, this studio two. `kNumSends` is `Project.h:25` and #77 and #79 hold that file. |
+| A compressor, a tempo map, timeline markers, automating a send or a mute, copying an effect | **Rejected on the lane rule and the file hold, unchanged from 12-24, 12-23 and 12-20.** `Fx/Svf.h` and `Fx/BellMatch.h` are held by #55 and #66, and the other four need `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`. |
+| Splitting `RELEASE_NOTES.md` so the release body stops being truncated | **Rejected tonight on the lane and on the file hold, and it should not be forgotten.** The 12-24 entry found four releases published with a body cut at 124 999 characters. It is a real defect, it is not audio, and `RELEASE_NOTES.md` is held by #77. |
+| Count-in, pre-roll, stem export, solo safe, polarity invert, input trim | **Confirmed already present before anything was proposed**, which is CLAUDE.md's rule about not implementing from memory. `AudioEngine::startWithCountIn`, `Recorder::Take::preRollFrames`, `ExportJob`'s stem list, `SoloGraph::Settings` and `isolated`, and `StripInput.h` are each already there. |
+| A per send on/off, checked in the code first | **Confirmed absent before being believed.** `AudioEngine::ChannelCtl` carries `sendTo`, `sendLevel`, `sendTap`, `sendPan` and `sendPanOwn` per send and nothing else. |
+
+### What is being built
+
+A switch on each of the two sends of each of the sixteen inserts that stops it
+delivering without disturbing its level, its tap, its destination or its
+position, and that is click free in both directions.
+
+### Where the behaviour came from
+
+Ardour was read from source at `060b6c53`, and its manual from the manual
+repository at `e307e467` rather than from `manual.ardour.org`, which refuses
+this egress proxy. Those two are first hand and exact. Cubase and Logic came
+from Steinberg's and Apple's own hosts but from older versions of each manual
+than ships today, and Pro Tools from Avid's own host but from the cut down
+"Pro Tools | First" help: those three are marked below where they are used.
+**Reaper and Studio One could not be read at all**, `www.reaper.fm` and
+`dlz.reaper.fm` being refused by the proxy with a 403 and no PreSonus hosted
+document being reachable, so neither appears in the reasoning. Nothing here is
+from memory.
+
+- **It is an enable, not a mute, in three of the four, and the audio semantic
+  is a gain of zero rather than a route removal.** Ardour has no "send mute"
+  anywhere: the control is the ordinary processor LED, `Processor::enable`
+  (`processor.h:115-119`), and what it reaches is
+  `Delivery::target_gain` (`delivery.cc:672-679`), whose first line is
+  `if (!_pending_active) { return GAIN_COEFF_ZERO; }`. The manual says it in
+  words (`include/aux-sends.html:107-113`): "When disabled, only silence will
+  be delivered to the aux bus by this track." Cubase's vocabulary is activate
+  and bypass, Logic's is bypass, and Pro Tools is the one reference that says
+  mute ("Send level, send mute, and send pan ... are fully automatable",
+  Pro Tools | First Help 12.0, reported from Avid's host at the First tier).
+  **This studio says off, and it is a gain.**
+- **It ships on.** Ardour activates a new send
+  (`route.cc:949-951` under `add_processor`, with `activation_allowed`
+  defaulting true and `_bypass_all_loaded_plugins` false), and the parameter
+  descriptor for the enable itself carries `normal = 1.f`
+  (`parameter_descriptor.cc:69-73`). Cubase is the other way and makes you
+  activate a slot by hand, which its own users ask about. On is also the only
+  reading that leaves every saved project sounding identical, which decides it
+  here.
+- **The enable is the outermost term and beats solo.** The zero return in
+  `target_gain` is tested before any mute point, any solo and any isolate, so a
+  disabled send is silent on a soloed strip. There is no per send solo safe
+  anywhere in Ardour; the only per send exemption from a strip's cut is the
+  pre fader against post fader mute point, which this studio already models as
+  `SoloGraph::Settings::muteAffectsPreFaderSends`.
+- **Ardour folds the enable and the mute into ONE gain and ramps that one
+  value.** `internal_send.cc:226-227`, comment and all: `/* main gain control:
+  * mute & bypass/enable */ const gain_t tgain = target_gain ();`. The send
+  level is a separate `Amp` afterwards.
+- **It is click free on an aux send, and the classes are shaped around that.**
+  `Send::run` and `Delivery::run` both refuse `check_active()` with the same
+  comment, "we need to continue running until the gain has gone to zero"
+  (`send.cc:245-253`, `delivery.cc:325-332`), and `Send::deactivate` carries
+  `DO NOT CALL Delivery::deactivate (); ... InternalSend still runs and uses
+  _amp until fade out has converged` (`send.cc:139-149`). This studio already
+  quotes the first of those in `routeSends`, which is why the ramp and the
+  flush this feature needs are already written.
+- **The `XXX` the 12-24 entry went looking for is real, and it is about the
+  controllable rather than the LED.** `route.cc:6423-6432`:
+  `/* although Ardour sends have enable/disable as part of the Processor API,
+  it is not exposed as a controllable. XXX: we should fix this (make it
+  click-free, automatable enable-control) */`. The one send enable Ardour does
+  expose as a control, `SurroundSend`, is indeed the one that clicks: its
+  `target_gain` has no zero term and its `run` uses `check_active`
+  (`surround_send.cc:89-102`), which is a hard cut on the next block.
+- **Saved per send, and Ardour saves the asked for state rather than the faded
+  one.** `Processor::state` writes `active` from `_pending_active`
+  (`processor.cc:133-139`, `processor.h:76`), and the restore refuses a node
+  with no such property rather than guessing (`processor.cc:242-258`).
+
+### The one thing the references do not settle for this engine, and the decision
+
+**Whether switching a send off should change the delay compensation.** It does
+in Ardour: `Send::signal_latency` returns 0 when the send is not active
+(`send.cc:151-161`), an inactive processor is left out of the route's latency
+sum (`route.cc:4849-4852`, with Ardour's own `// XXX` sitting on that very
+line), and `ActiveChanged` is wired straight to
+`Session::queue_latency_recompute` (`route.cc:3612`).
+
+What it does **not** do is move the destination, and the reason is structural
+rather than lucky: a bus hands each feeding send its own alignment,
+`_signal_latency + _output_latency`, through
+`InternalReturn::set_playback_offset` (`internal_return.cc:72-80`), so the
+figure does not depend on how many sends feed the bus or on whether they are
+enabled. What moves in Ardour is the **sending** route's dry path, by the
+`_thru_delay` the send was holding, and it moves abruptly: `Send::run` returns
+early at `send.cc:249-253` before the only `_thru_delay->run` call at
+`send.cc:278`, so the dry signal jumps in time once the fade has converged.
+That last point is read off the control flow and is not measured and not
+documented by Ardour, and it is recorded here as such.
+
+**This studio does the opposite, deliberately: a send that is switched off is
+still in the graph, at the delay it had.** Three reasons, and the first is the
+one that decides it.
+
+- The switch is a gain. Making it a topology change as well buys nothing audible
+  and costs a realignment of the sending insert's dry path every time somebody
+  clicks the button, which is the thing CLAUDE.md says is maddening to diagnose
+  from a bug report. Ardour pays that cost and marks the line `// XXX`.
+- `LatencyGraph.h` is held by pull request #72, so the right answer and the
+  only answer available tonight are the same answer, which is worth saying
+  plainly rather than presenting a constraint as a conviction.
+- It is therefore a property to assert rather than a convention to trust: the
+  engine must not call `updateLatency` from the switch, and must not let the
+  switch reach `sendTo`, which is the only thing the graph reads.
+
+### Where the gain goes, which is the whole of the implementation risk
+
+`routeSends` already reduces a send to **one** ramped gain,
+`SendTap::levelTarget (tap, level, preFaderCut)`, which folds the strip's cut
+into the pre fader branch and deliberately not into the post fader one. So the
+switch folds into that same single figure, exactly as `Delivery::target_gain`
+does, and there is no second ramp to multiply by. That matters here for a
+reason this repository has already met once, in `SendTap::fadeSample`: two
+gains moving at once are not monotone, and the product of two independent
+ramps is not either trajectory.
+
+Folding it in also means the switch inherits, for nothing, every piece of
+declick machinery the send path already has: the ramp, the `quiet` test that
+keeps a send being mixed until its gain has actually reached zero, and the
+flush that pushes the tail of the fade out through the alignment line. The new
+header is therefore small on purpose. Its job is the composition and the
+precedence, not a second fade.
+
+The composition lives in one function called from both places that latch or
+read a send's target, `routeSends` and `latchGainRamps`. The second of those is
+the export path, and a switch honoured in one and not the other is exactly the
+playback against export divergence CLAUDE.md puts first: a bounce would start
+with a switched off send at full level and ramp it down across the front of
+the file.
+
+### What the audit found, which was the thing none of the reasoning above had asked
+
+**The switch was invisible to the solo closure, and that was audible.** The
+header said the switch "sits outside" solo, and in the gain direction that is
+true and the test proves it. Solo reads a send in the OTHER direction, to work
+out what has to stay audible, and nothing in the first version told it about the
+switch.
+
+`SoloGraph::sendCarriesAudio` counts a send as a route while its amount is above
+nothing, and its own comment gives the reason in these words: "the amount at
+nothing is how somebody switches it off". That sentence was true when it was
+written and this feature made it half true. Measured by the auditor on the real
+`SoloGraph::compute`, and reproduced in the test since: a vocal on insert 3
+sending to a reverb on insert 9, switched off at the new button, then insert 9
+soloed, left insert 3 at a gain of **1.0** and `soloedByOthers`, so soloing the
+reverb played the full level dry vocal and the vocal's own strip lit its solo
+indicator to explain why. Dragging the amount to nothing instead gave **0.0**
+and silence. Two ways to switch a send off, behaving oppositely under solo, with
+nothing anywhere saying so.
+
+The fix is `SendEnable::deliveredLevel`, in one function rather than by
+teaching every asker about the switch: `updateSolo` gathers the amount a send is
+**delivering** at rather than the amount on its knob, so the two ways are
+indistinguishable to anything that asks, and the next thing to ask gets the
+right answer out of the field it was already reading. `setSendEnabled`
+recomputes the closure, `updateSolo` alone and not `updateLatency`, because
+nothing here changes a path and a delay recompute would flush all 136 slot dry
+legs on a button press.
+
+Worth keeping for the shape of it. The fault was **behind a sentence**. The
+heading claimed the switch sat outside solo, the narrow version of that claim
+twelve lines further down was exactly true, and the general version was what
+stopped anybody asking the other direction. The test written from the header
+inherited the blind spot: it swept 9.4 million configurations composing
+`SoloGraph` with the switch, and every one of them asked what the cut does to
+the switch rather than what the switch does to the cut.
+
+**Two more faults in the same area, both pre-existing and both fixed here.**
+
+- `SoloGraph.h` claimed `AudioEngine::setSend` "recomputes on every move of
+  either the destination or the amount". Wrong in both halves: only the
+  destination recomputed, and dragging an amount through zero left the closure
+  stale until something else moved. `setSend` now recomputes on a crossing of
+  `sendCarriesAudio`'s own answer, asked through that function rather than by
+  comparing against zero, so there is one definition of what counts as a route.
+- The engine's skip condition was a line in `routeSends` and the test asserted a
+  hand written replica of it, which would have gone on passing after the line
+  moved. It is `SendEnable::finished` now, which both call, the way
+  `SendTap::preFaderCopyWantedWhileRouting` and `SendPan::prePanCopyWanted`
+  already were for the copies next door.
+
+**And three overclaims in the prose, each corrected rather than quietly
+removed.** The switch's tooltip stated a flat five milliseconds for what is a
+slew rate, so it is true at unity and nowhere else: 15.8 ms from the top of a
+send's travel, 1.3 ms at an ordinary -12 dB. The unreadable attribute's
+justification borrowed `safeSoloMuteGain`'s argument that silence is the safe
+reading, which does not transfer, because this change says twice that a send
+delivering nothing is the one state of a mixer that looks entirely correct; the
+argument that does hold is that the state is visible on the button and one click
+undoes it. And `SendEnable::finished` claimed all three of its terms were
+equally load bearing, where in fact the settled term is redundant behind any
+alignment line at all and is load bearing only on a destination with no
+compensation, which the test measured and the header now says.
+
+### What the audit checked and found sound
+
+Recorded so the next reader does not redo it: click freedom on every path out of
+`routeSends`, playback against export through all three shared sites, the
+storage inversion in all seven places, the four places new state needs, the
+format version, the audio thread rules, the UI consistency, the layout claim,
+and every one of the seventeen Ardour citations, which were checked file and
+line against a clone at `060b6c53` and were all exact. The one citation that
+could not be checked is the manual quote: `Ardour/ardour-manual` is not
+reachable from this session's GitHub access, which is worth adding if a later
+night wants to verify it.
+
+### Verification
+
+- `./Tests/run.sh`: all 73 test programs pass with the sanitizers on.
+- Mutation testing of `Source/SendEnable.h`, compiled with exactly `run.sh`'s
+  flags: **37 of 38 caught**. The survivor is the level's range guard moved
+  ahead of the switch test, which is a proven no-op: the guard duplicates
+  `SendTap::levelTarget`'s own first guard and both branches return the same
+  literal zero, so all four cases return the identical double. It is a second
+  copy of the ceiling bound and a maintenance hazard, not a behavioural one.
+- Separately, six mutations of `GainRamp.h` to calibrate the fade checks, five
+  caught. The survivor is an epsilon of 1e-6 in `settled`, which no sample rate
+  a device can run at could land inside, since the level step is 4.5e-3 at
+  44.1 kHz down to 1.0e-3 at 192 kHz.
+
+### What is still not tested, said plainly
+
+Nothing in `Tests/` compiles JUCE, so the five engine and project file call
+sites have **no compiled check behind them**: the storage inversion at each of
+them, `latchGainRamps` sharing the composition with `routeSends`, `updateSolo`
+gathering the delivered level, and the attribute round tripping in the sense the
+strip shows. The arithmetic and both predicates are pinned; the wiring is
+reviewed and not tested. That is the honest position and it is worth a standing
+note: an `AudioEngineTest` of any kind would be the single largest addition to
+this repository's coverage, and every mixer feature since the fader law has
+shipped with this same gap.
+
+
+---
+
 ## 2026-12-24: a panner on each send, and the link that every reference spells differently
 
 ### Status: being built
