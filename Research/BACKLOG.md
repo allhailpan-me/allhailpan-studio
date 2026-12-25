@@ -1297,7 +1297,7 @@ blindly. Newest first.
 
 ## 2026-12-25: switching one send off, and the gain it has to be folded into
 
-### Status: being built
+### Status: built, audited, and one audible fault found by the audit and fixed
 
 ### What was looked at
 
@@ -1440,6 +1440,109 @@ the export path, and a switch honoured in one and not the other is exactly the
 playback against export divergence CLAUDE.md puts first: a bounce would start
 with a switched off send at full level and ramp it down across the front of
 the file.
+
+### What the audit found, which was the thing none of the reasoning above had asked
+
+**The switch was invisible to the solo closure, and that was audible.** The
+header said the switch "sits outside" solo, and in the gain direction that is
+true and the test proves it. Solo reads a send in the OTHER direction, to work
+out what has to stay audible, and nothing in the first version told it about the
+switch.
+
+`SoloGraph::sendCarriesAudio` counts a send as a route while its amount is above
+nothing, and its own comment gives the reason in these words: "the amount at
+nothing is how somebody switches it off". That sentence was true when it was
+written and this feature made it half true. Measured by the auditor on the real
+`SoloGraph::compute`, and reproduced in the test since: a vocal on insert 3
+sending to a reverb on insert 9, switched off at the new button, then insert 9
+soloed, left insert 3 at a gain of **1.0** and `soloedByOthers`, so soloing the
+reverb played the full level dry vocal and the vocal's own strip lit its solo
+indicator to explain why. Dragging the amount to nothing instead gave **0.0**
+and silence. Two ways to switch a send off, behaving oppositely under solo, with
+nothing anywhere saying so.
+
+The fix is `SendEnable::deliveredLevel`, in one function rather than by
+teaching every asker about the switch: `updateSolo` gathers the amount a send is
+**delivering** at rather than the amount on its knob, so the two ways are
+indistinguishable to anything that asks, and the next thing to ask gets the
+right answer out of the field it was already reading. `setSendEnabled`
+recomputes the closure, `updateSolo` alone and not `updateLatency`, because
+nothing here changes a path and a delay recompute would flush all 136 slot dry
+legs on a button press.
+
+Worth keeping for the shape of it. The fault was **behind a sentence**. The
+heading claimed the switch sat outside solo, the narrow version of that claim
+twelve lines further down was exactly true, and the general version was what
+stopped anybody asking the other direction. The test written from the header
+inherited the blind spot: it swept 9.4 million configurations composing
+`SoloGraph` with the switch, and every one of them asked what the cut does to
+the switch rather than what the switch does to the cut.
+
+**Two more faults in the same area, both pre-existing and both fixed here.**
+
+- `SoloGraph.h` claimed `AudioEngine::setSend` "recomputes on every move of
+  either the destination or the amount". Wrong in both halves: only the
+  destination recomputed, and dragging an amount through zero left the closure
+  stale until something else moved. `setSend` now recomputes on a crossing of
+  `sendCarriesAudio`'s own answer, asked through that function rather than by
+  comparing against zero, so there is one definition of what counts as a route.
+- The engine's skip condition was a line in `routeSends` and the test asserted a
+  hand written replica of it, which would have gone on passing after the line
+  moved. It is `SendEnable::finished` now, which both call, the way
+  `SendTap::preFaderCopyWantedWhileRouting` and `SendPan::prePanCopyWanted`
+  already were for the copies next door.
+
+**And three overclaims in the prose, each corrected rather than quietly
+removed.** The switch's tooltip stated a flat five milliseconds for what is a
+slew rate, so it is true at unity and nowhere else: 15.8 ms from the top of a
+send's travel, 1.3 ms at an ordinary -12 dB. The unreadable attribute's
+justification borrowed `safeSoloMuteGain`'s argument that silence is the safe
+reading, which does not transfer, because this change says twice that a send
+delivering nothing is the one state of a mixer that looks entirely correct; the
+argument that does hold is that the state is visible on the button and one click
+undoes it. And `SendEnable::finished` claimed all three of its terms were
+equally load bearing, where in fact the settled term is redundant behind any
+alignment line at all and is load bearing only on a destination with no
+compensation, which the test measured and the header now says.
+
+### What the audit checked and found sound
+
+Recorded so the next reader does not redo it: click freedom on every path out of
+`routeSends`, playback against export through all three shared sites, the
+storage inversion in all seven places, the four places new state needs, the
+format version, the audio thread rules, the UI consistency, the layout claim,
+and every one of the seventeen Ardour citations, which were checked file and
+line against a clone at `060b6c53` and were all exact. The one citation that
+could not be checked is the manual quote: `Ardour/ardour-manual` is not
+reachable from this session's GitHub access, which is worth adding if a later
+night wants to verify it.
+
+### Verification
+
+- `./Tests/run.sh`: all 73 test programs pass with the sanitizers on.
+- Mutation testing of `Source/SendEnable.h`, compiled with exactly `run.sh`'s
+  flags: **37 of 38 caught**. The survivor is the level's range guard moved
+  ahead of the switch test, which is a proven no-op: the guard duplicates
+  `SendTap::levelTarget`'s own first guard and both branches return the same
+  literal zero, so all four cases return the identical double. It is a second
+  copy of the ceiling bound and a maintenance hazard, not a behavioural one.
+- Separately, six mutations of `GainRamp.h` to calibrate the fade checks, five
+  caught. The survivor is an epsilon of 1e-6 in `settled`, which no sample rate
+  a device can run at could land inside, since the level step is 4.5e-3 at
+  44.1 kHz down to 1.0e-3 at 192 kHz.
+
+### What is still not tested, said plainly
+
+Nothing in `Tests/` compiles JUCE, so the five engine and project file call
+sites have **no compiled check behind them**: the storage inversion at each of
+them, `latchGainRamps` sharing the composition with `routeSends`, `updateSolo`
+gathering the delivered level, and the attribute round tripping in the sense the
+strip shows. The arithmetic and both predicates are pinned; the wiring is
+reviewed and not tested. That is the honest position and it is worth a standing
+note: an `AudioEngineTest` of any kind would be the single largest addition to
+this repository's coverage, and every mixer feature since the fader law has
+shipped with this same gap.
+
 
 ---
 

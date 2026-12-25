@@ -232,18 +232,41 @@ namespace SendEnable
         `SendPan::prePanCopyWanted`, which are the two predicates next door.
 
         **All three terms are load bearing, and each one left out is a
-        different click.** Skipping on the target alone would cut a send the
-        moment somebody switched it off or pulled it down, with its ramp still
-        at whatever it had reached: Ardour states that rule as a comment on
-        three of its own classes (`delivery.cc:325-332`, `send.cc:245-253`,
-        `internal_send.cc:218-219`), "we need to continue running until the
-        gain has gone to zero". Skipping before the alignment line has drained
-        would truncate whatever is still in flight at the far end of the
-        compensation, which on a destination carrying a lookahead plugin that
-        reports 4096 samples is 85 milliseconds of a fade already heard to
-        start. And `settled` is asked of zero specifically rather than of the
-        target, because a send travelling toward some other level has not
-        finished at all. */
+        different click, but they are not equally reachable and saying so is
+        the point of this paragraph.**
+
+        Skipping on the target alone would cut a send the moment somebody
+        switched it off or pulled it down, with its ramp still at whatever it
+        had reached. Ardour states that rule as a comment on three of its own
+        classes (`delivery.cc:325-332`, `send.cc:245-253`,
+        `internal_send.cc:218-219`): "we need to continue running until the
+        gain has gone to zero".
+
+        Skipping before the alignment line has drained would truncate whatever
+        is still in flight at the far end of the compensation, which on a
+        destination carrying a lookahead plugin that reports 4096 samples is 85
+        milliseconds of a fade already heard to start.
+
+        **The settled term is the one with a qualification on it, and the test
+        found the qualification rather than the header.** Behind an alignment
+        line of any length the settled term is redundant, because
+        `routeSends` only counts the flush down on a block where the first two
+        terms already hold, so a fade still in flight keeps resetting the line
+        to its whole delay and the flush term alone holds the send in. Measured
+        at a 4096 sample line: dropping the settled term changes nothing. It is
+        load bearing exactly where the destination has no compensation at all,
+        which is most reverb buses, and there it is the only thing holding the
+        send in for the 5 ms of its fade. So it stays, and the first version of
+        this paragraph, which implied all three were equally reachable, is
+        corrected rather than quietly left.
+
+        `settled` is asked of zero specifically rather than of the target. That
+        cannot be told apart in the engine's reachable state, since
+        `levelTarget` returns zero or something above it and `-0.0 == 0.0`, and
+        the test says so in those words rather than claiming a check it does not
+        have. It is written this way because a send travelling toward some
+        other level has not finished at all, which is the question being
+        asked. */
     inline bool finished (double target, bool rampSettledAtZero, int flush) noexcept
     {
         return target <= 0.0 && rampSettledAtZero && flush <= 0;

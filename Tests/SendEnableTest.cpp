@@ -38,16 +38,38 @@
 //     the reverb set up over several minutes comes back at the amount it was
 //     set to rather than re-dialled.
 //
-//   * THE DECLICK, THROUGH THE REAL `GainRamp`. The engine ramps this target
-//     at `GainRamp::levelSeconds` and keeps mixing the send until the ramp
-//     has reached zero rather than stopping when the target does. So the
-//     trajectory is driven here through the shipped `GainRamp::Ramp` rather
-//     than through a reimplementation of it, and the engine's own skip
-//     condition, `target <= 0.0 && ramp.settled (0.0)`, is evaluated on every
-//     sample of every fade and required to be false while the fade is still
-//     in flight. That one is the click: a send dropped mid fade is a step to
-//     silence that then travels through the alignment line and arrives
-//     somewhere nothing connects it to the button that caused it.
+//   * THE DECLICK, THROUGH THE REAL `GainRamp` AND THE REAL PREDICATE. The
+//     engine ramps this target at `GainRamp::levelSeconds` and keeps mixing
+//     the send until the ramp has reached zero rather than stopping when the
+//     target does. So the trajectory is driven here through the shipped
+//     `GainRamp::Ramp` rather than through a reimplementation of it, and
+//     `SendEnable::finished` is evaluated on every sample of every fade and
+//     required to be false while the fade is still in flight. That one is the
+//     click: a send dropped mid fade is a step to silence that then travels
+//     through the alignment line and arrives somewhere nothing connects it to
+//     the button that caused it.
+//
+//     This file used to assert a hand written replica of that condition, which
+//     an audit named as the fault it is: it would have gone on passing after
+//     the engine's own line moved. The predicate is in the header now and this
+//     calls it.
+//
+//   * WHAT SOLO SEES, which is the one fault in this feature that was audible.
+//     `SoloGraph` asks in the other direction, to decide what has to stay
+//     audible, and a send switched off still read as carrying audio, so
+//     soloing a reverb bus played the full level dry vocal feeding it. The
+//     property `SendEnable::deliveredLevel` has to hold is an EQUIVALENCE and
+//     it is asserted against the whole closure rather than against
+//     `sendCarriesAudio`: switching a send off has to be indistinguishable,
+//     field for field, from dragging its amount to nothing, in every
+//     configuration and at every amount. The audit's own measurement, insert 3
+//     feeding a soloed insert 9, is reproduced as a named case.
+//
+//   * EVERY TERM OF `finished` IS LOAD BEARING, with a witness each: an input
+//     where dropping that one term changes the answer, in the direction the
+//     header says it would. The flush term is modelled a block at a time,
+//     because its unit is blocks and the cost of truncating it is in
+//     milliseconds of a fade somebody has already heard start.
 //
 // Every sweep that rejects something is pointed at implementations known to be
 // wrong first, and required to reject those too. A sweep that catches nothing
@@ -713,14 +735,26 @@ void testTheSwitchBeatsSoloAndMute()
 // 5 and 6: the declick, through the real GainRamp.
 // ---------------------------------------------------------------------------
 
-/** The engine's own condition for dropping a send, copied as the one line it
-    is: `AudioEngine::routeSends`, "Zero level and a ramp already at zero is
-    the only case that can be skipped". It is evaluated at the top of the
-    block, off the value the ramp is holding from the block before, and only
-    then is the send mixed. */
-bool engineWouldSkipTheSend (double target, const GainRamp::Ramp& ramp)
+/** The engine's own condition for dropping a send, which is now
+    `SendEnable::finished` rather than a line in `routeSends`.
+
+    **This function used to be a replica of that line and the replica was the
+    fault.** It asserted a condition the engine happened to have, so it would
+    have gone on passing after the engine's own line moved, which is the
+    difference between a pin and a comment. The predicate is in the header now
+    and this is a call to it.
+
+    `flush` is zero here because these fades model a send with no alignment
+    line in front of its destination, which is the shortest version of the
+    condition and the one that isolates the ramp. The flush term has its own
+    check below, where the line is given a real delay and drained a block at a
+    time.
+
+    Asked where the engine asks it: at the top of the block, off the value the
+    ramp is holding from the block before, and only then is the send mixed. */
+bool sendIsFinished (double target, const GainRamp::Ramp& ramp, int flush = 0)
 {
-    return target <= 0.0 && ramp.settled (0.0);
+    return SendEnable::finished (target, ramp.settled (0.0), flush);
 }
 
 struct Sample
@@ -747,7 +781,7 @@ std::vector<Sample> drive (double from, double target, double step, int limit)
     {
         Sample s;
         s.before = ramp.value;
-        s.skip   = engineWouldSkipTheSend (target, ramp);
+        s.skip   = sendIsFinished (target, ramp);
         s.value  = ramp.next (target, step);
         out.push_back (s);
 
@@ -1083,6 +1117,650 @@ void testTheProductOfTwoRampsIsNeitherTrajectory()
                  productMonotone ? "monotone here" : "not monotone");
 }
 
+// ---------------------------------------------------------------------------
+// `deliveredLevel`: switching a send off is the same thing, to everything that
+// asks, as dragging its amount to nothing.
+//
+// This is the function the audit's one audible fault needed. `SoloGraph`
+// decides what has to stay audible when something is soloed, and it counts a
+// send as a route while its amount is above nothing. A send switched off at
+// the button still read as carrying audio, so soloing a reverb bus played the
+// full level dry vocal feeding it, at unity, with the vocal's own strip
+// lighting its soloed by others indicator to explain why.
+//
+// So the property is an EQUIVALENCE rather than a formula, and it is asserted
+// against the whole solo closure rather than against `sendCarriesAudio`: the
+// `Result` a mixer computes with the send switched off has to be the `Result`
+// it computes with the send's amount at nothing, field for field, in every
+// solo, mute and isolate configuration and at every amount. Asserting it
+// through `sendCarriesAudio` alone would be asserting the one line the fix
+// happens to go through, which is the kind of check that passes while the
+// reachability pass, the taken over rule and the three gains all disagree.
+//
+// The complement is asserted too, because an equivalence between two things
+// that both do nothing is free: with the switch ON and an amount above
+// nothing, the sending insert IS kept audible by a solo of its destination, so
+// the two results genuinely differ.
+// ---------------------------------------------------------------------------
+
+std::uint32_t bits32 (float v)
+{
+    std::uint32_t b = 0;
+    std::memcpy (&b, &v, sizeof (b));
+    return b;
+}
+
+bool identicalFloat (float a, float b)
+{
+    return bits32 (a) == bits32 (b);
+}
+
+bool isLiteralZeroFloat (float v)
+{
+    return bits32 (v) == 0u;
+}
+
+/** Field for field, including the reachability matrix and the taken over
+    flags, because those are what the closure is: two mixers that agree about
+    every gain and disagree about what reaches what are one edit away from
+    disagreeing about a gain. */
+bool sameClosure (const SoloGraph::Result& a, const SoloGraph::Result& b)
+{
+    if (a.anySoloed != b.anySoloed) return false;
+    if (a.inserts.size() != b.inserts.size()) return false;
+    if (a.reach != b.reach) return false;
+    if (a.takenOver != b.takenOver) return false;
+
+    for (std::size_t i = 0; i < a.inserts.size(); ++i)
+    {
+        const auto& x = a.inserts[i];
+        const auto& y = b.inserts[i];
+
+        if (! identicalFloat (x.gain, y.gain))                          return false;
+        if (! identicalFloat (x.preFaderSendGain, y.preFaderSendGain))  return false;
+        if (x.soloedByOthers != y.soloedByOthers)                       return false;
+        if (x.mutedByOthersSoloing != y.mutedByOthersSoloing)           return false;
+    }
+
+    return true;
+}
+
+using Delivered = float (*) (bool, float);
+
+/** The original fault, which is this function not existing: solo reads the
+    knob. */
+float knobWhenOff (bool enabled, float level)
+{
+    return level;
+}
+
+/** The switch inverted. */
+float invertedDelivered (bool enabled, float level)
+{
+    return enabled ? 0.0f : level;
+}
+
+/** Off delivers something very small, which `sendCarriesAudio` reads as a
+    route because its test is `level > 0.0f`. */
+float epsilonDelivered (bool enabled, float level)
+{
+    return enabled ? level : 1.0e-12f;
+}
+
+/** The amounts a send's knob and a project file can hold. */
+const float deliveredLevels[] =
+{
+    0.0f, -0.0f, std::numeric_limits<float>::denorm_min(), 1.0e-12f, 1.0e-6f,
+    0.125f, 0.25f, 0.5f, 1.0f, 2.0f, (float) SendLevel::storedCeiling,
+    std::nextafter ((float) SendLevel::storedCeiling, 10.0f),
+    std::numeric_limits<float>::quiet_NaN(),
+    std::numeric_limits<float>::infinity(),
+    -std::numeric_limits<float>::infinity(),
+    -1.0f
+};
+
+void testSwitchingOffIsTheSameAsAnAmountOfNothing()
+{
+    std::printf ("\nSwitching a send off is indistinguishable from an amount of nothing\n");
+
+    // ---- the cheap half first: off is a literal zero, on is the input back.
+    {
+        long offBad = 0, onBad = 0;
+
+        for (float level : deliveredLevels)
+        {
+            if (! isLiteralZeroFloat (SendEnable::deliveredLevel (false, level)))
+                ++offBad;
+
+            if (! identicalFloat (SendEnable::deliveredLevel (true, level), level))
+                ++onBad;
+        }
+
+        std::mt19937_64 rng (31337u);
+        std::uniform_real_distribution<float> draw (-2.0f, 8.0f);
+
+        for (int n = 0; n < 20000; ++n)
+        {
+            const float level = draw (rng);
+
+            if (! isLiteralZeroFloat (SendEnable::deliveredLevel (false, level)))  ++offBad;
+            if (! identicalFloat (SendEnable::deliveredLevel (true, level), level)) ++onBad;
+        }
+
+        check (offBad == 0, std::to_string (offBad) + " amounts did not deliver a literal zero "
+                            "with the switch off");
+        check (onBad == 0, std::to_string (onBad) + " amounts were not handed straight back with "
+                           "the switch on");
+    }
+
+    // ---- THE AUDIT'S OWN MEASUREMENT, reproduced on the real closure.
+    //
+    // A vocal on insert 3 sending to a reverb on insert 9, the send switched
+    // off, insert 9 soloed. Before the fix that left insert 3 at a gain of 1.0
+    // and soloed by others; after it, at 0.0 and not.
+    {
+        const int n = 12, vocal = 3, reverb = 9;
+        const float amount = 0.5f;
+
+        SoloGraph::Setup setup;
+        setup.inserts.resize ((std::size_t) n);
+        setup.inserts[(std::size_t) reverb].selfSoloed = true;
+        setup.inserts[(std::size_t) vocal].sendTo.push_back (reverb);
+        setup.inserts[(std::size_t) vocal].sendLevel.push_back (amount);
+
+        SoloGraph::Result on, off;
+
+        setup.inserts[(std::size_t) vocal].sendLevel[0]
+            = SendEnable::deliveredLevel (true, amount);
+        SoloGraph::compute (setup, on);
+
+        setup.inserts[(std::size_t) vocal].sendLevel[0]
+            = SendEnable::deliveredLevel (false, amount);
+        SoloGraph::compute (setup, off);
+
+        check (on.inserts[(std::size_t) vocal].gain == 1.0f
+                 && on.inserts[(std::size_t) vocal].soloedByOthers,
+               "with the send on, soloing the reverb has to keep the vocal audible, and this "
+               "configuration does not reproduce the audit's measurement at all");
+
+        check (off.inserts[(std::size_t) vocal].gain == 0.0f,
+               "a vocal whose only send is switched off came out at a gain of "
+                 + str ((double) off.inserts[(std::size_t) vocal].gain)
+                 + " when the reverb it feeds was soloed, which is the audit's fault exactly: "
+                   "soloing a reverb bus plays the dry vocal that feeds it");
+
+        check (! off.inserts[(std::size_t) vocal].soloedByOthers,
+               "the vocal's strip still lit its soloed by others indicator for a send that "
+               "delivers nothing");
+
+        std::printf ("  insert 3 sending to a soloed insert 9: gain %.1f and soloedByOthers %s "
+                     "with the switch on,\n", (double) on.inserts[(std::size_t) vocal].gain,
+                     on.inserts[(std::size_t) vocal].soloedByOthers ? "true" : "false");
+        std::printf ("    %.1f and %s with it off\n", (double) off.inserts[(std::size_t) vocal].gain,
+                     off.inserts[(std::size_t) vocal].soloedByOthers ? "true" : "false");
+    }
+
+    // ---- the equivalence, over every configuration the earlier sweep covers.
+    long pairs = 0, notEquivalent = 0, switchMattered = 0;
+
+    const std::vector<std::vector<std::pair<int, int>>> topologies =
+    {
+        { { 1, 4 } },
+        { { 1, 3 }, { 2, 3 }, { 3, 4 } }
+    };
+
+    const float soloMuteGains[] = { 0.0f, 0.25f, 1.0f };
+
+    SoloGraph::Result offResult, zeroResult, onResult;
+
+    auto build = [] (SoloGraph::Setup& setup, int n,
+                     const std::vector<std::pair<int, int>>& topology,
+                     int state, float underTest, float others)
+    {
+        setup.inserts.resize ((std::size_t) n);
+
+        for (int i = 0; i < n; ++i)
+        {
+            auto& in = setup.inserts[(std::size_t) i];
+            in.sendTo.clear();
+            in.sendLevel.clear();
+            in.selfSoloed = in.muted = in.isolated = false;
+        }
+
+        for (int i = 1; i < n; ++i)
+        {
+            const int b = (state >> (3 * (i - 1))) & 7;
+            auto& in = setup.inserts[(std::size_t) i];
+            in.selfSoloed = (b & 1) != 0;
+            in.muted      = (b & 2) != 0;
+            in.isolated   = (b & 4) != 0;
+        }
+
+        bool first = true;
+
+        for (const auto& route : topology)
+        {
+            auto& in = setup.inserts[(std::size_t) route.first];
+            in.sendTo.push_back (route.second);
+            in.sendLevel.push_back (first ? underTest : others);
+            first = false;
+        }
+    };
+
+    for (const auto& topology : topologies)
+    {
+        for (float soloMute : soloMuteGains)
+        {
+            for (bool overridesMute : { false, true })
+            {
+                for (bool affectsPreFader : { false, true })
+                {
+                    SoloGraph::Setup offSetup, zeroSetup, onSetup;
+
+                    for (auto* s : { &offSetup, &zeroSetup, &onSetup })
+                    {
+                        s->settings.soloMuteGain = soloMute;
+                        s->settings.soloOverridesMute = overridesMute;
+                        s->settings.muteAffectsPreFaderSends = affectsPreFader;
+                    }
+
+                    for (int state = 0; state < (1 << 12); ++state)
+                    {
+                        // Two amounts here and the whole list below, which is
+                        // the one that matters: the top of the send's travel,
+                        // where a fault would be loudest, and an ordinary
+                        // reverb amount.
+                        for (float amount : { 0.25f, (float) SendLevel::storedCeiling })
+                        {
+                            ++pairs;
+
+                            build (offSetup,  5, topology, state,
+                                   SendEnable::deliveredLevel (false, amount), 0.5f);
+                            build (zeroSetup, 5, topology, state,
+                                   SendEnable::deliveredLevel (true, 0.0f), 0.5f);
+                            build (onSetup,   5, topology, state,
+                                   SendEnable::deliveredLevel (true, amount), 0.5f);
+
+                            SoloGraph::compute (offSetup,  offResult);
+                            SoloGraph::compute (zeroSetup, zeroResult);
+                            SoloGraph::compute (onSetup,   onResult);
+
+                            if (! sameClosure (offResult, zeroResult))
+                                ++notEquivalent;
+
+                            // The complement: somewhere in here the switch has
+                            // to make a difference, or the equivalence above is
+                            // between two things that both do nothing.
+                            if (! sameClosure (offResult, onResult))
+                                ++switchMattered;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    check (notEquivalent == 0,
+           std::to_string (notEquivalent) + " of " + std::to_string (pairs) + " configurations "
+           "told a switched off send apart from one dragged to nothing");
+
+    check (switchMattered > 0,
+           "the switch never changed the closure in any of the " + std::to_string (pairs)
+             + " configurations, so the equivalence above is vacuous");
+
+    // ---- the whole amount list, over a thinner slice of the same states, so
+    // that a NaN, an infinity and the float just above the ceiling are in it.
+    {
+        long wide = 0, wideBad = 0;
+
+        for (int state = 0; state < (1 << 12); state += 37)
+        {
+            for (float amount : deliveredLevels)
+            {
+                ++wide;
+
+                SoloGraph::Setup a, b;
+                build (a, 5, topologies[1], state, SendEnable::deliveredLevel (false, amount), 0.5f);
+                build (b, 5, topologies[1], state, SendEnable::deliveredLevel (true, 0.0f), 0.5f);
+
+                SoloGraph::compute (a, offResult);
+                SoloGraph::compute (b, zeroResult);
+
+                if (! sameClosure (offResult, zeroResult))
+                    ++wideBad;
+            }
+        }
+
+        check (wideBad == 0, std::to_string (wideBad) + " of " + std::to_string (wide)
+                               + " unusual amounts were distinguishable when switched off");
+    }
+
+    // ---- and the equivalence has to be able to fail.
+    {
+        struct Twin { const char* name; Delivered f; };
+
+        const Twin twins[] =
+        {
+            { "solo reading the knob rather than what is delivered", knobWhenOff },
+            { "the switch inverted",                                 invertedDelivered },
+            { "off delivering an epsilon",                           epsilonDelivered }
+        };
+
+        for (const auto& t : twins)
+        {
+            long bad = 0;
+
+            for (int state = 0; state < (1 << 12); state += 11)
+            {
+                for (float amount : { 0.25f, 1.0f, (float) SendLevel::storedCeiling })
+                {
+                    SoloGraph::Setup a, b;
+                    build (a, 5, topologies[0], state, t.f (false, amount), 0.5f);
+                    build (b, 5, topologies[0], state, t.f (true, 0.0f), 0.5f);
+
+                    SoloGraph::compute (a, offResult);
+                    SoloGraph::compute (b, zeroResult);
+
+                    if (! sameClosure (offResult, zeroResult))
+                        ++bad;
+                }
+            }
+
+            check (bad > 0, std::string ("the equivalence sweep accepts ") + t.name
+                              + ", so it is not rejecting anything");
+        }
+    }
+
+    std::printf ("  %ld closures compared, and the switch changed %ld of them when on\n",
+                 pairs, switchMattered);
+}
+
+// ---------------------------------------------------------------------------
+// `finished`: the three terms, and the click each one left out would be.
+//
+// The predicate is the engine's own, so these are checks on the condition
+// `routeSends` actually asks rather than on a copy of it. Each term is shown
+// to be load bearing by a witness: an input where dropping that term alone
+// changes the answer, in the direction the header says it would.
+// ---------------------------------------------------------------------------
+using Finished = bool (*) (double, bool, int);
+
+bool shippedFinished (double target, bool settledAtZero, int flush)
+{
+    return SendEnable::finished (target, settledAtZero, flush);
+}
+
+bool withoutTheTargetTerm  (double, bool s, int f)          { return s && f <= 0; }
+bool withoutTheSettledTerm (double t, bool, int f)          { return t <= 0.0 && f <= 0; }
+bool withoutTheFlushTerm   (double t, bool s, int)          { return t <= 0.0 && s; }
+bool targetTestStrict      (double t, bool s, int f)        { return t < 0.0 && s && f <= 0; }
+bool targetTestFlipped     (double t, bool s, int f)        { return t >= 0.0 && s && f <= 0; }
+bool flushTestStrict       (double t, bool s, int f)        { return t <= 0.0 && s && f < 0; }
+bool settledTermFlipped    (double t, bool s, int f)        { return t <= 0.0 && ! s && f <= 0; }
+
+void testEveryTermOfFinishedIsLoadBearing()
+{
+    std::printf ("\nThe three terms of SendEnable::finished, one witness each\n");
+
+    // ---- the three claims the predicate is, stated as claims rather than as
+    // the conjunction restated.
+    {
+        const double targets[] = { -0.5, -0.0, 0.0, std::numeric_limits<double>::denorm_min(),
+                                  1.0e-6, 0.25, 1.0, 3.1622776985168457,
+                                  std::numeric_limits<double>::quiet_NaN() };
+        const int flushes[] = { -4096, -1, 0, 1, 63, 64, 4096, 1 << 20 };
+
+        long aboveZero = 0, notAtZero = 0, stillDraining = 0, shouldStop = 0;
+
+        for (double target : targets)
+        {
+            for (bool settledAtZero : { false, true })
+            {
+                for (int flush : flushes)
+                {
+                    const bool done = SendEnable::finished (target, settledAtZero, flush);
+
+                    // Never finished while the target is above zero: the send
+                    // has just been switched back on and its ramp has not
+                    // moved yet.
+                    if (target > 0.0 && done) ++aboveZero;
+
+                    // Never finished while the ramp has not reached zero,
+                    // which is Ardour's rule on three of its own classes.
+                    if (! settledAtZero && done) ++notAtZero;
+
+                    // Never finished while the alignment line still holds
+                    // samples.
+                    if (flush > 0 && done) ++stillDraining;
+
+                    // And finished when none of those hold, or a switched off
+                    // send is mixed for ever and keeps a fade armed behind it.
+                    if (target <= 0.0 && settledAtZero && flush <= 0 && ! done) ++shouldStop;
+                }
+            }
+        }
+
+        check (aboveZero == 0, std::to_string (aboveZero) + " states dropped a send whose target "
+                               "is above zero");
+        check (notAtZero == 0, std::to_string (notAtZero) + " states dropped a send whose ramp "
+                               "had not reached zero");
+        check (stillDraining == 0, std::to_string (stillDraining) + " states dropped a send whose "
+                                   "alignment line was still draining");
+        check (shouldStop == 0, std::to_string (shouldStop) + " states kept mixing a send that "
+                                "had finished on all three counts");
+    }
+
+    // ---- a witness per term, named for the click it is.
+    struct Witness
+    {
+        const char* what;
+        Finished f;
+        double target;
+        bool settledAtZero;
+        int flush;
+    };
+
+    const Witness witnesses[] =
+    {
+        { "the target term dropped: a send switched back on, whose ramp is still at zero, "
+          "would never start",
+          withoutTheTargetTerm, 1.0, true, 0 },
+
+        { "the settled term dropped: a send switched off would be cut with its ramp still at "
+          "whatever it had reached, which is the click",
+          withoutTheSettledTerm, 0.0, false, 0 },
+
+        { "the flush term dropped: a fade already heard to start would be truncated inside the "
+          "alignment line",
+          withoutTheFlushTerm, 0.0, true, 4096 },
+
+        { "the target test made strict: a switched off send would never stop being mixed",
+          targetTestStrict, 0.0, true, 0 },
+
+        { "the target test flipped: every send with a level would be dropped",
+          targetTestFlipped, 1.0, true, 0 },
+
+        { "the flush test made strict: a drained line would never read as drained",
+          flushTestStrict, 0.0, true, 0 },
+
+        { "the settled term inverted: a send would be dropped exactly while it is fading",
+          settledTermFlipped, 0.0, false, 0 }
+    };
+
+    for (const auto& w : witnesses)
+    {
+        const bool real  = SendEnable::finished (w.target, w.settledAtZero, w.flush);
+        const bool twin  = w.f (w.target, w.settledAtZero, w.flush);
+
+        check (real != twin, std::string ("no witness separates the shipped predicate from ")
+                               + w.what);
+    }
+
+    std::printf ("  %zu witnesses, one per term and one per comparison\n",
+                 sizeof (witnesses) / sizeof (witnesses[0]));
+
+    // ---- THE ONE REWRITE THAT IS NOT SEPARABLE, said plainly rather than
+    // dressed up as a pass.
+    //
+    // The header argues that `settled` is asked of zero specifically rather
+    // than of the target. With `target <= 0.0` standing in front of it, and a
+    // target that `levelTarget` can only ever return as zero or a figure above
+    // it, the two readings cannot be told apart: `-0.0 == 0.0`, so a ramp
+    // settled at the target is a ramp settled at zero for every target that
+    // gets this far. It is a genuine no-op in the engine's reachable state,
+    // not a gap in this check.
+    //
+    // What makes it worth a paragraph instead of a silence is that it is only
+    // a no-op while the first term holds. The input that separates them is a
+    // negative target, which nothing can currently produce, so it is asserted
+    // here as the thing that would start mattering the day something could.
+    {
+        GainRamp::Ramp ramp;
+        ramp.latch (-0.5);
+
+        check (SendEnable::finished (-0.5, ramp.settled (0.0), 0) == false,
+               "a ramp parked at a negative target read as settled at zero");
+        check (ramp.settled (-0.5),
+               "the ramp is not settled where it was latched, so this witness is not the one "
+               "it claims to be");
+
+        std::printf ("  asking settled of the target rather than of zero is a no-op behind the\n");
+        std::printf ("    first term, and separable only at a negative target, which nothing\n");
+        std::printf ("    reachable produces\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The flush term, modelled a block at a time, because its unit is blocks.
+//
+// `routeSends` holds `flush` as a sample count: it is reset to the alignment
+// line's whole delay on every block the send is flowing, and once the fade has
+// reached zero it counts down by the block length. So a send switched off is
+// mixed, feeding silence, for as long as the line takes to drain, and the
+// header's claim about what truncating that costs is in milliseconds of audio
+// somebody has already heard start.
+// ---------------------------------------------------------------------------
+struct DrainResult
+{
+    int blocks = 0;       /**< blocks the send was mixed for after the switch */
+    int fadeBlocks = 0;   /**< of those, the ones with the ramp still moving */
+};
+
+DrainResult drain (Finished f, double on, double rate, int blockSize, int lineDelay)
+{
+    const double step = GainRamp::stepPerSample (rate, GainRamp::levelSeconds);
+
+    GainRamp::Ramp ramp;
+    ramp.latch (on);
+
+    // Before the switch the send was flowing, so the line was being reset to
+    // its whole delay on every block.
+    int flush = lineDelay;
+
+    DrainResult out;
+
+    for (int block = 0; block < 100000; ++block)
+    {
+        // The engine reads the ramp once at the top of the block and uses that
+        // answer for both the skip and the flush bookkeeping.
+        const bool rampAtZero = ramp.settled (0.0);
+        const double target = 0.0;
+
+        if (f (target, rampAtZero, flush))
+            break;
+
+        ++out.blocks;
+
+        if (! rampAtZero)
+            ++out.fadeBlocks;
+
+        for (int i = 0; i < blockSize; ++i)
+            ramp.next (target, step);
+
+        const bool quiet = target <= 0.0 && rampAtZero;
+        flush = quiet ? std::max (0, flush - blockSize) : lineDelay;
+    }
+
+    return out;
+}
+
+void testASendKeepsBeingMixedUntilItsLineHasDrained()
+{
+    std::printf ("\nA send switched off keeps being mixed until its alignment line has drained\n");
+
+    const double rate = 48000.0;
+    const int blockSize = 64;
+    const int lineDelay = 4096;        // a lookahead plugin on the destination
+    const double on = SendEnable::levelTarget (true, SendTap::Tap::postFader, 1.0, 1.0);
+
+    const auto shippedDrain = drain (shippedFinished, on, rate, blockSize, lineDelay);
+    const auto noFlush      = drain (withoutTheFlushTerm, on, rate, blockSize, lineDelay);
+    const auto noSettled    = drain (withoutTheSettledTerm, on, rate, blockSize, lineDelay);
+
+    const double ms = 1000.0 * (double) (shippedDrain.blocks * blockSize) / rate;
+    const double fadeMs = 1000.0 * (double) (shippedDrain.fadeBlocks * blockSize) / rate;
+    const double lineMs = 1000.0 * (double) lineDelay / rate;
+
+    // The fade and then the whole line, to within the block it is quantised to.
+    check (shippedDrain.blocks * blockSize >= (int) (rate * GainRamp::levelSeconds * on)
+                                              + lineDelay,
+           "a send switched off stopped being mixed after " + str (ms) + " ms, which is less than "
+           "its fade plus its alignment line");
+
+    check (noFlush.blocks < shippedDrain.blocks,
+           "dropping the flush term did not truncate anything, so this measurement is not telling "
+           "the two apart");
+
+    const double lostToNoFlush
+        = 1000.0 * (double) ((shippedDrain.blocks - noFlush.blocks) * blockSize) / rate;
+
+    check (std::abs (lostToNoFlush - lineMs) < 1000.0 * (double) blockSize / rate * 1.5,
+           "dropping the flush term cost " + str (lostToNoFlush) + " ms rather than the "
+             + str (lineMs) + " ms the line holds");
+
+    std::printf ("  at %.0f kHz, %d sample blocks and a %d sample line: mixed for %.2f ms,\n",
+                 rate / 1000.0, blockSize, lineDelay, ms);
+    std::printf ("    of which %.2f ms is the fade and %.2f ms the line draining\n",
+                 fadeMs, ms - fadeMs);
+    std::printf ("  dropping the flush term truncates %.2f ms of it\n", lostToNoFlush);
+
+    // ---- WHICH TERM BEARS WHAT DEPENDS ON THE LINE, and this is the half the
+    // first version of this check got wrong by assuming.
+    //
+    // With a line in front of the destination the settled term is covered: the
+    // engine only counts `flush` down on a block where `quiet` holds, and
+    // `quiet` is the first two terms, so a fade still in flight keeps resetting
+    // the line to its whole delay and the flush term alone holds the send in.
+    // Measured, dropping the settled term from `finished` changes nothing at a
+    // 4096 sample line.
+    //
+    // The destination with no compensation at all is where it is the only
+    // thing holding the send in, and that is not an exotic case: it is a reverb
+    // bus with no lookahead anywhere on it, which is most of them.
+    check (noSettled.blocks == shippedDrain.blocks,
+           "the settled term changed the answer behind a 4096 sample line, which contradicts the "
+           "paragraph above rather than failing: read it before changing this");
+
+    {
+        const auto withLineOfNothing      = drain (shippedFinished, on, rate, blockSize, 0);
+        const auto noSettledNoLine        = drain (withoutTheSettledTerm, on, rate, blockSize, 0);
+        const auto noFlushNoLine          = drain (withoutTheFlushTerm, on, rate, blockSize, 0);
+
+        const double heldMs
+            = 1000.0 * (double) (withLineOfNothing.blocks * blockSize) / rate;
+
+        check (withLineOfNothing.blocks > 0 && noSettledNoLine.blocks == 0,
+               "with no compensation on the destination, dropping the settled term has to cut the "
+               "whole fade and it did not, so nothing here is pinning that term");
+
+        check (noFlushNoLine.blocks == withLineOfNothing.blocks,
+               "with no line to drain the flush term has nothing to do, and it changed the answer");
+
+        std::printf ("  with no line at all the settled term is the only thing holding the send\n");
+        std::printf ("    in: %.2f ms mixed, and nothing at all without it\n", heldMs);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1091,6 +1769,9 @@ int main()
 
     testOffIsExactlyZeroAndOnIsBitIdentical();
     testTheSwitchBeatsSoloAndMute();
+    testSwitchingOffIsTheSameAsAnAmountOfNothing();
+    testEveryTermOfFinishedIsLoadBearing();
+    testASendKeepsBeingMixedUntilItsLineHasDrained();
     testTheFadeOutAndBackInThroughTheRealRamp();
     testADeviceThatHasNotOpenedYet();
     testTheProductOfTwoRampsIsNeitherTrajectory();
