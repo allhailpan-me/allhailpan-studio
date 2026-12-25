@@ -1519,9 +1519,22 @@ night wants to verify it.
 
 ### Shipped, and what the next release has to pick up
 
-Merged as `08e0f06` with `tests`, `ubuntu-latest` and `windows-latest` all
-green and `macos-latest` still queued, which is the standing rule for this
-repository: two platforms green plus the tests, and no FAILURE anywhere.
+Merged as `08e0f06` on `tests`, `ubuntu-latest` and `windows-latest` green with
+`macos-latest` still queued, and **the merge commit's own push run, 51776535458,
+then finished completed/success on all four jobs including `macos-latest` on a
+real runner with all fifteen steps**. So `main` is proved on all three platforms
+for this change, which is the strongest form this answer comes in and is not
+what the last two nights could say.
+
+One thing worth carrying forward about the pull request run, 51773967092 on
+`b852ab8`, because its conclusion reads `failure` and it is not one.
+`macos-latest` there was **cancelled with an empty `runner_name` and zero
+steps**, which is the allocation timeout signature this span keeps meeting and
+which the 12-24 entry describes, and a run with one cancelled job reports
+`failure` overall. `tests`, `ubuntu-latest` and `windows-latest` were all
+success on that exact tree. A session reading the run conclusion alone would
+conclude this change broke macOS and it compiled there twenty minutes later
+without a line changing: **read the jobs, not the run**.
 
 **No release was cut tonight and the reason is the standing question above it.**
 `RELEASE_NOTES.md` is 165 175 characters against GitHub's 125 000 cap, so four
