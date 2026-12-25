@@ -7,6 +7,39 @@ Newest first.
 
 ---
 
+## 2026-12-25: the four modulators that are oscillators when driven hard enough
+
+### What is being looked at
+
+`Source/Synth/Lfo.h`, the low frequency oscillator, and `Tests/LfoTest.cpp`.
+
+### Why this target
+
+The brief's second heading. The first is exhausted for the eleventh time:
+`Fx/Unit.h` is still the only JUCE free header in `Source` with no test, and
+nothing in the tree includes it. Two more headers with no test turned up on the
+same sweep and were set aside for the same reason, recorded here so the next
+night does not spend the sweep again: `Fx/DelayLine.h` and `SpectralEdit.h` are
+both JUCE free, both arithmetic, and neither is included by anything in
+`Source`. The third heading was taken by #130's own auditor pass hours before
+this run, which found and fixed an audible fault in the send switch and
+mutation tested the header 38 ways, so reading it again tonight would be
+repeating a night that has already happened.
+
+`Synth/Lfo.h` had never been audited. It appears nowhere in this log, there is
+no mutation script for it in `Research/`, and it is reachable from the front
+panel of the shipped instrument: `Synth/Voice.h` owns four of them per voice and
+the matrix declares six octaves of rate modulation for each, which is what takes
+one from a sweep to an audio rate tone and is the whole reason its edges are
+antialiased at all.
+
+### What is left to do
+
+Everything. This note exists so that a run cut off before the first milestone
+still says what was being looked at.
+
+---
+
 ## 2026-12-24: the noise colour, which is the one filter here with a published definition
 
 ### What is being looked at
