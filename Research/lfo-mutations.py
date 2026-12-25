@@ -386,6 +386,19 @@ MUTATIONS = [
     ('the seed is ignored', 'four LFOs in a voice drawing the same sequence',
      '        randomState = seed * 6364136223846793005ull + 1442695040888963407ull;',
      '        randomState = 0x853c49e6748fea9bull;'),
+
+    # ---- added after an auditor pass over the first sixty ----------------
+    ('the fade takes twice as long', 'a dial marked in seconds that means two of them',
+     '        fadeIncrement = fadeSeconds > 0.0 ? 1.0 / (fadeSeconds * sampleRate) : 2.0;',
+     '        fadeIncrement = fadeSeconds > 0.0 ? 1.0 / (2.0 * fadeSeconds * sampleRate) : 2.0;'),
+
+    ('the width clamp eats the dial ends', 'a fifth of the width dial swallowed at each end',
+     '        pulseWidth = width < 0.02 ? 0.02 : (width > 0.98 ? 0.98 : width);',
+     '        pulseWidth = width < 0.1 ? 0.1 : (width > 0.9 ? 0.9 : width);'),
+
+    ('the rate floor is a hundred times up', 'the bottom of the dial, where a cycle is minutes',
+     '        rateHz = hz < 0.004 ? 0.004 : (hz > highest ? highest : hz);',
+     '        rateHz = hz < 0.4 ? 0.4 : (hz > highest ? highest : hz);'),
 ]
 
 

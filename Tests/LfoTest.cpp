@@ -132,11 +132,24 @@ void theShapesAreBounded()
             for (double v : rendered)
                 worst = std::max (worst, std::fabs (v));
 
-            // The corrected edges overshoot a little by construction: the
-            // polynomial that replaces a step is a ramp through the middle,
-            // and at the ends of it the curve sits slightly outside the
-            // square it is correcting.
-            if (! (worst <= 1.35))
+            // Exactly one, and not a tolerance. This comment used to say the
+            // corrected edges overshoot by construction and the bound was
+            // 1.35 because of it. They do not overshoot, at any rate or any
+            // width: inside the window after the jump the corrected saw is
+            // x^2 + 2x(dt - 1), whose extremum is -(1 - dt)^2, and before the
+            // jump it is 1 - 2u.dt - (1 - u)^2, whose extremum is (1 - dt)^2,
+            // both strictly inside plus or minus one for every step. Swept
+            // over four sample rates, six shapes, a hundred and one widths
+            // and a hundred and twenty one rates, the largest magnitude
+            // anywhere is exactly one, and it is reached by the triangle,
+            // which carries no correction at all. The corrected shapes fall
+            // SHORT of one by a step, which is what the comment in the depth
+            // check says and is the opposite of what this one said.
+            //
+            // So the real property is that the correction never pushes a
+            // modulator outside the range its destinations are scaled for,
+            // and 35 per cent of slack was hiding it.
+            if (! (worst <= 1.0))
                 fail (std::string (nameOf (shape)) + " at " + show (hz)
                       + " Hz reached " + show (worst));
 
@@ -1151,9 +1164,13 @@ void theSmoothRandomNeverJumps()
         }
     }
 
-    // What a raised cosine between two values a whole range apart can step by
-    // in one sample of a 2400 sample cycle: pi over the cycle, times half the
-    // range, which is 0.0026 at the very most and 0.0013 for a typical pair.
+    // What a raised cosine between two values D apart can step by in one
+    // sample is D sin(pi dt / 2), and 2 sin(pi dt / 2) is under pi dt for
+    // every step, so pi over the cycle is above the worst case for any pair
+    // and any seed rather than merely above this one. At a 2400 sample cycle
+    // that is 1.309e-03 for a pair a whole range apart; the worst pair in
+    // eight cycles here is 1.27 apart and steps by 8.33e-04. Do not loosen
+    // it: it is a bound and not a measurement.
     const double steepestPossible = pi / (double) cycle;
 
     std::printf ("    largest step anywhere is %.4e at sample %d, and a raised"
@@ -1360,21 +1377,231 @@ void theRandomComesOffTheTopOfTheGenerator()
                 " a random one");
 }
 
+/** The fade takes the time the dial says, which nothing measured.
+
+    `theFadeArrives` asks that a nominal one second fade is held back over the
+    first quarter second and has arrived somewhere between two and three
+    seconds. Between them those pin a one second fade only to somewhere
+    between about 0.6 and 1.95 seconds, and an auditor demonstrated it:
+    making the fade take exactly twice as long as asked passes the whole
+    suite. The dial goes to twenty seconds, so a factor of two there is a
+    vibrato that the panel says arrives after twenty and which arrives after
+    forty, by which time most notes are over.
+
+    Measured against a second LFO identical but for the fade, so dividing one
+    by the other gives the fade itself rather than the fade times a waveform.
+    A sine at the bottom of the rate dial, started at its peak, stays within a
+    few per cent of one over the whole measurement, so the divisor is never
+    near zero.
+*/
+void theFadeTakesTheTimeItIsGiven()
+{
+    std::printf ("how long the fade takes\n");
+
+    for (double seconds : { 0.25, 1.0, 4.0 })
+    {
+        Synth::Lfo faded, plain;
+
+        for (auto* lfo : { &faded, &plain })
+        {
+            lfo->setSampleRate (rate);
+            lfo->setShape (Shape::sine);
+            lfo->setRateHz (0.01);          // the bottom of the dial
+            lfo->setPhaseOffset (0.25);     // starting at the sine's peak
+        }
+
+        faded.setFadeSeconds (seconds);
+        plain.setFadeSeconds (0.0);
+
+        faded.reset();
+        plain.reset();
+        faded.noteOn();
+        plain.noteOn();
+
+        // The fade advances once per sample, so it reaches one on the sample
+        // whose index is the arrival in samples less one.
+        const int arrival = (int) (seconds * rate);
+
+        double atQuarter = 0.0, atHalf = 0.0, atThreeQuarters = 0.0, atArrival = 0.0;
+
+        for (int i = 0; i < arrival + 16; ++i)
+        {
+            const double amount = faded.nextSample() / plain.nextSample();
+
+            if (i == arrival / 4 - 1)       atQuarter = amount;
+            if (i == arrival / 2 - 1)       atHalf = amount;
+            if (i == (arrival * 3) / 4 - 1) atThreeQuarters = amount;
+            if (i == arrival - 1)           atArrival = amount;
+        }
+
+        std::printf ("    %.2f s fade is %.4f, %.4f, %.4f of the way up at a"
+                     " quarter, a half and three quarters, and %.4f at the end\n",
+                     seconds, atQuarter, atHalf, atThreeQuarters, atArrival);
+
+        struct Point { double at, want; };
+
+        for (const auto& point : { Point { atQuarter, 0.25 }, Point { atHalf, 0.5 },
+                                   Point { atThreeQuarters, 0.75 },
+                                   Point { atArrival, 1.0 } })
+            if (std::fabs (point.at - point.want) > 0.002)
+                fail ("a fade of " + show (seconds) + " s is " + show (point.at)
+                      + " of the way up where the time it was given puts it at "
+                      + show (point.want));
+
+        // And it stays there rather than climbing past full depth.
+        if (! (atArrival <= 1.0 + 1.0e-12))
+            fail ("a fade of " + show (seconds) + " s passed full depth at "
+                  + show (atArrival));
+    }
+}
+
+/** The width dial reaches both of its ends.
+
+    A pulse is the one shape whose whole character is the dial, and the clamp
+    in `setPulseWidth` is what decides how far it travels. Narrowing that
+    clamp from 0.02 and 0.98 to 0.1 and 0.9, which swallows a fifth of the
+    travel at each end, passed the whole suite: the pulse was only ever
+    rendered at a quarter, a half and three quarters, and the one check that
+    does drive the dial to its ends drives it with a square, which ignores it
+    by design.
+
+    A pulse of width w is high for w of its cycle and sits at twice w less
+    one, so the dial is checked against the waveform rather than against
+    itself.
+*/
+void theWidthDialReachesItsEnds()
+{
+    std::printf ("the width dial, end to end\n");
+
+    const double hz = 10.0;
+    const int samples = 4800 * 20;
+
+    for (double width : { 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98 })
+    {
+        const auto rendered = run (Shape::pulse, hz, samples, width);
+
+        double above = 0.0, mean = 0.0;
+
+        for (double v : rendered)
+        {
+            if (v > 0.0)
+                above += 1.0;
+
+            mean += v;
+        }
+
+        above /= (double) rendered.size();
+        mean /= (double) rendered.size();
+
+        std::printf ("    width %.2f  high for %.4f of the cycle, centred %+.6f"
+                     " against %+.4f\n", width, above, mean, 2.0 * width - 1.0);
+
+        // One sample a cycle either side carries a corrected edge through the
+        // middle of its jump, which is a 4800th of the cycle at this rate.
+        if (std::fabs (above - width) > 0.002)
+            fail ("a pulse asked for a width of " + show (width) + " is high for "
+                  + show (above) + " of its cycle");
+
+        if (std::fabs (mean - (2.0 * width - 1.0)) > 0.002)
+            fail ("a pulse asked for a width of " + show (width) + " is centred on "
+                  + show (mean) + " where that width puts it at "
+                  + show (2.0 * width - 1.0));
+    }
+}
+
+/** The rate dial reaches its bottom, where a cycle is minutes.
+
+    The floor in `setRateHz` is 0.004 Hz, which its comment calls a cycle
+    every four minutes, and nothing reproduced it. Two separate breakages of
+    that number passed the whole suite: dropping the floor to nothing, which
+    freezes the phase, and raising it a hundredfold to 0.4 Hz, which is above
+    the bottom of the rate dial itself and would make the slowest two thirds
+    of the dial's travel do nothing.
+
+    It is reachable. The dial starts at 0.01 Hz and the matrix takes it eight
+    octaves down, which asks for 3.9e-05 Hz, well under the floor. A sweep
+    that slow is an ordinary thing to want: it is what moves a pad over the
+    length of a section.
+
+    Measured as the distance the waveform travels, which is the one quantity
+    that separates a rate of nothing from a slow one and both from a fast one.
+    A rising sawtooth at 0.004 Hz covers 0.004 of a cycle a second, so over a
+    minute it climbs 0.24 of its travel without wrapping, which is 0.48 of the
+    two units it spans. At a floor of nothing it travels nothing at all, and
+    at a floor of 0.4 Hz it has been round twenty four times and travelled
+    about forty eight.
+*/
+void theRateDialReachesItsBottom()
+{
+    std::printf ("the bottom of the rate dial\n");
+
+    Synth::Lfo lfo;
+    lfo.setSampleRate (rate);
+    lfo.setShape (Shape::sawUp);
+    lfo.setPhaseOffset (0.5);           // away from the wrap, so nothing is corrected
+    lfo.setRateHz (0.000039);           // the dial at its bottom, eight octaves down
+    lfo.setFadeSeconds (0.0);
+    lfo.reset();
+    lfo.noteOn();
+
+    double previous = lfo.nextSample();
+    double travelled = 0.0;
+
+    for (int i = 1; i < (int) (rate * 60.0); ++i)
+    {
+        const double v = lfo.nextSample();
+
+        travelled += std::fabs (v - previous);
+        previous = v;
+    }
+
+    std::printf ("    a minute at the floor travels %s of the two units a"
+                 " sawtooth spans\n", show (travelled).c_str());
+
+    // Four thousandths of a hertz for sixty seconds is 0.24 of a cycle, and a
+    // sawtooth spans two, so 0.48. The window is wide enough to allow a floor
+    // written as a round 0.004 and narrow enough to exclude nothing at one
+    // end and the next decade at the other.
+    if (! (travelled > 0.4 && travelled < 0.6))
+        fail ("a minute at the bottom of the rate dial travelled "
+              + show (travelled) + ", where a floor of four thousandths of a"
+                " hertz travels 0.48");
+}
+
 /** An LFO asked for more than the device can carry still moves.
 
     Two guards stand between the rate dial and a phase step that is not a
     waveform: `setRateHz` holds the rate under 0.45 of the sample rate, and
     `recalculate` holds the step itself under 0.45. Either one alone makes the
     other unreachable from the dial, so neither can be caught by breaking it
-    on its own, and both were therefore untested. They are not the same guard.
+    on its own, and both were therefore untested.
 
-    The second one is load bearing on the path `Synth/Voice.h` actually uses.
-    The rate is a modulation destination, so it is pushed in per sample while
-    a note runs, and `setSampleRate` arrives later, when the host changes the
-    device rate. A patch modulating the rate up at 192 kHz and then opened at
-    8 kHz asks for a step of 10.8, and nothing re-clamps the rate: with the
-    step clamp lifted the LFO stopped being a modulator and became a positive
-    only signal reaching 1.3684, where the real one stays a bipolar 0.3.
+    They are not the same guard, and nothing re-clamps the rate when the
+    sample rate changes under it, so the second one is what stands behind a
+    rate set at one device rate and read at a lower one.
+
+    How far that goes is worth writing down accurately, because the first
+    version of this comment overstated it. An auditor established that
+    `PanOne::prepareToPlay` calls `Voice::setSampleRate` and `Voice::setPatch`
+    in the same loop, and `setPatch` forgets the cached rate modulation, which
+    forces `setRateHz` on the first sample of the next block and re-clamps the
+    rate against the new device rate. `Voice::setSampleRate` has no other
+    caller. So no sample ever reaches a listener through a stale step, and
+    this guard is defence in depth rather than something the shipped call
+    order leans on. It is kept and checked anyway: the header does not promise
+    to be used only from that call order.
+
+    With the step clamp lifted, the rate dial at its top modulated eight
+    octaves at 192 kHz and then read at 8 kHz asks for a step of 3.2, not the
+    10.8 this comment first claimed, which would need the rate to have been
+    clamped at the old ceiling and is reachable from no dial. The output then
+    stops being a modulator about a centre: it becomes positive only, 0.1851
+    to 1.3684 where the real one stays a bipolar 0.3. The bipolar check below
+    is what catches that, at every starting phase. A bound on the magnitude
+    does not: the phase orbit at a step of 3.2 is five points, so the peak
+    depends on where the phase sat when the rate dropped, and over the twenty
+    starting phases either side of this one it ranges from 1.2650 to 1.4727,
+    six of them under 1.35. So magnitude is deliberately not asserted here.
 */
 void aRatePastWhatTheDeviceCanCarryStillMoves()
 {
@@ -1439,10 +1666,6 @@ void aRatePastWhatTheDeviceCanCarryStillMoves()
         fail ("after the device rate dropped under the rate it had been given,"
               " the LFO covers " + show (low) + " to " + show (high)
               + ", which is no longer a modulator about a centre");
-
-    if (! (high <= 1.35 && low >= -1.35))
-        fail ("after the device rate dropped under the rate it had been given,"
-              " the LFO reaches " + show (low) + " to " + show (high));
 }
 
 void nothingUnreasonableBreaksIt()
@@ -1505,14 +1728,17 @@ int main()
     theSmoothShapesCarryNoCorrection();
     everyShapeTravelsAndSitsWhereItShould();
     aSquareIsSquareWhateverTheWidthSays();
+    theWidthDialReachesItsEnds();
     theSmoothRandomNeverJumps();
     theRateIsTheRate();
     theFadeArrives();
+    theFadeTakesTheTimeItIsGiven();
     theFadeRestartsOnEveryNote();
     retriggerDoesWhatItSays();
     aResetLandsOnThePhaseOffset();
     theRandomSequencesDiffer();
     theRandomComesOffTheTopOfTheGenerator();
+    theRateDialReachesItsBottom();
     aRatePastWhatTheDeviceCanCarryStillMoves();
     nothingUnreasonableBreaksIt();
 
