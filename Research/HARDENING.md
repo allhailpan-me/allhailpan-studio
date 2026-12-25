@@ -26,37 +26,273 @@ this run, which found and fixed an audible fault in the send switch and
 mutation tested the header 38 ways, so reading it again tonight would be
 repeating a night that has already happened.
 
-`Synth/Lfo.h` had never been audited. It appears nowhere in this log, there is
+`Synth/Lfo.h` had never been audited. It appeared nowhere in this log, there was
 no mutation script for it in `Research/`, and it is reachable from the front
 panel of the shipped instrument: `Synth/Voice.h` owns four of them per voice and
 the matrix declares six octaves of rate modulation for each, which is what takes
 one from a sweep to an audio rate tone and is the whole reason its edges are
 antialiased at all.
 
-### Mutation testing, first pass: 60 breakages, 40 caught
+### The header is sound
 
-`Research/lfo-mutations.py`, each mutation compiled with exactly the sanitizer
-flags `Tests/run.sh` uses, and every anchor checked to appear exactly once in
-the header before it is applied.
+**No fault was found in its arithmetic**, by 63 mutations or by a separate
+auditor pass over the header, the voice's use of it and the instrument's. Every
+PolyBLEP branch, both edges of the pulse, the phase accumulator, the fade, the
+generator and the audio thread rules all hold. Twelve new checks, one fixed
+check and four corrected comments is what this night is.
+
+What the auditor established and is worth not re-deriving:
+
+- The two residual windows do overlap and are reachable, at a width of 0.02
+  with a step of 0.45, and the output stays bounded because the two residuals
+  are read at linked arguments: the plus one end of one always coincides with
+  the minus one end of the other. Swept over 401 rates by 201 widths by four
+  shapes, and again over 301 steps by 401 widths by 20000 phases, the largest
+  magnitude is exactly 1.000000.
+- The tempo synced path tops out at 400 bpm over the 1/32 division times eight
+  octaves, which is 13653 Hz, under the ceiling at every device rate and well
+  under the 25600 Hz the plain dial already reaches. At the other end 20 bpm
+  over 32 beats is 0.0104 Hz, above the floor. An unmodulated synced LFO meets
+  neither clamp.
+- Nothing in the header allocates, locks, logs or throws. Every member is a
+  scalar, the only library calls are `sin`, `cos` and `floor`, and `nextRandom`
+  is integer arithmetic with defined wraparound, so `reset` and `noteOn` are
+  safe from the callback, which is where `Voice::noteOn` and `Voice::kill` call
+  them.
+- A fade in progress cannot be disturbed by the per sample `setRateHz`:
+  `recalculate` writes `increment` and `fadeIncrement`, and `fadeIncrement` is
+  a function of `fadeSeconds` and the sample rate alone, so the recomputation
+  is bit for bit the same and never touches `faded`.
+
+### Mutation testing: 63 breakages, 58 caught
+
+`Research/lfo-mutations.py`, each compiled with exactly the sanitizer flags
+`Tests/run.sh` uses, and every anchor checked to appear exactly once in the
+header before it is applied, so a mutation that quietly stopped matching is
+reported rather than counted as caught.
 
 | Where | Tried | Caught |
 |---|---|---|
-| `blep`, the residual every corrected edge is built from | 12 | 10 |
-| `shapeAt`, which waveform and which correction it gets | 15 | 11 |
-| `pulseAt`, the two edges corrected in opposite directions | 8 | 7 |
-| `advance`, the phase and the once a cycle draw | 5 | 2 |
-| `recalculate`, the rate and the fade | 5 | 3 |
-| the dials and what each clamps to | 4 | 1 |
-| the fade, the retrigger and the reset | 7 | 3 |
-| the generator | 4 | 3 |
+| `blep`, the residual every corrected edge is built from | 12 | 12 |
+| `shapeAt`, which waveform and which correction it gets | 14 | 14 |
+| `pulseAt`, the two edges corrected in opposite directions | 8 | 8 |
+| `advance`, the phase and the once a cycle draw | 5 | 3 |
+| `recalculate`, the rate and the fade | 5 | 5 |
+| the dials and what each clamps to | 7 | 6 |
+| the fade, the retrigger and the reset | 8 | 7 |
+| the generator | 4 | 4 |
 
-The twenty survivors are being judged one at a time, which is the rest of
-tonight. Nothing is being called a no-op without the reason it is one.
+The first pass, against the test as it stood, caught 40 of 60. The three
+mutations added after the auditor pass are at the end of the script, under
+their own heading, and all three survived the test until tonight's last commit.
 
-### What is left to do
+### The gaps, worst first
 
-Judge each survivor, strengthen the test where the survivors say to, fix
-anything that turns out to be a real fault.
+Every one of these is a deliberate breakage of the header that walked past the
+whole suite.
+
+**The correction was never checked for being the polynomial it claims.**
+Replacing the residual's parabola with a straight line of the same two
+endpoints is a different and worse correction, and on stray partials alone it
+measures BETTER: -38.60 dB against the parabola's -32.61 on a sawtooth at
+2371.3 Hz. Read that way it looks like an improvement, so the antialiasing
+check, which is a stray partial measurement, cannot see it. Measured against
+additive synthesis, which sees error wherever it lands, the parabola is about
+three decibels nearer the band limited waveform at every rate: -25.71 against
+-22.78 at 600.7 Hz, -19.68 against -16.49 at 2371.3, -17.06 against -14.14 at
+5003.1. This is CLAUDE.md's wavetable lesson in a new place, word for word:
+not aliasing and being accurate are different claims.
+
+The second half of why it was invisible is worth as much as the first. **A rate
+that divides the sample rate exactly puts the phase exactly on zero and exactly
+on one minus the step at every single cycle, and those are the two points where
+every residual with the right endpoints agrees.** The harmonic check runs at
+10 Hz on 48 kHz for a good reason, so that a whole number of cycles fits the
+window and every harmonic lands on a bin of its own, and that same choice makes
+the parabola and the straight line bit identical. Measured: identical to 0.01 dB
+at 1000, 400 and 100 Hz, and three decibels apart at 2371.3 and 5003.1. Every
+rate in the new check is off that grid, and the uncorrected waveform is put
+through the same measurement and required to fail the same bar, or none of the
+passes would mean anything.
+
+**Nothing checked that the sine and the triangle carry no correction**, which
+the header says in as many words. A blep on the sine takes it from exact, which
+is -241.84 dB from a sine because `shapeAt` returns `std::sin` of the same
+phase, to -14.07 dB. It survived because the harmonic check runs at 10 Hz where
+one corrected sample in 4800 is under its tolerance, and the stray partial
+check only ever ran a sawtooth and a square. The triangle's own comment, that
+its corners throw far less than a step, now has its number: the naive triangle
+is 37.93 dB from band limited at 2371.3 Hz where an uncorrected sawtooth at the
+same rate is 12.11.
+
+**Nothing checked that any shape reaches full depth or sits centred.** The
+bounded check asked only that nothing went too far, which a modulator at half
+depth passes comfortably: halving the triangle leaves it running from minus one
+to zero, which is half the movement on a note that is also half a unit flat.
+Every bipolar shape is now required to reach both ends and to centre on zero,
+and a pulse on twice its width less one, which it does to within 5e-7.
+
+**The smooth random's join check was reading one sample to the side of the
+turn.** A 20 Hz step on a 48 kHz device is a 2400th, which is not exactly
+representable, so the cycle does not turn on sample 2400 and the check compared
+two samples inside the same cycle. A raised cosine is flat at both ends, so a
+sample either side of the join is flat too and the real code passed. So did a
+version with the interpolation running backwards, from this value to the last
+one instead of from the last to this, which leaves a jump of up to the whole
+range at every cycle: it measured 1.2329 where the steepest legitimate step at
+that rate is 0.0013, and the check read 8.3e-07 and passed it. The four
+mutations this check did catch were all caught by its other half, the middle
+going flat, so the join half had never been load bearing at all. The window is
+three samples either side now, and with the interpolation reversed it reads
+1.2705 against 0.0000 in the middle. A second check bounds the largest step
+anywhere in the render against what a raised cosine across a whole cycle can do.
+
+**A square followed the width dial undetected.** The square is written as the
+pulse at a half precisely so that a patch setting or modulating a width cannot
+turn it into something else, and every existing check ran it at the default
+width, where the two agree exactly. At a width of 0.2 it becomes a fifth duty
+pulse sitting at minus 0.6.
+
+**The fade was pinned only to between about 0.6 and 1.95 seconds** for a
+nominal one second, so making it take exactly twice as long as the dial says
+passed everything. The dial goes to twenty seconds, so that is a vibrato the
+panel says arrives after twenty and which arrives after forty, by which time
+most notes are over. It is measured now against a second LFO identical but for
+the fade, so dividing one by the other gives the fade itself rather than the
+fade times a waveform: 0.25, 0.5, 0.75 and 1.0 at the quarters of whatever time
+it was given, to within 0.002.
+
+**The fade restarting on every note was never tested**, in either retrigger
+setting, though the header's comment is explicit that it restarts whatever that
+setting is. Moving the one line that does it inside the retrigger branch, which
+is where somebody tidying would put it, leaves every free running patch with a
+vibrato present from the attack of every note after the first.
+
+**`reset` honouring the phase offset was invisible**, because `noteOn` sets the
+phase too and is the default, so reset and then noteOn cannot see whether reset
+did anything. With the retrigger off, which is an ordinary setting, reset is
+the only thing that ever puts the phase where the panel says.
+
+**Both ends of the width dial and the bottom of the rate dial were untested.**
+Narrowing the width clamp from 0.02 and 0.98 to 0.1 and 0.9, which swallows a
+fifth of the travel at each end, passed: the pulse was only rendered at a
+quarter, a half and three quarters, and the one check that drives the dial to
+its ends drives it with a square, which ignores it by design. The rate floor was
+worse: both dropping it to nothing, which freezes the phase, and raising it a
+hundredfold to 0.4 Hz, which is above the bottom of the rate dial itself and
+would make the slowest two thirds of its travel do nothing, passed everything.
+The floor is reachable, which is the point: the dial starts at 0.01 Hz and the
+matrix takes it eight octaves down, asking for 3.9e-05 Hz. A minute at the
+floor now has to travel 0.48 of the two units a sawtooth spans, which is what
+0.004 Hz gives and separates it from frozen at one end and from the next decade
+at the other.
+
+**The generator's shift by 33 was unpinned.** Taking the low 23 bits instead
+gives a sequence whose lowest bit alternates on every single draw, because the
+bottom bits of a linear congruential generator have periods of two, four and
+eight. It still covers the range and still passes two seeds disagreeing.
+Nothing audible rides on bit 23 of a modulator, so this is pinned for what it
+protects rather than for what it sounds like: measured, the real draws flip
+their lowest bit on 50.7 per cent of steps and the low bits on 100.0.
+
+### The five survivors, each a genuine no-op with its reason
+
+None is a gap, and none can be closed by a test, which is why each is written
+down rather than left for the next night to re-investigate.
+
+**21, sample and hold reading `previousHeld`.** It relabels an independent
+sequence by one cycle. The values still change once per cycle, still cover the
+range, and after a reset the two are equal anyway, so every property measurable
+from outside is shift invariant.
+
+**34, the phase wrapped by `-= 1.0` rather than by `floor`.** While the step is
+clamped to 0.45 the phase is under 1.45, so `floor` is always one. Reachable
+only in combination with lifting the step clamp, which the harness does not
+combine.
+
+**35, a wrap at strictly greater than one.** Structurally a no-op rather than
+merely unreached, which is the better answer. The phase does land exactly on
+one, at every rate of the form the sample rate over a power of two: 93.75 Hz on
+48 kHz gives a step of exactly 2^-9 and every partial sum up to one is exact.
+It makes no difference because every shape reads the same value at one as at
+zero, the residual being plus one just before the jump and minus one just
+after, so both read the middle of it: the saw zero and zero, the square zero
+and zero, the triangle minus one and minus one, the smooth random `held` and
+`held`. And the phase re-synchronises on the very next sample, because
+`floor (1 + dt)` is one. Bit identical over 2048 samples at 93.75, 46.875,
+187.5 and 12000 Hz, the only difference anywhere being the sine by
+`sin (2 pi)`, which is 2.4e-16.
+
+**44, the rate ceiling at Nyquist rather than 0.45.** The step clamp in
+`recalculate` catches it and produces the same step. This and 39, lifting the
+step clamp, are two guards on the same thing, and each makes the other
+unreachable from the dial, so neither can be caught by breaking it alone.
+Lifted together, an LFO asked for a rate at or above Nyquist stops moving
+entirely: measured, a constant 0.0000 where the real one is a bipolar 0.3025.
+The new check pins that property, and catches neither mutation on its own,
+which is correct and is said in the check's own comment.
+
+**49, the fade's settled branch.** Exactly redundant. `faded` never exceeds
+one, so whenever the step is one or more the branch below reaches the same one
+and clamps to it, and no reachable state can tell the two apart. The header
+now says so, because as written it read like a guard somebody must not remove.
+
+### Four comments corrected rather than removed, three of them this run's own
+
+CLAUDE.md records that two real bugs in this project each had a comment above
+them claiming the opposite of the code, so these are worth the space.
+
+**The bounded check claimed the corrected edges overshoot by construction**, and
+a bound of 1.35 was sitting on that claim. They do not overshoot, at any rate or
+any width. Inside the window after the jump the corrected saw is
+`x^2 + 2x(dt - 1)`, whose extremum is `-(1 - dt)^2`, and before it
+`1 - 2u.dt - (1 - u)^2`, whose extremum is `(1 - dt)^2`, both strictly inside
+unity for every step. Swept over four sample rates, six shapes, 101 widths and
+121 rates, the largest magnitude anywhere is exactly one, and it belongs to the
+triangle, which carries no correction at all. The corrected shapes fall SHORT of
+one by a step, which is what the comment in the new depth check says, so the two
+comments contradicted each other and the other one was right. The bound is one
+now, which asserts the real property: the correction never pushes a modulator
+outside the range its destinations are scaled for.
+
+**This run's claim that the step clamp is load bearing was wrong**, and so was
+its figure. `PanOne::prepareToPlay` calls `Voice::setSampleRate` and
+`Voice::setPatch` in the same loop, and `setPatch` forgets the cached rate
+modulation, which forces `setRateHz` on the first sample of the next block and
+re-clamps the rate against the new device rate. `Voice::setSampleRate` has no
+other caller, so no sample ever reaches anybody through a stale step, and the
+clamp is defence in depth. The figure of 10.8 is right for a rate clamped at
+the old ceiling, which no dial can ask for, and wrong for the case the check
+actually drives, which is a step of 3.2. And the assertion that catches it is
+the bipolar one and not a bound on magnitude: at a step of 3.2 the phase orbit
+is five points, so the peak depends on where the phase sat when the rate
+dropped and runs from 1.2650 to 1.4727 over nearby starting phases, six of
+twenty of them under 1.35. That assertion has been removed rather than left to
+luck.
+
+**This run's bound on a raised cosine's steepest step was quoted at twice the
+figure the line below it computes.** The bound itself is right and is now shown
+to be right rather than measured: the largest one sample step between values
+`D` apart is `D sin(pi dt / 2)`, and `2 sin(pi dt / 2)` is under `pi dt` for
+every step, so `pi` over the cycle is above the worst case for any pair and any
+seed. Said in the comment so nobody loosens it.
+
+**In the header, the step clamp justified 0.45 with an argument for one** and
+pointed at a correction "below" that is a hundred lines above it. The real
+reason for 0.45 is keeping a discontinuity inside one step and keeping a
+pulse's two residual windows from swallowing each other. And `setRateHz`'s
+ceiling goes stale when the sample rate moves under it, so `getRateHz` can
+report a rate above the new Nyquist; that is deliberate, because re-clamping
+would lose the rate for good and a device dropping to 8 kHz and back would not
+return to the rate it was given. Both now say what they do.
+
+### What is not covered
+
+Nothing added here reaches the LFO through the instrument. `VoiceTest` does,
+and the harness takes `VOICE=1` to run against it, but every check added
+tonight drives the header directly. The patch to LFO plumbing in
+`Synth/Voice.h` is therefore still covered only by `VoiceTest`, which this run
+did not touch.
 
 ---
 
