@@ -301,7 +301,26 @@ namespace
     // ProjectIO writes a send element only for a send with a destination and
     // insert 0 has none, which is the same reason updateSolo leaves its row
     // empty.
-    constexpr int formatVersion = 19;
+    // 20 adds the switch on each send: whether it is delivering at all, which
+    // is separate from the level it would deliver at. SendEnable.h has what the
+    // references call it, why it is a gain of zero rather than a route removal,
+    // why it beats solo, and why a send switched off is still in the latency
+    // graph where Ardour's would not be.
+    //
+    // Written for every send that has a destination, in the sense the strip
+    // shows. Absent, which is every project written before this, is a send that
+    // delivers, and that is the only reading that leaves those projects
+    // sounding as they did.
+    //
+    // What an older build does with it is the 16 through 19 case again, and the
+    // audible direction is the opposite one this time: the attribute is
+    // dropped, so a send somebody had switched OFF comes back on, at its saved
+    // level, feeding its bus. A reverb that was muted for a chorus returns
+    // across the whole song. That is audible and it is not a preference, so the
+    // bump is what stops the previous release opening the file and sounding
+    // plausible. It is the fifth setting in a row in that position, which is
+    // worth knowing when the notes are written.
+    constexpr int formatVersion = 20;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -744,6 +763,18 @@ void ProjectIO::resetEngine (AudioEngine& engine)
             // from a position of centre is what a new project means.
             ctl.sendPan[(size_t) k].store ((float) SendPan::centre);
             ctl.sendPanOwn[(size_t) k].store (SendPan::Control{}.ownPanner);
+
+            // And the switch, which leaks furthest of the three, because the
+            // state it leaks is silence. A send switched off in one session and
+            // left on a strip with no destination would be inherited switched
+            // off, so the next project's reverb would be wired, at a level, on
+            // the right bus, and delivering nothing, with no control anywhere
+            // near the strip saying why.
+            //
+            // Stored rather than written through setSendEnabled because this
+            // is the engine's own reset and the inversion is the engine's: see
+            // AudioEngine::isSendEnabled for the one place the two senses meet.
+            ctl.sendOff[(size_t) k].store (! SendEnable::defaultEnabled);
         }
         for (auto& b : ctl.bypass)
             b.store (false);
@@ -1111,6 +1142,12 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
                 // delivery.cc:494-497).
                 send->setAttribute ("pan", (double) ctl.sendPan[(size_t) k].load());
                 send->setAttribute ("pan-own", ctl.sendPanOwn[(size_t) k].load() ? 1 : 0);
+
+                // The switch, written in the sense the strip shows rather than
+                // the sense the engine stores, so that a file somebody opens in
+                // a text editor says what the mixer says. The inversion exists
+                // for the value initialiser and has no business in the format.
+                send->setAttribute ("enabled", ctl.sendOff[(size_t) k].load() ? 0 : 1);
             }
 
         for (int k = 0; k < kNumFxSlots; ++k)
@@ -1677,6 +1714,24 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
                 // which this attribute deliberately does not wait for.
                 engine.setSendPan (i, k, (float) send->getDoubleAttribute ("pan", SendPan::centre));
                 engine.setSendPanOwn (i, k, send->getBoolAttribute ("pan-own", SendPan::Control{}.ownPanner));
+
+                // The switch, afterwards and for the same reason as the two
+                // above: it recomputes nothing, and deliberately so, which is
+                // the decision at AudioEngine::setSendEnabled. Absent, which is
+                // every project written before version 20, is a send that
+                // delivers, and that is the only reading under which those
+                // projects sound the same as they always did.
+                //
+                // An attribute present but unreadable lands on OFF rather than
+                // on the default, because getBoolAttribute returns its default
+                // only when the attribute is absent and reads anything it
+                // cannot parse as false. That is left as the safe direction
+                // rather than worked around: of the two readings available for
+                // a switch that means nothing, silence is the one that cannot
+                // damage a mix, which is the discipline SoloGraph::safeSoloMuteGain
+                // states and SendPan::sanitise applies to the position next
+                // door.
+                engine.setSendEnabled (i, k, send->getBoolAttribute ("enabled", SendEnable::defaultEnabled));
             }
 
             for (auto* fx : e->getChildWithTagNameIterator ("FX"))

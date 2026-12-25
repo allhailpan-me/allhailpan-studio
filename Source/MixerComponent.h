@@ -240,6 +240,21 @@ public:
             link->setClickingTogglesState (true);
             link->onClick = [this, k] { toggleSendPanLink (k); };
             addAndMakeVisible (link);
+
+            // WHETHER THIS SEND IS DELIVERING AT ALL, which is the control the
+            // level is not: pulling the level to nothing does the same thing to
+            // the bus and loses the amount on the way. A reverb set up over
+            // several minutes should come back at the amount it was set to.
+            //
+            // A button for the reason the other two in this row are buttons,
+            // and it is the strongest case of the three: a send that is wired,
+            // at a level, pointed at the right bus and delivering nothing is
+            // the one state of a mixer that looks entirely correct.
+            auto* on = sendOn.add (new juce::TextButton());
+            on->setWantsKeyboardFocus (false);
+            on->setClickingTogglesState (true);
+            on->onClick = [this, k] { toggleSendEnabled (k); };
+            addAndMakeVisible (on);
         }
 
         routing.setColour (juce::Label::textColourId, Ahp::muted);
@@ -576,6 +591,36 @@ public:
                 "Where this send sits in the stereo field. Type a figure, or double click for "
                 "centre. Balance or panner, and the law, are the strip's own: a send is a copy "
                 "of the same source, so what that source is cannot differ between them.");
+
+            // The switch. Enabled on the same test as the rest of the row, and
+            // its own state read from the engine rather than from the button,
+            // which is the discipline the link button next to it states: the
+            // button toggles itself on click and this sets it from the engine,
+            // and taking the button's word for it would be two opinions about
+            // one bool.
+            //
+            // The level slider is deliberately LEFT ENABLED while a send is
+            // off, which is the opposite of what the link does to the pan
+            // beside it, and the difference is what each control means. A
+            // linked pan slider is showing somebody else's figure, so it has
+            // nothing to set; a switched off send's level is still its own
+            // level, and setting it up before switching it in is how a send
+            // gets used.
+            const bool sending = engine.isSendEnabled (selected, k);
+
+            sendOn[k]->setEnabled (valid);
+            sendOn[k]->setToggleState (sending, juce::dontSendNotification);
+            sendOn[k]->setButtonText (sending ? "on" : "off");
+
+            sendOn[k]->setTooltip (
+                sending
+                  ? juce::String ("This send is delivering. Switch it off to stop it without "
+                                  "losing the amount, the tap or the position: the level stays "
+                                  "exactly where it is and the send fades out over five "
+                                  "milliseconds rather than cutting.")
+                  : juce::String ("This send is switched off and delivering silence. The amount "
+                                  "beside it is still this send's own and can be set while it is "
+                                  "off. Switching it back on fades it in at that amount."));
         }
 
         sendsTitle.setText (selected == 0 ? "sends   (the master has nowhere to send to)"
@@ -593,6 +638,23 @@ public:
         engine.setSendTap (selected, k,
                            now == SendTap::Tap::preFader ? SendTap::Tap::postFader
                                                          : SendTap::Tap::preFader);
+        refreshSends();
+
+        if (onEdited)
+            onEdited();
+    }
+
+    void toggleSendEnabled (int k)
+    {
+        if (! juce::isPositiveAndBelow (k, kNumSends))
+            return;
+
+        // Read back from the engine rather than taken from the button's own
+        // toggle state, which is the discipline toggleSendPanLink states next
+        // door and for the same reason: the button has already toggled itself
+        // by the time this runs, and refreshSends sets it from the engine, so
+        // taking the button's word for it would be two opinions about one bool.
+        engine.setSendEnabled (selected, k, ! engine.isSendEnabled (selected, k));
         refreshSends();
 
         if (onEdited)
@@ -637,6 +699,10 @@ public:
         // fault that one was.
         sendPanLink[k]->setEnabled (valid);
         sendPan[k]->setEnabled (valid && ! SendPan::followsStrip (engine.getSendPan (selected, k)));
+
+        // And the switch, for the same reason again. A send wired to a bus with
+        // its switch greyed out is the one control somebody reaches for first.
+        sendOn[k]->setEnabled (valid);
 
         if (onEdited)
             onEdited();
@@ -748,7 +814,17 @@ public:
             // of them exact at any width, and two readouts do not fit on one
             // line next to a destination list.
             auto panRow = rack.removeFromTop (22);
-            panRow.removeFromLeft (110);                  // under the amount, clear of the list
+
+            // The switch goes in the blank under the destination list rather
+            // than in the row above, and that is a decision about the one
+            // control in this rack that is already short of room. The top row
+            // is the destination, the amount and the tap, and the comment above
+            // works out that its track is 30 pixels at an ordinary window
+            // width: a fourth control there would take another 46 and leave
+            // nothing draggable at all. This space was empty, so the pan
+            // slider's geometry does not move by a pixel.
+            sendOn[k]->setBounds (panRow.removeFromLeft (44).reduced (0, 2));
+            panRow.removeFromLeft (66);                   // under the amount, clear of the list
             sendPanLink[k]->setBounds (panRow.removeFromRight (40).reduced (0, 2));
             panRow.removeFromRight (6);
             sendPan[k]->setBounds (panRow);
@@ -3576,6 +3652,7 @@ private:
     juce::OwnedArray<juce::TextButton> sendTap;
     juce::OwnedArray<PanSlider>        sendPan;
     juce::OwnedArray<juce::TextButton> sendPanLink;
+    juce::OwnedArray<juce::TextButton> sendOn;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixerComponent)
 };

@@ -22,6 +22,7 @@
 #include "SoloGraph.h"
 #include "SendPan.h"
 #include "SendTap.h"
+#include "SendEnable.h"
 #include "StripInput.h"
 #include "SlotMix.h"
 #include "StereoWidth.h"
@@ -426,7 +427,32 @@ public:
         // static_assert below is what keeps it from drifting.
         std::array<std::atomic<float>, kNumSends> sendPan {};
         std::array<std::atomic<bool>,  kNumSends> sendPanOwn {};
+
+        // Whether each send is delivering at all. SendEnable.h has what the
+        // references call this, why it is a gain of zero rather than a route
+        // removal, why it beats solo, and why it folds into the one ramped
+        // target rather than becoming a second ramp multiplied by it.
+        //
+        // STORED AS "SWITCHED OFF" RATHER THAN AS THE SWITCH THE STRIP SHOWS,
+        // which is the third place in this struct to do that and for the same
+        // reason the other two give: a value initialised bool is false, and
+        // false has to mean what an older project, a fresh insert and a
+        // cleared mixer all mean, which is a send that delivers. Stored the
+        // other way round, that same zero would open every project ever saved
+        // with both sends of every insert switched off, which is a reverb that
+        // has silently gone.
+        //
+        // It also survives kNumSends being raised, which is the next job on
+        // this mixer: a brace initialised list of two would leave sends 2
+        // upward switched off, and nothing would say so.
+        std::array<std::atomic<bool>, kNumSends> sendOff {};
     };
+
+    static_assert (SendEnable::defaultEnabled,
+                   "sendOff stores the inverse of the switch so that a value initialised false "
+                   "is a send that delivers, which is what an older project, a fresh insert "
+                   "and a cleared mixer all have to come out as. If the default ever became "
+                   "off, this storage would be the wrong way round rather than misnamed");
 
     static_assert (SendPan::Control{}.ownPanner == false
                      && SendPan::Control{}.position == SendPan::centre,
@@ -802,6 +828,38 @@ public:
         latency and a send's own figure depends only on its delay lines. */
     void setSendPan (int insert, int sendIndex, float position) noexcept;
     void setSendPanOwn (int insert, int sendIndex, bool ownPanner) noexcept;
+
+    /** Whether a send delivers, without disturbing what it would deliver.
+
+        **This does not recompute the compensation graph, and that is a
+        decision rather than an omission.** Ardour goes the other way: an
+        inactive send reports no latency (`send.cc:151-161`), an inactive
+        processor is left out of the route's latency sum (`route.cc:4849-4852`,
+        with Ardour's own `// XXX` sitting on that line), and the toggle is
+        wired straight to `Session::queue_latency_recompute`
+        (`route.cc:3612`). What that moves is not the destination, which hands
+        each feeding send its own alignment and so does not care whether a feed
+        is on (`internal_return.cc:72-80`), but the sending route's own dry
+        path, by the thru delay the send was holding.
+
+        The switch here is a gain, so making it a topology change as well buys
+        nothing audible and costs a realignment of this insert's dry path on
+        every click of the button. So the switch is deliberately kept away from
+        the one thing `LatencyGraph` reads, which is `sendTo`, and
+        `updateLatency` is not called. See SendEnable.h. */
+    void setSendEnabled (int insert, int sendIndex, bool enabled) noexcept;
+
+    bool isSendEnabled (int insert, int sendIndex) const noexcept
+    {
+        if (! juce::isPositiveAndBelow (insert, kNumInserts)
+            || ! juce::isPositiveAndBelow (sendIndex, kNumSends))
+            return SendEnable::defaultEnabled;
+
+        // The one place the stored sense is turned back into the control's,
+        // which is why the storage can be the way round the value initialiser
+        // needs without anything above this line having to know.
+        return ! controls[(size_t) insert].sendOff[(size_t) sendIndex].load();
+    }
 
     SendPan::Control getSendPan (int insert, int sendIndex) const noexcept
     {

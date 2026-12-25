@@ -964,6 +964,20 @@ void AudioEngine::setSendPanOwn (int insertIndex, int sendIndex, bool ownPanner)
     controls[(size_t) insertIndex].sendPanOwn[(size_t) sendIndex].store (ownPanner);
 }
 
+void AudioEngine::setSendEnabled (int insertIndex, int sendIndex, bool enabled) noexcept
+{
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts)
+        || ! juce::isPositiveAndBelow (sendIndex, kNumSends))
+        return;
+
+    // No updateLatency, and the reason is at the declaration rather than here
+    // because it is a decision taken against the one reference that can be
+    // read on it. Nothing else is touched either: the level, the destination,
+    // the tap and the position are what the switch exists to leave alone, and
+    // the fade is the ramp routeSends already runs on a target that has moved.
+    controls[(size_t) insertIndex].sendOff[(size_t) sendIndex].store (! enabled);
+}
+
 void AudioEngine::setMuteAffectsPreFaderSends (bool shouldAffect)
 {
     muteAffectsPreFaderSends.store (shouldAffect);
@@ -1131,13 +1145,20 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
             slot.sendFadePanR[(size_t) sendIndex] = 1.0;
             slot.sendFadeFrom[(size_t) sendIndex] = tap;
 
-            // Through SendTap::levelTarget rather than off the level, so that a
-            // render of a muted strip with a pre fader send starts at the level
-            // that strip is actually sending at instead of ramping down to it
-            // from the raw knob position.
+            // Through SendEnable::levelTarget rather than off the level, so
+            // that a render of a muted strip with a pre fader send starts at
+            // the level that strip is actually sending at instead of ramping
+            // down to it from the raw knob position.
+            // Through SendEnable::levelTarget, which is the one composition
+            // point: a switch honoured in routeSends and not here would be
+            // exactly the playback against export divergence CLAUDE.md puts
+            // first. A bounce would open with a switched off send at full
+            // level and ramp it down across the front of the file, which is
+            // not what was heard and does not sound like anything wrong.
             slot.sendRamp[(size_t) sendIndex].latch (
-                valid ? SendTap::levelTarget (tap, (double) ctl.sendLevel[(size_t) sendIndex].load(),
-                                              (double) preFaderSendGain[(size_t) i].load())
+                valid ? SendEnable::levelTarget (! ctl.sendOff[(size_t) sendIndex].load(),
+                                                 tap, (double) ctl.sendLevel[(size_t) sendIndex].load(),
+                                                 (double) preFaderSendGain[(size_t) i].load())
                       : 0.0);
 
             // And the send's pan, for the reason this whole function exists: a
@@ -1146,7 +1167,7 @@ void AudioEngine::latchGainRamps (PanLaw::Law law)
             // send's across the front of the file.
             //
             // Through SendPan::target rather than off the position, for the
-            // same reason the level above goes through SendTap::levelTarget: a
+            // same reason the level above goes through SendEnable::levelTarget: a
             // send that follows the strip has a position of its own that it is
             // not using, and latching to that would put every linked send at
             // centre for the length of the render.
@@ -4263,6 +4284,16 @@ void AudioEngine::processInsert (int index, int numSamples, PanLaw::Law law)
             // same comparison. The level is deliberately NOT part of it: a send
             // at nothing still has a ramp that has to reach nothing, and
             // routeSends keeps feeding it until it does.
+            //
+            // And the switch sits exactly where the level sits, for the same
+            // reason: a send that has just been switched off is fading, out of
+            // this copy, for the next five milliseconds and then draining
+            // through its alignment line after that. Declining the copy the
+            // moment the switch went off would replace the fade with a cut,
+            // because routeSends latches the ramp to nothing when the buffer
+            // it needs is not there. That is the one way to make this feature
+            // click, and it would click at the far end of the compensation
+            // rather than at the button.
             const int sendTo = ctl.sendTo[(size_t) s].load();
 
             wantsPrePan = wantsPrePan
@@ -5561,8 +5592,21 @@ void AudioEngine::routeSends (int index, int numSamples)
         // at its square. A pre fader send is copied from a buffer nothing has
         // been applied to, so whatever cut it is supposed to carry has to be
         // folded in, and whether that is a cut at all is the one setting.
-        const double target = SendTap::levelTarget (tap, (double) level,
-                                                    (double) preFaderSendGain[(size_t) index].load());
+        // The switch is folded into this one figure rather than applied to it
+        // afterwards, which is the whole of SendEnable.h: two ramps multiplied
+        // are not either trajectory, and the measurement of what that comes to
+        // is in Tests/SendEnableTest.cpp.
+        //
+        // Read from the atomic here rather than latched in processInsert, which
+        // the tap beside it is, and the difference is which decision it
+        // reaches. A tap decides which buffer a send is copied out of, so the
+        // two functions have to agree about it inside one block. The switch
+        // decides only where this send's gain is heading, and nothing before
+        // this line asks.
+        const bool enabled = ! ctl.sendOff[(size_t) s].load();
+
+        const double target = SendEnable::levelTarget (enabled, tap, (double) level,
+                                                       (double) preFaderSendGain[(size_t) index].load());
 
         if (! destinationChanged && tap != activeTap)
         {
