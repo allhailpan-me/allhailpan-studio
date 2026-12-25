@@ -332,18 +332,33 @@ void theShapesStartWhereTheyShould()
 
         double atTheJoin = 0.0, inTheMiddle = 0.0;
 
+        // Over a window either side of where the turn is expected rather than
+        // at one assumed sample. A rate of 20 Hz on a 48 kHz device is a step
+        // of a 2400th, which is not exactly representable, so the cycle does
+        // not turn on sample 2400 and reading only that sample compares two
+        // samples inside the same cycle. A raised cosine is flat at both ends,
+        // so a sample to the side of the join is flat too and the real code
+        // passed: so did a version with the interpolation running backwards,
+        // which jumps by up to the whole range at every join. It measured
+        // 1.2329 and this check read 8.3e-07 and passed it.
+        const int window = 3;
+
         for (int c = 2; c < 7; ++c)
         {
             const std::size_t start = (std::size_t) (c * cycle);
 
-            // The step across the moment a new value is drawn.
-            atTheJoin = std::max (atTheJoin,
-                                  std::fabs (rendered[start] - rendered[start - 1]));
+            for (int d = -window; d <= window; ++d)
+            {
+                const std::size_t at = start + (std::size_t) d;
 
-            const std::size_t middle = start + (std::size_t) (cycle / 2);
+                atTheJoin = std::max (atTheJoin,
+                                      std::fabs (rendered[at] - rendered[at - 1]));
 
-            inTheMiddle = std::max (inTheMiddle,
-                                    std::fabs (rendered[middle] - rendered[middle - 1]));
+                const std::size_t middle = at + (std::size_t) (cycle / 2);
+
+                inTheMiddle = std::max (inTheMiddle,
+                                        std::fabs (rendered[middle] - rendered[middle - 1]));
+            }
         }
 
         std::printf ("    smooth random steps %.2e at a join and %.2e in the middle\n",
@@ -697,6 +712,739 @@ void theRandomSequencesDiffer()
         fail ("the random shape only covers " + show (lowest) + " to " + show (highest));
 }
 
+//==============================================================================
+/** The additive reference: the same waveform with every harmonic under
+    Nyquist and nothing at all above it.
+
+    Written from each waveform's Fourier series rather than from a second
+    reading of the header, which is the whole point: a check that recomputes
+    the implementation proves only that it can be copied.
+
+        saw up     -(2/pi) sum sin(2 pi k t) / k
+        triangle   -(8/pi^2) sum over odd k of cos(2 pi k t) / k^2
+        pulse w    (2w - 1) + sum (2/(pi k)) [ sin(2 pi k w) cos(2 pi k t)
+                                             + (1 - cos(2 pi k w)) sin(2 pi k t) ]
+
+    A square is the pulse at a half, where the cosine terms vanish and the
+    odd sine terms are left at 4/(pi k), and a falling sawtooth is a rising
+    one negated.
+*/
+double bandLimitedAt (Shape shape, double t, double hz, double width)
+{
+    if (shape == Shape::sine)
+        return std::sin (2.0 * pi * t);
+
+    double sum = 0.0;
+
+    if (shape == Shape::pulse || shape == Shape::square)
+        sum = 2.0 * (shape == Shape::square ? 0.5 : width) - 1.0;
+
+    const double duty = shape == Shape::square ? 0.5 : width;
+
+    for (int k = 1; (double) k * hz < rate * 0.5; ++k)
+    {
+        const double angle = 2.0 * pi * (double) k * t;
+
+        switch (shape)
+        {
+            case Shape::sawUp:
+                sum += -(2.0 / (pi * (double) k)) * std::sin (angle);
+                break;
+
+            case Shape::sawDown:
+                sum += (2.0 / (pi * (double) k)) * std::sin (angle);
+                break;
+
+            case Shape::triangle:
+                if (k % 2 == 1)
+                    sum += -(8.0 / (pi * pi)) * std::cos (angle)
+                             / ((double) k * (double) k);
+                break;
+
+            case Shape::square:
+            case Shape::pulse:
+                sum += (2.0 / (pi * (double) k))
+                         * (std::sin (2.0 * pi * (double) k * duty) * std::cos (angle)
+                            + (1.0 - std::cos (2.0 * pi * (double) k * duty))
+                                * std::sin (angle));
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    return sum;
+}
+
+/** How far a rendered waveform is from the additive reference, as a level in
+    decibels against the reference's own level.
+
+    The best fitting scale is divided out first. CLAUDE.md is explicit about
+    why: the two are normalised differently, and a tenth of a percent of level
+    difference reads as -60 dB and swamps whatever the check is for.
+*/
+double accuracyDb (const std::vector<double>& v, Shape shape, double hz,
+                   double width = 0.5)
+{
+    std::vector<double> reference (v.size());
+
+    for (std::size_t i = 0; i < v.size(); ++i)
+        reference[i] = bandLimitedAt (shape, (double) i * hz / rate, hz, width);
+
+    double dot = 0.0, norm = 0.0;
+
+    for (std::size_t i = 0; i < v.size(); ++i)
+    {
+        dot += v[i] * reference[i];
+        norm += reference[i] * reference[i];
+    }
+
+    const double scale = dot / norm;
+
+    double error = 0.0, signal = 0.0;
+
+    for (std::size_t i = 0; i < v.size(); ++i)
+    {
+        const double d = v[i] - scale * reference[i];
+
+        error += d * d;
+        signal += scale * reference[i] * scale * reference[i];
+    }
+
+    return 20.0 * std::log10 (std::sqrt (error / signal));
+}
+
+/** The same waveform read straight off a phase accumulator, with no
+    correction at all. Here so that every accuracy threshold below can be
+    pointed at something known to be bad and required to notice it. */
+std::vector<double> naiveRender (Shape shape, double hz, int samples,
+                                 double width = 0.5)
+{
+    std::vector<double> out;
+    out.reserve ((std::size_t) samples);
+
+    const double increment = hz / rate;
+    double phase = 0.0;
+
+    for (int i = 0; i < samples; ++i)
+    {
+        const double duty = shape == Shape::square ? 0.5 : width;
+
+        out.push_back (shape == Shape::sawUp   ? 2.0 * phase - 1.0
+                     : shape == Shape::sawDown ? -(2.0 * phase - 1.0)
+                                               : (phase < duty ? 1.0 : -1.0));
+
+        phase += increment;
+
+        if (phase >= 1.0)
+            phase -= std::floor (phase);
+    }
+
+    return out;
+}
+
+//==============================================================================
+/** The correction is the polynomial it says it is, and not merely something
+    that quietens the aliases.
+
+    This is the check the suite did not have, and the reason it needs one is
+    worth keeping. Replacing the residual's parabola with a straight line of
+    the same two endpoints is a different and worse correction, and it
+    measures BETTER on stray partials alone: -38.6 dB against the parabola's
+    -32.6 dB on a sawtooth at 2371.3 Hz. Read that way it looks like an
+    improvement. Measured against additive synthesis, which sees error
+    wherever it lands rather than only where it is not a harmonic, the
+    parabola is about three decibels nearer the band limited waveform at
+    every rate. CLAUDE.md records the same lesson from the wavetable: not
+    aliasing and being accurate are different claims.
+
+    The other half of why it was invisible. A rate that divides the sample
+    rate exactly, which is what the harmonic check uses so that every
+    harmonic lands on a bin of its own, puts the phase exactly on zero and
+    exactly on one minus the step at every single cycle. Those are the two
+    points where every residual with the right endpoints agrees, so at 10 Hz
+    on a 48 kHz rate the parabola and the straight line are bit identical.
+    Every rate here is deliberately off that grid.
+*/
+void theCorrectionIsTheShapeItClaims()
+{
+    std::printf ("the correction against additive synthesis\n");
+
+    const int samples = 16384;
+
+    struct Case { Shape shape; double hz, width, worst; };
+
+    // Thresholds sit about one and a half decibels under the measurement and
+    // the same distance above what a straight line residual gives, so there
+    // is room for a different library's sine without room for a wrong
+    // correction.
+    const Case cases[]
+    {
+        { Shape::sawUp,    600.7,  0.5,  -24.3 },    // measures -25.71
+        { Shape::sawUp,   2371.3,  0.5,  -18.2 },    // measures -19.68
+        { Shape::sawDown,  600.7,  0.5,  -24.3 },    // measures -25.71
+        { Shape::sawDown, 2371.3,  0.5,  -18.2 },    // measures -19.68
+        { Shape::square,   600.7,  0.5,  -26.0 },    // measures -27.41
+        { Shape::square,  2371.3,  0.5,  -20.2 },    // measures -21.69
+        { Shape::pulse,    600.7, 0.25,  -26.0 },    // measures -27.41
+        { Shape::pulse,   2371.3, 0.25,  -19.6 }     // measures -21.08
+    };
+
+    for (const auto& one : cases)
+    {
+        const auto rendered = run (one.shape, one.hz, samples, one.width);
+
+        const double got = accuracyDb (rendered, one.shape, one.hz, one.width);
+        const double uncorrected = accuracyDb (naiveRender (one.shape, one.hz,
+                                                            samples, one.width),
+                                               one.shape, one.hz, one.width);
+
+        std::printf ("    %-8s %7.1f Hz width %.2f  corrected %8.4f dB,"
+                     " uncorrected %8.4f dB\n",
+                     nameOf (one.shape), one.hz, one.width, got, uncorrected);
+
+        if (! (got < one.worst))
+            fail (std::string (nameOf (one.shape)) + " at " + show (one.hz)
+                  + " Hz is " + show (got) + " dB from the band limited waveform,"
+                    " where the correction it claims measures better than "
+                  + show (one.worst));
+
+        // And the measurement has to be able to fail, or none of the passes
+        // above mean anything: the same waveform with no correction on it
+        // must not clear the same bar.
+        if (! (uncorrected > one.worst))
+            fail (std::string (nameOf (one.shape)) + " at " + show (one.hz)
+                  + " Hz: the uncorrected waveform also passes at "
+                  + show (uncorrected) + " dB, so the threshold proves nothing");
+    }
+}
+
+/** The two shapes with no discontinuity carry no correction, which the header
+    says in as many words and nothing checked.
+
+    A correction applied where there is no step to correct is not a small
+    error. A blep on the sine takes it from exact to 14 dB from a sine, which
+    on a vibrato is the difference between a pitch that moves smoothly and one
+    that twitches once a cycle. It survived every other check in this file
+    because the harmonic check runs at 10 Hz, where one corrected sample in
+    4800 is below its tolerance, and the stray partial check only ever ran a
+    sawtooth and a square.
+*/
+void theSmoothShapesCarryNoCorrection()
+{
+    std::printf ("no correction where there is no step\n");
+
+    const int samples = 16384;
+
+    // A sine is returned straight from std::sin of the same phase, so against
+    // a sine of that phase it is exact to the accumulator's own rounding.
+    for (double hz : { 600.7, 2371.3, 5003.1 })
+    {
+        const double got = accuracyDb (run (Shape::sine, hz, samples), Shape::sine, hz);
+
+        std::printf ("    sine     %7.1f Hz  %9.2f dB from a sine\n", hz, got);
+
+        if (! (got < -100.0))
+            fail ("the sine is " + show (got) + " dB from a sine at " + show (hz)
+                  + " Hz, which means something has been applied to it");
+    }
+
+    // A triangle is read naively on purpose. Its corners break the slope and
+    // not the value, so what they throw falls away as one over the harmonic
+    // squared, and the header's claim that this is far below what a step
+    // throws is this number: a sawtooth with no correction at 2371.3 Hz is
+    // 12.11 dB from band limited, and the naive triangle is 37.93.
+    struct Case { double hz, worst; };
+
+    for (const auto& one : { Case { 100.0, -70.0 }, Case { 2371.3, -34.0 } })
+    {
+        const double got = accuracyDb (run (Shape::triangle, one.hz, samples),
+                                       Shape::triangle, one.hz);
+
+        std::printf ("    triangle %7.1f Hz  %9.2f dB from a band limited triangle\n",
+                     one.hz, got);
+
+        if (! (got < one.worst))
+            fail ("the triangle at " + show (one.hz) + " Hz is " + show (got)
+                  + " dB from band limited, where reading it naively measures"
+                    " better than " + show (one.worst));
+    }
+}
+
+/** Every shape travels the whole way and sits where its name says.
+
+    The bounded check asks only that nothing goes too far, which a modulator
+    at half depth passes comfortably. Halving the triangle's amplitude leaves
+    it running from minus one to zero: half the movement, and sitting half a
+    unit low, which on a pitch destination is a vibrato half as wide on a note
+    that is also flat. Nothing in the suite looked at either number.
+*/
+void everyShapeTravelsAndSitsWhereItShould()
+{
+    std::printf ("depth and centre\n");
+
+    // A rate that divides the sample rate exactly, so a whole number of
+    // cycles is averaged and the centre is the waveform's own and not a
+    // fraction of a cycle left over.
+    const double hz = 10.0;
+    const int samples = 4800 * 20;
+
+    struct Case { Shape shape; double width, centre; };
+
+    const Case cases[]
+    {
+        { Shape::sine,     0.5,   0.0 },
+        { Shape::triangle, 0.5,   0.0 },
+        { Shape::sawUp,    0.5,   0.0 },
+        { Shape::sawDown,  0.5,   0.0 },
+        { Shape::square,   0.5,   0.0 },
+        { Shape::pulse,   0.25, -0.5 },    // a pulse sits at twice its width less one
+        { Shape::pulse,   0.75,  0.5 }
+    };
+
+    for (const auto& one : cases)
+    {
+        const auto rendered = run (one.shape, hz, samples, one.width);
+
+        double low = 2.0, high = -2.0, mean = 0.0;
+
+        for (double v : rendered)
+        {
+            low = std::min (low, v);
+            high = std::max (high, v);
+            mean += v;
+        }
+
+        mean /= (double) rendered.size();
+
+        std::printf ("    %-8s width %.2f  travels %+.4f to %+.4f, centred %+.6f\n",
+                     nameOf (one.shape), one.width, low, high, mean);
+
+        // A corrected edge passes through the middle of its jump, so the
+        // sample at either extreme of a sawtooth is one step short of the
+        // end. At these rates that is four parts in ten thousand.
+        if (! (low < -0.999 && high > 0.999))
+            fail (std::string (nameOf (one.shape)) + " only travels " + show (low)
+                  + " to " + show (high) + ", where a shape of this name reaches"
+                    " both ends");
+
+        if (std::fabs (mean - one.centre) > 0.002)
+            fail (std::string (nameOf (one.shape)) + " at width " + show (one.width)
+                  + " is centred on " + show (mean) + " where its own definition"
+                    " puts it at " + show (one.centre));
+    }
+
+    // The random shapes cannot be asked to reach an end on any one cycle, but
+    // they are bipolar and centred over enough of them.
+    for (auto shape : { Shape::sampleAndHold, Shape::smoothRandom })
+    {
+        const auto rendered = run (shape, 400.0, (int) (rate * 4.0));
+
+        double low = 2.0, high = -2.0, mean = 0.0;
+
+        for (double v : rendered)
+        {
+            low = std::min (low, v);
+            high = std::max (high, v);
+            mean += v;
+        }
+
+        mean /= (double) rendered.size();
+
+        std::printf ("    %-16s travels %+.4f to %+.4f, centred %+.4f\n",
+                     nameOf (shape), low, high, mean);
+
+        if (! (low < -0.95 && high > 0.95))
+            fail (std::string (nameOf (shape)) + " only travels " + show (low)
+                  + " to " + show (high));
+
+        if (std::fabs (mean) > 0.05)
+            fail (std::string (nameOf (shape)) + " is centred on " + show (mean));
+    }
+}
+
+/** A square is a square wherever the width dial happens to be sitting.
+
+    The width belongs to the pulse. They are two entries in the shape menu and
+    the square is written as the pulse at a half for exactly one reason: so
+    that a patch which has set a width, or is modulating one, cannot turn the
+    square into something else. Pointing the square at the dial instead makes
+    a square at a width of 0.2 a fifth duty pulse sitting at minus 0.6, which
+    is most of a modulator's depth gone and nothing in the menu to say why.
+    Every existing check ran the square at the default width, where the two
+    agree exactly.
+*/
+void aSquareIsSquareWhateverTheWidthSays()
+{
+    std::printf ("the square against the width dial\n");
+
+    const double hz = 10.0;
+    const int samples = 4800 * 20;
+
+    for (double width : { 0.5, 0.2, 0.9, 0.02, 0.98 })
+    {
+        const auto rendered = run (Shape::square, hz, samples, width);
+
+        double above = 0.0, mean = 0.0;
+
+        for (double v : rendered)
+        {
+            if (v > 0.0)
+                above += 1.0;
+
+            mean += v;
+        }
+
+        above /= (double) rendered.size();
+        mean /= (double) rendered.size();
+
+        std::printf ("    width %.2f  high for %.4f of the cycle, centred %+.6f\n",
+                     width, above, mean);
+
+        if (std::fabs (above - 0.5) > 0.01)
+            fail ("a square with the width dial at " + show (width)
+                  + " is high for " + show (above) + " of its cycle");
+
+        if (std::fabs (mean) > 0.002)
+            fail ("a square with the width dial at " + show (width)
+                  + " is centred on " + show (mean));
+    }
+}
+
+/** The smooth random has no jump anywhere in it, not merely none at the
+    sample the test happens to look at.
+
+    This replaces a check that was reading one sample to the side of the join.
+    A rate of 20 Hz on a 48 kHz device is a step of a 2400th, which is not
+    exactly representable, so the cycle does not turn on sample 2400 and the
+    old check compared two samples inside the same cycle. Being flat at both
+    ends is what a raised cosine is for, so a sample either side of the join
+    is flat too and the real code passed.
+
+    So did a version with the interpolation running backwards, from this value
+    to the last one instead of from the last to this. That leaves a jump of up
+    to the whole range at every cycle: it measured 1.2329 where the steepest
+    legitimate step at that rate is 0.0013, and the old check read 8.3e-07 and
+    passed it. Looking for the largest step anywhere finds it wherever the
+    turn actually lands.
+*/
+void theSmoothRandomNeverJumps()
+{
+    std::printf ("the smooth random, end to end\n");
+
+    const double hz = 20.0;
+    const int cycle = (int) (rate / hz);
+    const auto rendered = run (Shape::smoothRandom, hz, cycle * 8);
+
+    double worstStep = 0.0;
+    std::size_t worstAt = 0;
+
+    for (std::size_t i = 1; i < rendered.size(); ++i)
+    {
+        const double step = std::fabs (rendered[i] - rendered[i - 1]);
+
+        if (step > worstStep)
+        {
+            worstStep = step;
+            worstAt = i;
+        }
+    }
+
+    // What a raised cosine between two values a whole range apart can step by
+    // in one sample of a 2400 sample cycle: pi over the cycle, times half the
+    // range, which is 0.0026 at the very most and 0.0013 for a typical pair.
+    const double steepestPossible = pi / (double) cycle;
+
+    std::printf ("    largest step anywhere is %.4e at sample %d, and a raised"
+                 " cosine cannot exceed %.4e\n",
+                 worstStep, (int) worstAt, steepestPossible);
+
+    if (! (worstStep < steepestPossible))
+        fail ("the smooth random steps " + show (worstStep) + " somewhere, which"
+              " is more than a raised cosine across a whole cycle can");
+
+    // And it does move, or being free of jumps would be free of everything.
+    double travelled = 0.0;
+
+    for (std::size_t i = 1; i < rendered.size(); ++i)
+        travelled += std::fabs (rendered[i] - rendered[i - 1]);
+
+    std::printf ("    and travels %s over eight cycles\n", show (travelled).c_str());
+
+    if (! (travelled > 2.0))
+        fail ("the smooth random barely moves: " + show (travelled)
+              + " over eight cycles");
+}
+
+/** A note restarts the fade whether or not it restarts the phase.
+
+    The header says so in a comment and means it: a free running LFO is about
+    where the movement sits in time, not about whether a new note should hear
+    it arrive. Nothing checked the second note of a phrase. Moving the one
+    line that does it inside the retrigger branch, which is where somebody
+    tidying would put it, leaves every free running patch with a vibrato that
+    is there from the attack of every note after the first, which is the exact
+    thing the fade exists to prevent.
+*/
+void theFadeRestartsOnEveryNote()
+{
+    std::printf ("the fade on the second note\n");
+
+    for (bool shouldRetrigger : { true, false })
+    {
+        Synth::Lfo lfo;
+        lfo.setSampleRate (rate);
+        lfo.setShape (Shape::sine);
+        lfo.setRateHz (8.0);
+        lfo.setRetrigger (shouldRetrigger);
+        lfo.setFadeSeconds (1.0);
+        lfo.reset();
+        lfo.noteOn();
+
+        // Let the first note arrive in full.
+        double settled = 0.0;
+
+        for (int i = 0; i < (int) (rate * 2.0); ++i)
+        {
+            const double v = std::fabs (lfo.nextSample());
+
+            if (i > (int) (rate * 1.5))
+                settled = std::max (settled, v);
+        }
+
+        // Then play another one and look at the same quarter second the first
+        // note was held back over.
+        lfo.noteOn();
+
+        double early = 0.0;
+
+        for (int i = 0; i < (int) (rate * 0.25); ++i)
+            early = std::max (early, std::fabs (lfo.nextSample()));
+
+        std::printf ("    %-15s first note settles at %s, second note's first"
+                     " quarter second %s\n",
+                     shouldRetrigger ? "retriggering" : "free running",
+                     show (settled).c_str(), show (early).c_str());
+
+        if (! (settled > 0.98))
+            fail (std::string (shouldRetrigger ? "a retriggering" : "a free running")
+                  + " LFO never arrived on its first note: " + show (settled));
+
+        if (! (early < 0.4))
+            fail (std::string (shouldRetrigger ? "a retriggering" : "a free running")
+                  + " LFO did not refade on a second note: it reached "
+                  + show (early) + " in the first quarter second of it");
+    }
+}
+
+/** A reset lands on the phase offset on its own, with no note to do it.
+
+    `noteOn` also sets the phase, and it is the default, so a test that calls
+    reset and then noteOn cannot see whether reset did anything at all. With
+    the retrigger off, which is an ordinary setting and the one a patch uses
+    when the movement belongs to the sound rather than to the note, reset is
+    the only thing that ever puts the phase where the panel says.
+*/
+void aResetLandsOnThePhaseOffset()
+{
+    std::printf ("reset against the phase offset\n");
+
+    for (double offset : { 0.0, 0.25, 0.5, 0.75 })
+    {
+        Synth::Lfo lfo;
+        lfo.setSampleRate (rate);
+        lfo.setShape (Shape::sawUp);
+        lfo.setRateHz (3.0);
+        lfo.setRetrigger (false);
+        lfo.setPhaseOffset (offset);
+        lfo.reset();
+
+        const double first = lfo.nextSample();
+
+        // A rising sawtooth reads twice its phase less one, except at the
+        // wrap itself where the correction puts the edge through the middle.
+        const double want = offset < 1.0e-9 ? 0.0 : 2.0 * offset - 1.0;
+
+        std::printf ("    offset %.2f with no retrigger starts at %s,"
+                     " and the ramp there is %s\n",
+                     offset, show (first).c_str(), show (want).c_str());
+
+        if (std::fabs (first - want) > 0.01)
+            fail ("a reset to an offset of " + show (offset) + " started at "
+                  + show (first) + " rather than " + show (want));
+    }
+
+    // And the first cycle after a reset does not lurch: the two random values
+    // are left equal on purpose, so a smooth random holds still until it has
+    // drawn somewhere to go.
+    Synth::Lfo random;
+    random.setSampleRate (rate);
+    random.setShape (Shape::smoothRandom);
+    random.setRateHz (20.0);
+    random.setSeed (7);
+    random.reset();
+
+    double moved = 0.0;
+    const double firstValue = random.nextSample();
+
+    for (int i = 1; i < (int) (rate / 20.0) - 1; ++i)
+        moved = std::max (moved, std::fabs (random.nextSample() - firstValue));
+
+    std::printf ("    and a smooth random moves %.2e in the cycle after a reset\n",
+                 moved);
+
+    if (! (moved < 1.0e-9))
+        fail ("a smooth random lurched " + show (moved) + " in the first cycle"
+              " after a reset, where it has nowhere to go yet");
+}
+
+/** The random draws come off the top of the generator and not the bottom.
+
+    The shift by 33 in `nextRandom` is the whole of this, and it is the kind
+    of line somebody simplifies away. The bottom bits of a linear
+    congruential generator have periods of two, four, eight and so on, so
+    taking the low 23 bits instead gives a sequence whose lowest bit
+    alternates on every single draw, with a period of two. It still covers the
+    range, still passes a test of two seeds disagreeing, and still looks like
+    noise on a plot. Nothing audible rides on bit 23 of a modulator, so this
+    is pinned for what it protects rather than for what it sounds like: the
+    shift is the reason the draws are random at all, and an unchecked line is
+    how it goes.
+*/
+void theRandomComesOffTheTopOfTheGenerator()
+{
+    std::printf ("the generator's high bits\n");
+
+    Synth::Lfo lfo;
+    lfo.setSampleRate (rate);
+    lfo.setShape (Shape::sampleAndHold);
+    lfo.setRateHz (4800.0);              // a new draw every ten samples
+    lfo.setSeed (11);
+    lfo.reset();
+
+    std::vector<double> draws;
+
+    for (int i = 0; i < 240000; ++i)
+    {
+        const double v = lfo.nextSample();
+
+        if (i % 10 == 5)                 // once per cycle, clear of the turn
+            draws.push_back (v);
+    }
+
+    int flipped = 0;
+
+    for (std::size_t i = 1; i < draws.size(); ++i)
+    {
+        const auto quantise = [] (double v)
+        {
+            return (long long) std::llround ((v + 1.0) * 0.5 * (double) 0x7fffff);
+        };
+
+        if (((quantise (draws[i]) ^ quantise (draws[i - 1])) & 1) != 0)
+            ++flipped;
+    }
+
+    const double rateOfFlipping = (double) flipped / (double) (draws.size() - 1);
+
+    std::printf ("    the lowest bit of a draw changes on %.1f%% of steps,"
+                 " over %d draws\n", rateOfFlipping * 100.0, (int) draws.size());
+
+    // A sequence of independent draws flips its lowest bit about half the
+    // time. The low bits of this generator flip on every step without
+    // exception, so anything near one is the bottom of the generator.
+    if (! (rateOfFlipping > 0.4 && rateOfFlipping < 0.6))
+        fail ("the lowest bit of a draw changes on " + show (rateOfFlipping * 100.0)
+              + " per cent of steps, which is a short period pattern rather than"
+                " a random one");
+}
+
+/** An LFO asked for more than the device can carry still moves.
+
+    Two guards stand between the rate dial and a phase step that is not a
+    waveform: `setRateHz` holds the rate under 0.45 of the sample rate, and
+    `recalculate` holds the step itself under 0.45. Either one alone makes the
+    other unreachable from the dial, so neither can be caught by breaking it
+    on its own, and both were therefore untested. They are not the same guard.
+
+    The second one is load bearing on the path `Synth/Voice.h` actually uses.
+    The rate is a modulation destination, so it is pushed in per sample while
+    a note runs, and `setSampleRate` arrives later, when the host changes the
+    device rate. A patch modulating the rate up at 192 kHz and then opened at
+    8 kHz asks for a step of 10.8, and nothing re-clamps the rate: with the
+    step clamp lifted the LFO stopped being a modulator and became a positive
+    only signal reaching 1.3684, where the real one stays a bipolar 0.3.
+*/
+void aRatePastWhatTheDeviceCanCarryStillMoves()
+{
+    std::printf ("a rate past what the device can carry\n");
+
+    for (double hz : { rate * 0.5, rate, rate * 20.0 })
+    {
+        for (auto shape : { Shape::sawUp, Shape::square, Shape::sine })
+        {
+            const auto rendered = run (shape, hz, 20000);
+
+            double low = 2.0, high = -2.0;
+
+            for (double v : rendered)
+            {
+                low = std::min (low, v);
+                high = std::max (high, v);
+            }
+
+            if (! (high - low > 0.2))
+                fail (std::string (nameOf (shape)) + " asked for " + show (hz)
+                      + " Hz stopped moving: it covers " + show (low) + " to "
+                      + show (high));
+
+            if (! (low < 0.0 && high > 0.0))
+                fail (std::string (nameOf (shape)) + " asked for " + show (hz)
+                      + " Hz stopped being bipolar: " + show (low) + " to "
+                      + show (high));
+        }
+    }
+
+    std::printf ("    still bipolar and still moving at and past Nyquist\n");
+
+    // And the order the voice uses: the rate pushed in at one device rate,
+    // then the device rate dropped under it.
+    Synth::Lfo lfo;
+    lfo.setSampleRate (192000.0);
+    lfo.setShape (Shape::sawUp);
+    lfo.setRateHz (100.0 * 256.0);       // the dial at its top, modulated eight octaves
+    lfo.reset();
+    lfo.noteOn();
+
+    for (int i = 0; i < 1000; ++i)
+        lfo.nextSample();
+
+    lfo.setSampleRate (8000.0);
+
+    double low = 2.0, high = -2.0;
+
+    for (int i = 0; i < 20000; ++i)
+    {
+        const double v = lfo.nextSample();
+
+        low = std::min (low, v);
+        high = std::max (high, v);
+    }
+
+    std::printf ("    after the device rate drops under the modulated rate:"
+                 " %s to %s\n", show (low).c_str(), show (high).c_str());
+
+    if (! (low < -0.1 && high > 0.1))
+        fail ("after the device rate dropped under the rate it had been given,"
+              " the LFO covers " + show (low) + " to " + show (high)
+              + ", which is no longer a modulator about a centre");
+
+    if (! (high <= 1.35 && low >= -1.35))
+        fail ("after the device rate dropped under the rate it had been given,"
+              " the LFO reaches " + show (low) + " to " + show (high));
+}
+
 void nothingUnreasonableBreaksIt()
 {
     std::printf ("out of range use\n");
@@ -753,10 +1501,19 @@ int main()
     theShapesAreTheirOwnSeries();
     theShapesStartWhereTheyShould();
     theEdgesAreAntialiased();
+    theCorrectionIsTheShapeItClaims();
+    theSmoothShapesCarryNoCorrection();
+    everyShapeTravelsAndSitsWhereItShould();
+    aSquareIsSquareWhateverTheWidthSays();
+    theSmoothRandomNeverJumps();
     theRateIsTheRate();
     theFadeArrives();
+    theFadeRestartsOnEveryNote();
     retriggerDoesWhatItSays();
+    aResetLandsOnThePhaseOffset();
     theRandomSequencesDiffer();
+    theRandomComesOffTheTopOfTheGenerator();
+    aRatePastWhatTheDeviceCanCarryStillMoves();
     nothingUnreasonableBreaksIt();
 
     std::printf ("\n");
