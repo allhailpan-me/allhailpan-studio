@@ -86,9 +86,18 @@ public:
     void setShape (Shape newShape) noexcept { shape = newShape; }
 
     /** The rate in hertz. Clamped to something a phase accumulator can
-        actually carry: a cycle every four minutes at the bottom, and just
-        under Nyquist at the top, where the increment approaches a half and
-        the waveform stops being one. */
+        actually carry: a cycle every four minutes at the bottom, and 0.45 of
+        the sample rate at the top, where the increment approaches a half and
+        the waveform stops being one.
+
+        The ceiling is against the sample rate as it stands when the rate is
+        set, and a later `setSampleRate` does not re-clamp it, so `getRateHz`
+        can report a rate above the new Nyquist. That is deliberate rather
+        than overlooked: re-clamping would lose the rate for good, and a
+        device that drops to 8 kHz and back would not return to the rate it
+        was given. The step itself is clamped again in `recalculate`, which
+        is what keeps the waveform a waveform in the meantime.
+    */
     void setRateHz (double hz) noexcept
     {
         const double highest = sampleRate * 0.45;
@@ -178,6 +187,14 @@ public:
 
         advance();
 
+        // The first branch is exactly redundant and is kept only because it
+        // says what the no fade case means. `faded` never exceeds one, so
+        // whenever the step is one or more the branch below reaches the same
+        // one and clamps to it, and no reachable state can tell the two
+        // apart. It is not a guard, so removing it breaks nothing, and no
+        // test can be written for it: that is why the mutation of it is
+        // recorded in the hardening log as a proven no-op rather than as a
+        // gap somebody should go and close.
         if (fadeIncrement >= 1.0)
             faded = 1.0;
         else if (faded < 1.0)
@@ -307,8 +324,18 @@ private:
     {
         increment = rateHz / sampleRate;
 
-        // A whole cycle in a sample or less is not a waveform, and the
-        // correction below assumes the discontinuity is inside one step.
+        // Not because a whole cycle in a sample is not a waveform, which
+        // would argue for a clamp at one. `blep`, above, assumes a
+        // discontinuity is inside one step and that a pulse's two residual
+        // windows do not swallow each other, and 0.45 is what keeps both true
+        // at any width the dial can reach.
+        //
+        // This is the second of two guards on the same thing: `setRateHz`
+        // already holds the rate under 0.45 of the sample rate, so from the
+        // dial alone this one never fires and neither can be caught by
+        // breaking it on its own. What it stands behind is a rate set at one
+        // sample rate and read at a lower one, which nothing re-clamps. See
+        // `setRateHz`.
         if (increment > 0.45)
             increment = 0.45;
 
