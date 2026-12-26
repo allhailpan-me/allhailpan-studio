@@ -579,10 +579,12 @@ public:
         **No graph lock and no `updateLatency`, and that is the heart of why
         this feature is cheap.** Nothing else in the project moves when one
         strip is offset, so there is nothing for `LatencyGraph` to recompute.
-        It is asserted by the test rather than left as a convention, because
-        the symptom of getting it wrong is tracks sitting a few milliseconds
-        apart with nothing erroring, which CLAUDE.md names as the calculation
-        here least able to announce that it is wrong. */
+        `TrackOffsetTest` runs the real `compute` either side of every offset
+        this control can produce and requires every figure back bit identical,
+        which proves the graph is a pure function of its own `Setup` and does
+        not prove that a later version could not put an offset into that
+        `Setup`. The definition is in the test, including what it cannot
+        reach. */
     void   setInsertTimeOffsetMs (int insert, double ms) noexcept;
     double getInsertTimeOffsetMs (int insert) const noexcept;
 
@@ -1830,6 +1832,16 @@ private:
     // insert 0 that figure is the whole mixer's, since the master is where
     // everything meets. totalLatency is what the mixer as a whole runs behind.
     std::array<std::atomic<int>, kNumInserts> clipDelaySamples {};
+
+    // The same figures the user's control produces, resolved once at the top of
+    // a render and used for the whole of it. See renderOffline, which writes
+    // them, and renderAudioClips, which prefers them while a bounce is running.
+    //
+    // Not atomic, deliberately: renderOffline writes them and then calls
+    // renderAudioClips itself, on its own thread, with the device callback
+    // already fallen quiet and the graph lock held. An atomic here would claim
+    // a race that cannot happen and would hide that this is a latch.
+    std::array<int, kNumInserts> renderOffsetSamples {};
     std::atomic<int> totalLatency { 0 };
 
     // Reused by updateLatency rather than built each time. That function runs

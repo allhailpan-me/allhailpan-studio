@@ -62,8 +62,11 @@
       region instead.
 
     MILLISECONDS, AND NOT BEATS, WHICH IS A DECISION AND NOT A SPECIFICATION.
-    Three of the four references that have the feature offer only absolute
-    time and the fourth offers musical time as well rather than instead. The
+    Two of the three references that publish a unit at all offer only absolute
+    time, and the third offers musical time as well rather than instead. The
+    count is put that way after an audit: "three of the four that have the
+    feature" leans on Cubase's unit by arithmetic, in the sentence next to the
+    one refusing to assert it, and the true statement is just as strong. The
     physical uses are facts about air and about hearing and must not move when
     somebody changes the tempo: a microphone alignment that drifts when a song
     is sped up is worse than no control at all, because it was right once. The
@@ -111,11 +114,19 @@
       which is a slap back that moves whenever a plugin is loaded elsewhere.
     - **The compensation graph is never told about any of this.** Nothing else
       in the project has to move when one strip is offset, so there is nothing
-      for `LatencyGraph` to recompute, `AudioEngine::setInsertTimeOffsetMs`
-      does not call `updateLatency`, and the test asserts that rather than
-      trusting it. That claim rots the first time somebody reimplements the
-      offset as a delay line in the insert, and the symptom of getting it
-      wrong is tracks sitting a few milliseconds apart with nothing erroring.
+      for `LatencyGraph` to recompute and
+      `AudioEngine::setInsertTimeOffsetMs` does not call `updateLatency`.
+      `TrackOffsetTest` runs the real `compute` over randomised mixers either
+      side of every offset this control can produce and requires every figure
+      back bit identical. What that proves is that the graph is a pure
+      function of its own `Setup`, so an offset cannot reach it through
+      anything shared; what it cannot prove is that a later version could not
+      put an offset into that `Setup`, because no test in C++ can assert the
+      absence of an input. So if somebody reimplements this as a delay line in
+      the insert, that test goes on passing, and the gap is written down in
+      `Research/BACKLOG.md` rather than papered over here. The first version
+      of this paragraph said the test asserted the whole claim, and an audit
+      found four copies of that sentence and no such test.
     - **A bounce carries it, and no reference says so in a sentence.** Avid
       never closes the loop between the user offset and a bounce, and
       Steinberg and Cockos do not mention rendering at all. The argument is
@@ -124,6 +135,27 @@
       monitoring one, so a bounce that left it out would sound different from
       what was heard. Here it comes free, because `renderOffline` calls the
       same `renderAudioClips`.
+
+    WHAT A LATE STRIP LOSES OFF THE END, which is not a divergence and is
+    worth knowing before somebody meets it. `renderAudioClips` runs only while
+    the render is still inside the song, so the highest arrangement beat any
+    insert reads is the end of the render less its own shift: a strip at plus
+    half a second has its last half second of material read by nothing. That is
+    already true of compensation, and live playback loses the same material
+    because the transport wraps at the end of the song, so a bounce and what
+    was heard still agree. But a plugin's few milliseconds have become a
+    control that goes to half a second, so the amount is now worth stating. The
+    fix is to extend the render's end by the window rather than to change
+    anything here, and that is in the export rather than in the mixer.
+
+    A CHANGE TO THE OFFSET IS A SPLICE, AND NOTHING CAN RAMP IT. A gain can be
+    ramped and a read position cannot: moving it smoothly is varispeeding the
+    track, which is a different instrument. So the control is written to the
+    engine when a drag finishes rather than on every pixel of it, which is the
+    discipline CLAUDE.md already states for an edit against a mouse movement,
+    and a typed figure applies at once because it is one edit. Inside a render
+    it is latched for the whole bounce, the way the pan law is, so a slider
+    moved during an export cannot put a join in the middle of the file.
 
     IT APPLIES ON INSERT 0 LIKE ANY OTHER, which is a departure from the trim,
     the polarity and the pan law, and the reason is worth stating so nobody

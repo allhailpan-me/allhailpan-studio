@@ -1530,9 +1530,10 @@ double AudioEngine::getInsertWidth (int index) const noexcept
 
 void AudioEngine::setInsertTimeOffsetMs (int index, double ms) noexcept
 {
-    // Every insert, the master included, which is the one place this differs
-    // from the trim and the polarity. See the declaration for why the master's
-    // exemption from those does not transfer to this.
+    // The 0 rather than setInsertPolarity's `index <= 0`: every insert takes an
+    // offset, the master included, which is the one place this differs from the
+    // trim and the polarity. See the declaration for why the master's exemption
+    // from those does not transfer to this.
     if (index < 0 || index >= kNumInserts)
         return;
 
@@ -1544,15 +1545,20 @@ void AudioEngine::setInsertTimeOffsetMs (int index, double ms) noexcept
     // all while its control showed a figure that looks like a number.
     controls[(size_t) index].timeOffsetMs.store ((float) TrackOffset::clampMs (ms));
 
-    // No graph lock and no updateLatency, and this is the one place that claim
-    // is made in code rather than in prose, so it is worth saying why rather
-    // than only that it is so. Nothing else in the project moves when one
-    // strip is offset: the shift is applied where that insert's own clips are
-    // read, so no other path's length changes and the answer the graph would
-    // recompute is the answer it already holds. TrackOffsetTest asserts it by
-    // computing the graph either side of a change, because the symptom of
-    // being wrong about it is tracks a few milliseconds apart with nothing
-    // erroring.
+    // No graph lock and no updateLatency. Nothing else in the project moves
+    // when one strip is offset: the shift is applied where that insert's own
+    // clips are read, so no other path's length changes and the answer the
+    // graph would recompute is the answer it already holds.
+    //
+    // TrackOffsetTest runs the real LatencyGraph::compute over randomised
+    // mixers either side of every offset this control can produce and requires
+    // every figure back bit identical. Read that for what it is: it proves the
+    // graph is a pure function of its own Setup, so an offset cannot reach it
+    // through anything shared, and it cannot prove that a later version could
+    // not put an offset into that Setup, which no test in C++ can. The first
+    // version of this comment claimed the stronger thing and an audit found
+    // four copies of the claim, one of them describing a test that did not
+    // exist at all.
 }
 
 double AudioEngine::getInsertTimeOffsetMs (int index) const noexcept
@@ -4028,10 +4034,18 @@ void AudioEngine::renderAudioClips (int numSamples)
 
     for (int i = 0; i < kNumInserts; ++i)
     {
+        // Latched during a render, read live otherwise. `renderOffline`
+        // resolves every offset once before its loop, for the same reason it
+        // latches the pan law: a control moved halfway through a bounce would
+        // put a splice in the middle of the file, and a bounce has to be the
+        // same from its first sample to its last.
+        const int offsetSamples
+            = rendering ? renderOffsetSamples[(size_t) i]
+                        : TrackOffset::samplesFor ((double) controls[(size_t) i].timeOffsetMs.load(),
+                                                   sampleRate);
+
         insertReadShift[(size_t) i]
-            = TrackOffset::readShift (clipDelaySamples[(size_t) i].load(),
-                                      TrackOffset::samplesFor ((double) controls[(size_t) i].timeOffsetMs.load(),
-                                                               sampleRate));
+            = TrackOffset::readShift (clipDelaySamples[(size_t) i].load(), offsetSamples);
 
         TrackOffset::widen (searchWindow, insertReadShift[(size_t) i]);
     }
@@ -6174,6 +6188,22 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
     // another. Taking the graph lock in setPanLaw would prevent it too and
     // would spin the message thread for the length of the export.
     const auto renderLaw = panLaw.load();
+
+    // AND THE TIME OFFSETS, latched for the whole render for exactly the
+    // reason above. An audit asked the question the law's own comment answers:
+    // the export runs on its own thread while the mixer stays live, so a
+    // slider moved halfway through a bounce would splice the read position of
+    // that strip in the middle of the file. The law's remedy is this one, so
+    // the offsets take it too.
+    //
+    // A plain array rather than atomics, because it is written here and read
+    // by renderAudioClips, which this function calls on this same thread and
+    // only while the device callback has fallen quiet. Atomics here would
+    // claim a race that cannot happen.
+    for (int i = 0; i < kNumInserts; ++i)
+        renderOffsetSamples[(size_t) i]
+            = TrackOffset::samplesFor ((double) controls[(size_t) i].timeOffsetMs.load(), sampleRate);
+
     updateLatency();
 
     // The ramps start where they are going rather than where live playback

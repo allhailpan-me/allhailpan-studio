@@ -349,10 +349,20 @@ namespace
         matters wherever zero is a meaningful setting rather than a null one.
         `XmlElement::getDoubleAttribute` returns the caller's default only when
         the attribute is **absent**; when it is present it returns
-        `String::getDoubleValue`, and that returns a quiet NaN only for text
-        beginning literally `nan`, 0.0 for everything else that is not a
-        number. So `width="wide"`, `width=""`, a `width="100%"` left with its
-        sign by some tool, or any garbled bytes all arrive as 0.0.
+        `String::getDoubleValue`, and that returns a quiet NaN for text
+        beginning `nan`, an INFINITY for text beginning `inf`, and 0.0 for
+        everything else that is not a number. So `width="wide"`, `width=""`, a
+        `width="100%"` left with its sign by some tool, or any garbled bytes
+        all arrive as 0.0, while `width="infinite"` arrives as an infinity.
+
+        The infinity was missing from this comment until an audit of the time
+        offset found it, and the omission had already been copied into that
+        change: `readDoubleValue` consumes a sign and then matches `inf` as a
+        literal (`juce_CharacterFunctions.h:267-278`, read at 9.0.3), so any
+        attribute beginning with those three letters is an infinity rather than
+        a zero. It is named here because every reader of this comment is
+        deciding whether their attribute needs this helper, and "the only odd
+        case is `nan`" is the premise that makes them decide it does not.
 
         For a pan or a volume that is survivable, because zero is their own
         neutral. For the stereo width it is not: zero is mono, so a file that
@@ -1616,18 +1626,26 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
             // offset, which is what it meant: exactly the positions this studio
             // has always read.
             //
-            // Through `getDoubleAttribute` rather than through
-            // `numericAttribute`, which is the opposite choice to the width one
-            // line up, and the difference is the whole reason the helper exists.
-            // There, zero is a real setting and it is mono, so an attribute
-            // that is present and not a number would open a strip folded and
-            // look like a choice somebody made. Here zero IS the default, so
-            // JUCE's reading of unparseable text lands exactly where an absent
-            // attribute lands and there is nothing for the helper to protect.
-            // Text beginning "nan" is the one case that gets through either
-            // reader, since String::getDoubleValue gives back a quiet NaN, and
-            // TrackOffset::clampMs inside the setter is what refuses it.
-            engine.setInsertTimeOffsetMs (i, e->getDoubleAttribute ("offsetMs", TrackOffset::defaultMs));
+            // THROUGH `numericAttribute`, and the first version of this line
+            // did not and was wrong, which is worth keeping rather than
+            // quietly fixing. It read the attribute with `getDoubleAttribute`
+            // on the argument that zero is the default here, so JUCE's reading
+            // of unparseable text lands exactly where an absent attribute
+            // lands and there is nothing for the helper to protect. The
+            // premise was false and an audit measured it:
+            // `String::getDoubleValue` returns an INFINITY for text beginning
+            // `inf`, not a zero, and `TrackOffset::clampMs` deliberately
+            // clamps an infinity to the end of the travel. So
+            // `offsetMs="inf"`, which is what a tool that writes `Infinity`
+            // or a hand edit leaves behind, opened that strip at half a
+            // second of shift, with its control reading +500.00 as though
+            // somebody had typed it.
+            //
+            // The helper refuses anything carrying a letter, so it returns the
+            // fallback and the strip opens where it was. `nan` is refused the
+            // same way, and `clampMs` inside the setter is the second line of
+            // defence rather than the only one.
+            engine.setInsertTimeOffsetMs (i, numericAttribute (*e, "offsetMs", TrackOffset::defaultMs));
 
             // The input stage, through the engine so that insert 0 is refused
             // here as well as in the menu, and so the trim is clamped by the

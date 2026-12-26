@@ -55,15 +55,36 @@
 //     refuse every negative offset on an insert that happened to carry no
 //     compensation, which is most of them.
 //
+//   * THE COMPENSATION GRAPH CANNOT SEE ANY OF THIS, which is the claim the
+//     whole shape of the feature rests on: nothing else in the project moves
+//     when one strip is offset, so `setInsertTimeOffsetMs` takes no graph lock
+//     and calls no `updateLatency`. The real `LatencyGraph::compute` is run
+//     over randomised mixers either side of every offset this control can
+//     produce, and its `clipDelay` has to come back bit identical.
+//
+//     Read what that does and does not prove, because the first version of
+//     this file claimed the stronger thing and an audit found four comments
+//     repeating it. It proves that today's `compute` is a pure function of its
+//     own `Setup`, so an offset cannot reach it through anything shared, and
+//     it proves the compensation term in the sum comes back out of it
+//     unaltered. It cannot prove that a future version could not put an offset
+//     INTO the `Setup`: no test in C++ can assert the absence of an input. If
+//     somebody reimplements this as a delay line in the insert, or adds an
+//     offset to `LatencyGraph::Insert`, this file goes on passing. That gap is
+//     recorded in Research/BACKLOG.md for the session that owns the graph.
+//
 // What is NOT asserted here, said plainly: that the engine actually reads
 // where this says it should. These functions are what the engine calls, and a
 // model of the loop is driven over them, but the loop itself needs JUCE and a
 // device. The two things that would make the model a lie are a second copy of
 // the arithmetic in the engine and the engine reading with its own sign, and
 // both are guarded by the engine calling `shiftBeats` and `beatRead` rather
-// than writing the subtraction out.
+// than writing the subtraction out. Nothing here reaches the project file
+// either, where a missing reset is the one of CLAUDE.md's four that survives
+// testing.
 // ---------------------------------------------------------------------------
 #include "TrackOffset.h"
+#include "LatencyGraph.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -499,6 +520,100 @@ int main()
 
         check (window.back == 0 && window.forward == 0,
                "an unshifted mixer asks the clip search to look outside its own block");
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. The compensation graph cannot see any of this.
+    //
+    // The real LatencyGraph::compute, over randomised mixers, with every
+    // offset this control can produce applied between the two runs through the
+    // same functions the engine applies them through. Its figures have to come
+    // back bit identical, and the compensation term has to come back out of
+    // the sum unaltered.
+    //
+    // The header comment above says exactly what this proves and what it
+    // cannot, and that paragraph is the point of this section as much as the
+    // assertions are.
+    // -----------------------------------------------------------------------
+    for (int trial = 0; trial < 4000; ++trial)
+    {
+        LatencyGraph::Setup setup;
+        setup.inserts.resize ((std::size_t) numInserts);
+        setup.channels.resize (16);
+
+        for (auto& insert : setup.inserts)
+        {
+            insert.fxLatency = uniformInt (0, 1) == 0 ? 0 : uniformInt (0, 9600);
+            insert.monitored = uniformInt (0, 3) == 0;
+            insert.sendTo.assign (2, 0);
+
+            for (auto& to : insert.sendTo)
+                to = uniformInt (0, 1) == 0 ? 0 : uniformInt (1, numInserts - 1);
+        }
+
+        for (auto& channel : setup.channels)
+        {
+            channel.latency = uniformInt (0, 1) == 0 ? 0 : uniformInt (0, 4800);
+            channel.insert  = uniformInt (1, numInserts - 1);
+        }
+
+        LatencyGraph::Result before, after;
+        LatencyGraph::compute (setup, before);
+
+        // Every offset the control can produce, applied the way the engine
+        // applies them: through samplesFor, into readShift, and into the
+        // window. If any of that reached the graph, the second computation
+        // would differ.
+        const double rate = rates[uniformInt (0, numRates - 1)];
+        std::vector<int> offsets ((std::size_t) numInserts, 0);
+        TrackOffset::Window window;
+
+        for (int i = 0; i < numInserts; ++i)
+        {
+            offsets[(std::size_t) i]
+                = TrackOffset::samplesFor (uniform (-TrackOffset::limitMs, TrackOffset::limitMs), rate);
+
+            TrackOffset::widen (window,
+                                TrackOffset::readShift (before.clipDelay[(std::size_t) i],
+                                                        offsets[(std::size_t) i]));
+        }
+
+        LatencyGraph::compute (setup, after);
+
+        for (int i = 0; i < numInserts; ++i)
+        {
+            if (after.clipDelay[(std::size_t) i] != before.clipDelay[(std::size_t) i])
+                fail ("an offset changed what the compensation graph computes, so the studio's "
+                      "alignment now depends on a control that has no business in it");
+
+            // And the compensation term comes back out of the sum untouched,
+            // which is what makes the two figures separable at all: the graph
+            // owns one of them and the user owns the other.
+            const int shift = TrackOffset::readShift (before.clipDelay[(std::size_t) i],
+                                                      offsets[(std::size_t) i]);
+
+            if (shift - offsets[(std::size_t) i] != before.clipDelay[(std::size_t) i])
+                fail ("the compensation this insert needs cannot be recovered from the shift, "
+                      "so an offset has eaten part of the studio's own alignment");
+        }
+
+        // EVERY FIGURE THE GRAPH PRODUCES, and not the three that were here
+        // first. Probing this check by feeding an offset into the master's own
+        // effects found that it passed: insert 0's `fxLatency` reaches only
+        // `totalLatency`, because the forward pass starts at insert 1, so a
+        // comparison of `insertDelay`, `masterIn` and `widest` alone cannot
+        // see the master at all. A check with a hole in it exactly where the
+        // master is would have been this file's own version of the fault it
+        // was written to catch.
+        if (after.insertDelay   != before.insertDelay
+              || after.sendDelay    != before.sendDelay
+              || after.channelDelay != before.channelDelay
+              || after.busDelay     != before.busDelay
+              || after.outLat       != before.outLat
+              || after.masterIn     != before.masterIn
+              || after.widest       != before.widest
+              || after.totalLatency != before.totalLatency)
+            fail ("an offset changed a delay line in the mixer");
     }
 
     if (failures != 0)

@@ -262,9 +262,9 @@ MUTATIONS = [
      '            if (c != \'0\')\n                return text;\n            (void) 0;'),
 
     ('the spelling of zero takes the sign off everything',
-     'every negative figure in the mixer loses its sign',
+     'nothing visible, and the harness said otherwise until it was run: see EXPECTED_SURVIVORS',
      'ControlText.h',
-     '            if (c < \'0\' || c > \'9\')\n                return text;    // not a plain printed figure: leave it alone',
+     '            if (c < \'0\' || c > \'9\')\n                return text;        // not a plain printed figure: leave it alone',
      '            if (c < \'0\' || c > \'9\')\n                break;'),
 
     ('the spelling of zero accepts an empty string',
@@ -280,12 +280,28 @@ EXPECTED_SURVIVORS = {
         'a deliberate no-op kept as a control on the harness: a run that reports it caught '
         'is a run whose verdicts cannot be trusted',
 
+    'the spelling of zero takes the sign off everything':
+        'MEASURED, after the first version of this file both anchored it wrongly and '
+        'predicted the wrong consequence. The anchor had four spaces before a trailing '
+        'comment where the header has eight, so it was never applied to anything and the '
+        'harness returned 1 on a stale anchor: an audit ran the script and found it. With '
+        'the anchor fixed it survives, and it survives because `break` leaves `digits` at '
+        'zero for any string holding a non-digit, so the guard below returns the text '
+        'unchanged. The only strings that would differ carry an exponent and all-zero '
+        'digits, such as -0.0e5, and neither printer in the header can emit one. So the '
+        'predicted "every negative figure loses its sign" was false',
+
     'the spelling of zero accepts an empty string':
-        'an empty string has no characters, so the loop body never runs, `digits` is zero '
-        'and `text[0]` is never reached: removing the guard changes nothing for an empty '
-        'string and nothing at all for a non-empty one. It is in the list because the '
-        'guard LOOKS load bearing, and CLAUDE.md records a dead line in this very header '
-        'that an audit had to find twice',
+        'MEASURED, and the reason first written here was false in its second half. It said '
+        'removing the guard changes nothing for an empty string and nothing at all for a '
+        'non-empty one. The first half holds: no characters, so the loop never runs and '
+        '`text[0]` is never reached. The second does not: a sign-only string is non-empty '
+        'and loses its sign, "+" becoming "" and "+-" becoming "-". The guard is load '
+        'bearing, and what makes the mutation invisible is that no printer in the header '
+        'can emit a sign-only string, which is a different argument from the one that was '
+        'written down. That distinction is the whole of CLAUDE.md\'s note about the tuner: '
+        'a correct verdict reached through an argument that does not hold is how a fault '
+        'survives the next reader',
 }
 
 

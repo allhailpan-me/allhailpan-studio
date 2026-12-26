@@ -1375,9 +1375,12 @@ what each reference actually does and where the choice is this project's own.
 
 ### The decisions that are this project's own, stated as decisions
 
-- **Absolute time, stored in milliseconds, and not musical time.** Three of the
-  four references that have the feature offer only absolute time, and the
-  fourth offers musical time as well rather than instead. The physical uses,
+- **Absolute time, stored in milliseconds, and not musical time.** Two of the
+  three references that publish a unit at all offer only absolute time, and the
+  third offers musical time as well rather than instead. That count was first
+  written as "three of the four that have the feature", which an audit caught:
+  it leans on Cubase's unit by arithmetic, one paragraph after refusing to
+  assert it, and the true statement is just as strong. The physical uses,
   a close microphone against a direct signal and a Haas double, are facts
   about air and about hearing and must not move when somebody changes the
   tempo. Stored in milliseconds rather than in samples, following Reaper's
@@ -1428,9 +1431,35 @@ what each reference actually does and where the choice is this project's own.
 A positive offset reads further back in the arrangement and a negative one
 reads further forward, which is the mechanism `renderAudioClips` already uses
 for compensation, at no cost. Nothing else in the project has to move, so the
-graph never learns about it. That is a claim that rots the first time somebody
-reimplements the offset as a delay line, so there is a test asserting that
-changing an offset leaves the figure `updateLatency` computes unchanged.
+graph never learns about it.
+
+`TrackOffsetTest` runs the real `LatencyGraph::compute` over randomised mixers
+either side of every offset this control can produce and requires every figure
+it produces back bit identical. **What that proves and what it does not is
+worth stating exactly, because the first version of this entry and three
+comments in the code claimed the stronger thing and no such test existed at
+all.** It proves the graph is a pure function of its own `Setup`, so an offset
+cannot reach it through anything shared, and it proves the compensation term
+comes back out of the sum unaltered. It cannot prove that a later version could
+not put an offset into that `Setup`: no test in C++ can assert the absence of
+an input, so if somebody reimplements this as a delay line in the insert, or
+adds an offset to `LatencyGraph::Insert`, that test goes on passing.
+
+**That gap belongs to the session that owns the graph**, which held
+`LatencyGraph.h` while this was written. The check that would close it is a
+cross test: one file where `LatencyGraph` and `TrackOffset` meet and the
+compensation figure is asserted to be a function of plugin latency and routing
+only. There is no such file today, and `LatencyGraphTest` knows nothing about
+`TrackOffset` while `TrackOffsetTest` can only ask the graph questions from
+outside.
+
+Writing that section also found a hole in itself, which is worth keeping. It
+first compared `insertDelay`, `masterIn` and `widest`, and a probe that fed an
+offset into the master's own effects passed it: insert 0's `fxLatency` reaches
+only `totalLatency`, because the forward pass starts at insert 1. A check with
+a hole in it exactly where the master is would have been this file's own
+version of the fault it exists to catch. It compares every figure in the
+`Result` now.
 
 Reaper appears to realise its negative offset the same way, by pre reading
 media. The evidence is circumstantial and is labelled as such: its playback
@@ -1457,6 +1486,75 @@ the play cursor.
   1989 (JAES 37(7/8):539-553) are the canonical references and both are
   paywalled, so their figures are quoted here only at second hand through the
   reviews above.
+
+### What the audit found, and it was not in the arithmetic
+
+The `auditor` agent was given the diff and asked to prove it wrong. It could
+not fault the audio arithmetic: it proved the search window sufficient rather
+than reading the claim, proved the read cannot go out of bounds, traced the
+monitoring and send claims to the code, and confirmed the four things the state
+needs and the format version. What it found instead was four claims about
+measurements, one real load path fault, and one behaviour nothing in the change
+acknowledged.
+
+- **A test was cited in four places and did not exist.** Three comments and
+  this entry said the suite asserted that the compensation graph is untouched.
+  Nothing in `TrackOffsetTest` mentioned `LatencyGraph`. The underlying claim
+  was true, and the auditor verified it by reading `compute`, but a citation of
+  a measurement that does not exist is the thing CLAUDE.md asks for a check
+  against. There is a real section now, and it says what it cannot reach.
+- **`offsetMs="inf"` opened a strip at half a second of shift.** The loader
+  read the attribute with `getDoubleAttribute` on the argument that zero is the
+  default here, so unparseable text lands where an absent attribute lands. The
+  premise is false: `String::getDoubleValue` returns an INFINITY for text
+  beginning `inf`, which `TrackOffset::clampMs` then deliberately clamps to the
+  end of the travel. So a file carrying `inf`, which is what a tool writing
+  `Infinity` or a hand edit leaves behind, opened that strip at +500 ms with
+  its control reading `+500.00` as though somebody had typed it. It reads
+  through `numericAttribute` now, which refuses anything carrying a letter.
+  **The wrong premise was inherited rather than invented**: the comment on
+  `numericAttribute` itself said `getDoubleValue` returns a NaN for `nan` and
+  0.0 for everything else, which is also wrong about `inf`, and that comment
+  had already been through an audit. It is corrected, with the line of JUCE it
+  was checked against.
+- **Dragging the control while the transport rolled was a buzz, not a click.**
+  A gain can be ramped and a read position cannot: moving it smoothly is
+  varispeeding the track. Every intermediate value of a drag is a splice, which
+  at 256 samples a block is about 190 a second for the length of the gesture.
+  The engine is written on the gesture's end now, which is CLAUDE.md's own rule
+  about an edit against a mouse movement reached from the other direction, and
+  a typed figure still applies at once. The same control was also not latched
+  for a render, where the pan law is, so a slider moved during an export would
+  have written the jump into the file. It is latched now.
+- **The mutation harness did not pass as first committed.** One of the thirty
+  three anchors had four spaces where the header has eight, so it was never
+  applied to anything and the script returned 1. The auditor ran it, fixed the
+  anchor in a scratch copy, and measured that the mutation is a genuine no-op
+  for every string either printer can emit. It is recorded as an expected
+  survivor with that reason.
+- **And the reason recorded for the other expected survivor was false.** It
+  said removing the empty string guard in `oneSpellingOfZero` changes nothing
+  for a non-empty string. The auditor measured it: a sign-only string is
+  non-empty and loses its sign. The verdict was right and the argument was not,
+  which is the shape CLAUDE.md records at the tuner's ring, and it is how a
+  fault survives the next reader.
+- **Cubase was cited for a unit by arithmetic.** See the correction above.
+- **A strip offset late loses that much off the end of a bounce.**
+  `renderAudioClips` runs only while the render is inside the song, so the last
+  `offset` of a late strip is read by nothing. Pre-existing for compensation,
+  and live playback loses the same material because the transport wraps at the
+  end of the song, so it is not a playback against export divergence. But a
+  plugin's few milliseconds have become a control that goes to half a second,
+  so the header states it now. The fix is to extend the render's end by the
+  window, which is in the export rather than in the mixer, and
+  `MainComponent.cpp` is held by #77.
+
+### Still to do, and deliberately not done here
+
+- **The instrument half**, which is in the header as a named gap: a strip
+  carrying a VST instrument shows a control that does nothing to it.
+- **The cross test between the graph and the offset**, above.
+- **Extending a render's end by the forward window**, above.
 
 ## 2026-12-25: switching one send off, and the gain it has to be folded into
 
