@@ -565,8 +565,12 @@ public:
         reason as the width beside it: this one resolves rather than trusts, so
         a file carrying a figure outside the travel, or one that is not a
         number at all, becomes an offset this studio can read rather than a NaN
-        that makes every comparison against the read position false and plays
-        nothing at all.
+        read position. What a NaN there actually does is in
+        `TrackOffset::clampMs`, measured: every comparison against it is false,
+        so the span tests accept it rather than refusing it, and it ends in an
+        undefined cast to an int inside the clip read. Three earlier copies of
+        this sentence, including this one, drew the opposite conclusion from
+        the same true premise.
 
         **Accepted on every insert including the master**, which the trim and
         the polarity above are not, and the difference is the point rather than
