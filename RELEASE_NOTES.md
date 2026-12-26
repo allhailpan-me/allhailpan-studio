@@ -31,6 +31,58 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.15.0
 
+**Every strip has a timing offset now, in milliseconds, so you can line a
+cabinet microphone up against a direct signal instead of dragging a clip and
+hoping.**
+
+If you record an amp with a microphone and take a DI off the same guitar, the
+two do not arrive together, and the gap is just distance: about nine tenths of
+a millisecond per foot. Sum them and they fight each other. A foot of
+microphone position puts a notch near 560 Hz and another every kilohertz above
+it, which is the hole somebody means when they say a guitar sounds thin and
+cannot find where it went. Same story with a double: if you want the second
+take sitting a few milliseconds off the first, you had to nudge a clip on a
+grid that snaps.
+
+The control is in the panel on the right of the mixer, above the sends, under
+"timing". Type a figure or drag it, and double click for none. Positive puts
+that strip later, negative puts it earlier, and the travel is half a second
+either way. It reads to a hundredth of a millisecond because a tenth is not
+fine enough: a tenth of a millisecond out still leaves a notch at 5 kHz.
+
+Four things worth knowing about what it touches.
+
+It never delays what a player is hearing. If you are monitoring through that
+strip while you record, your input goes through untouched, whatever the figure
+says. That falls out of where the shift happens rather than being a rule bolted
+on, and it is also what Pro Tools does with its own version.
+
+It moves the strip and nothing else. Setting an offset does not shuffle the
+rest of the mix to compensate, and it does not disturb the delay compensation
+the studio does for plugins that look ahead. Those two figures are kept
+separate and added, which is how your alignment and the studio's can both be
+right at once.
+
+A bounce carries it, and the whole bounce is mixed with whatever the figure was
+when the export started, so moving the slider halfway through an export cannot
+put a join in the middle of the file.
+
+And it only moves recorded audio. A strip playing a software instrument shows
+the control and the control does nothing to it, which is the half of this that
+is not built yet rather than something you are doing wrong. It is written down
+in the code as missing so it does not get forgotten.
+
+Dragging it writes the figure when you let go rather than on every pixel. That
+is not fussiness: a timing offset is the one control here that cannot be faded
+into place, because moving a playback position smoothly is varispeeding the
+track. Every intermediate value is a splice, so dragging it live used to make a
+buzz until this was changed. Typing a figure still applies straight away.
+
+A project saved with an offset will not open in v0.15.0 or earlier. That is
+deliberate: an older build drops the figure, so the microphone and the direct
+signal come back out of alignment and comb filter against each other again,
+which is exactly the hole you set the offset to fix.
+
 **Every send has an on and off button now, so you can take a reverb out for a
 chorus and put it back at exactly the amount you had it.**
 
