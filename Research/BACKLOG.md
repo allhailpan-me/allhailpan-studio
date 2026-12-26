@@ -1295,6 +1295,169 @@ A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
 
+## 2026-12-26: a time offset on each strip, and the four references that agree on nothing
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **A per insert time offset, applied to the arrangement audio on that insert** | **Chosen.** Standard in three of the five references and documented by two of them in detail. It is the ordinary cure for the two things this owner does most, a doubled guitar and a close microphone against a direct signal, and the engine already has the exact mechanism it needs: `renderAudioClips` shifts playlist audio per insert by reading further back, so an offset is the same read with the sign allowed to go the other way. Every file it needs is clear of the nine open hardening pull requests. |
+| More than two sends per insert | **Rejected on the file hold for the fourth night.** Still the clearest "weaker than the norm" left in the mixer. `kNumSends` is `Project.h:25` and #77 and #79 hold that file. |
+| A compressor, which is the single largest gap in the whole studio | **Rejected on the lane rule, and it should not be forgotten.** A studio that records vocals and guitar and ships no dynamics processor is missing the most used tool in mixing. `Source/Fx` is being built by hand at the moment and #55 and #66 hold two of its headers, so it is somebody else's work tonight and not available to take. |
+| Routing a strip's output to another insert, which is what a real bus is | **Rejected on the file hold, and it is the largest structural gap after the sends.** Sends are additive and cannot replace the direct path, so there is no way to put three guitars under one fader here. It lengthens a compensation chain, so it needs `LatencyGraph.h`, held by #72. |
+| Exporting a time range rather than the whole song | **Rejected on the file hold.** `AudioEngine::renderOffline` already takes `fromBeat`, so the engine can do it today and only the export is wired to start at zero. The dialog is in `MainComponent.cpp`, held by #77. |
+| Per step probability in the channel rack | **Rejected on the file hold.** Steps are ordinary notes in ordinary MIDI clips, by design, so a per step property is a per note property and the note lives in `Project.h`. |
+| AFL and PFL listening | **Already rejected on 2026-10-21, on the research, and not revisited blindly.** It needs a second output path and a monitor section, which is a monitor feature rather than a solo one. The control room built on 11-26 moves the premise but not far enough to reopen it tonight. |
+| Splitting `RELEASE_NOTES.md` so the release body stops being truncated | **Rejected on the file hold for the second night, and it is still a real defect.** Four releases have published a body cut at 124 999 characters. `RELEASE_NOTES.md` is held by #77. |
+| A per insert time offset, checked in the code first | **Confirmed absent before being believed**, which is CLAUDE.md's rule. Nothing in `Source` carries a user settable offset: `grep -rn "userDelay\|trackDelay\|insertDelayMs\|offsetSamples" Source/` returns only `Recorder::setCaptureOffset` and `RecordAlign`, which are the take alignment and not this. |
+
+### What is being built
+
+A time offset on each mixer insert, in milliseconds, positive or negative, that
+shifts the arrangement audio played back on that insert without moving anything
+else in the project and without touching the compensation graph.
+
+### Where the behaviour came from, and the honest answer about it
+
+**There is no standard here.** This is a product convention and the references
+disagree with each other on the unit, on the sign, on whether musical time
+exists at all, and on how a negative offset is realised. So this entry records
+what each reference actually does and where the choice is this project's own.
+
+- **Pro Tools is the best documented, and it is signed and in absolute time.**
+  The control is the "User Offset (+/-) Field" in the Mix window's delay
+  compensation view. Avid: "This field lets you adjust track delays manually
+  while Delay Compensation is enabled", "The User Offset is added to or
+  subtracted from the amount of delay applied by Track Compensation", a
+  negative number with the minus modifier gives "a negative delay (earlier in
+  time)", and "Delay values can be specified in either samples or
+  milliseconds" as chosen by a preference. Pro Tools Reference Guide, Part 9
+  Mixing, Delay Compensation, on Avid's own host.
+- **Logic is the only one that offers musical time, and it offers it as a
+  second stored value rather than as a second display unit.** Apple: "Click
+  Delay to choose whether to display the delay value in ticks or in
+  milliseconds", "The Delay values for each format are independent", "You can
+  set different values for delay in ticks and in milliseconds". The sign
+  convention is documented on the region level control: "Positive values shift
+  regions ahead in time... negative values shift regions back in time for a
+  pre-delay". Apple's own Logic Pro user guide.
+- **Reaper stores it in seconds, with samples as an alternate reading, and
+  calls it a media playback offset.** The ReaScript API reference is the
+  authoritative statement: `D_PLAY_OFFSET` is the offset and
+  `I_PLAY_OFFSET_FLAG` is "&1=bypassed, &2=offset value is measured in samples
+  (otherwise measured in seconds)". The user guide's section on it describes
+  making tracks play media "earlier or later". Cockos's own host; note that
+  `www.reaper.fm` and `dlz.reaper.fm` refuse this proxy and the SDK page does
+  not.
+- **Cubase documents one sentence and no unit at all, so it is not cited for
+  anything here.** Steinberg's entire documentation of the track Delay
+  parameter, identical across five of their own documents from Cubase 9 to
+  Cubase Pro 15, is "Allows you to adjust the playback timing of the track."
+  No unit, no range, no sign. It is widely repeated that it is in
+  milliseconds and signed and it is probably true, and repeating it as though
+  Steinberg had said it would be exactly the failure CLAUDE.md's research
+  section is about.
+- **Ardour does not have this feature at all**, which is a datum rather than a
+  gap in the research. Read from source at `060b6c53`: no GUI label, no route
+  property, no menu entry. The three things that look like it are not it.
+  `Processor::set_playback_offset` (`processor.h:96-97`) is latency machinery
+  fed from the route's own computed latency at `route.cc:4891`.
+  `Latent::set_user_latency` (`latent.h:69-72`) is a per processor latency
+  override reached from the plugin latency dialog, which is Pro Tools' other
+  stated use for its user offset but is attached to a plugin and feeds the
+  compensation graph rather than shifting material. The Alignment menu
+  (`route_time_axis.cc:751-815`) chooses where a new take is written down,
+  which is this project's `RecordAlign.h` problem. The most rigorous open
+  source host about compensation deliberately solves the microphone alignment
+  case by moving the region instead.
+
+### The decisions that are this project's own, stated as decisions
+
+- **Absolute time, stored in milliseconds, and not musical time.** Three of the
+  four references that have the feature offer only absolute time, and the
+  fourth offers musical time as well rather than instead. The physical uses,
+  a close microphone against a direct signal and a Haas double, are facts
+  about air and about hearing and must not move when somebody changes the
+  tempo. Stored in milliseconds rather than in samples, following Reaper's
+  native seconds, so that a project written at 48 kHz means the same thing
+  opened at 96 kHz. A sample count in the file would halve every offset in a
+  project reopened at twice the rate, with nothing on screen to say so.
+- **Quantised to whole samples on the way to the audio thread**, because the
+  per insert shift it folds into is a whole sample figure. One sample at
+  48 kHz is 0.021 ms, which is seven millimetres of air, and the header says
+  so rather than implying a continuous control.
+- **The range is plus or minus 500 ms**, which no reference publishes. It
+  covers a microphone array at a few tenths of a millisecond, a Haas double at
+  ten to thirty, and a feel nudge at one to twenty, with room left over.
+- **It does not reach a live input, and that falls out of the mechanism rather
+  than being special cased.** The shift is applied where the arrangement is
+  read, so a monitored input never passes through it. Pro Tools reaches the
+  same place by a different route: on a record armed track "the track's Delay
+  Compensation is automatically suspended (and the Track Compensation
+  indicator displays 0)", and the user offset is a term in that same sum, so
+  it goes to nothing with it. Nothing in any reference delays a live input,
+  and a send out of a monitored insert has to agree with the dry path or the
+  moving slap back CLAUDE.md describes comes back by another route. Here it
+  agrees by construction, because the send is a copy of material that was
+  already shifted at the read.
+- **It reaches the bounce, and no reference says so in a sentence.** Avid
+  never closes the loop and Steinberg and Cockos do not mention rendering.
+  The argument is CLAUDE.md's own, the one `exportingFullyCompensated`,
+  `mixChannelOutput` and `routeSends` already make: an offset is a mix
+  decision and not a monitoring one, so a bounce that left it out would sound
+  different from what was heard. It comes free here because `renderOffline`
+  calls the same `renderAudioClips`. Ardour's export latency preroll
+  (`session_export.cc:208`, `:345`, `:371-395`) is the closest published
+  precedent for a host going out of its way to make a render match what was
+  heard.
+- **Arrangement audio only, and the instrument channels are the deferred
+  half, named rather than quietly missing.** An instrument channel is
+  generated rather than read, so it cannot be pre read, and its notes are
+  scheduled per channel while this control is per insert. Reaper's own name
+  for the feature is a media playback offset, so media only has a precedent,
+  but a strip carrying a VST instrument will show a control that does nothing
+  to it, and that is a half that has to be finished. The two ways to finish it
+  are to shift the MIDI read for the channels that fold into that insert, or
+  to pad every other path, which is the Pro Tools model and needs
+  `LatencyGraph.h`.
+
+### Why this needs no change to the compensation graph, and the test that keeps it that way
+
+A positive offset reads further back in the arrangement and a negative one
+reads further forward, which is the mechanism `renderAudioClips` already uses
+for compensation, at no cost. Nothing else in the project has to move, so the
+graph never learns about it. That is a claim that rots the first time somebody
+reimplements the offset as a delay line, so there is a test asserting that
+changing an offset leaves the figure `updateLatency` computes unchanged.
+
+Reaper appears to realise its negative offset the same way, by pre reading
+media. The evidence is circumstantial and is labelled as such: its playback
+preferences carry a maximum MIDI playback speed "when negative offset is
+applied", which only makes sense if the event stream is being consumed ahead of
+the play cursor.
+
+### The audible figures behind the range, from the literature rather than from a blog
+
+- Comb filtering between two microphones on one source is arithmetic, not
+  literature: summing a signal with a copy delayed by `t` puts the first null
+  at `1/(2t)`, nulls every `1/t` and peaks every `1/t`. One millisecond puts
+  the first null at 500 Hz, a tenth of a millisecond puts it at 5 kHz.
+- Echo thresholds for music are far shorter than the 30 to 50 ms figure the
+  studio world quotes, which is about speech and about a clearly separate
+  echo. Brown, Stecker and Tollin, "The Precedence Effect in Sound
+  Localization", JARO 16(1):1-28, 2015, collects them: 7 to 8 ms for 500 ms
+  piano tones (Hafter et al. 2001), 4 to 7 ms for short noise bursts, and a
+  stimulus dependent range of "2 to 100 ms or more" overall. Summing
+  localization, where two sources fuse into one image, is under 1 ms and
+  especially under 0.5 ms, which is the region a microphone alignment lives
+  in.
+- Haas 1972 (JAES 20(2):146-159, the English translation) and Olive and Toole
+  1989 (JAES 37(7/8):539-553) are the canonical references and both are
+  paywalled, so their figures are quoted here only at second hand through the
+  reviews above.
+
 ## 2026-12-25: switching one send off, and the gain it has to be folded into
 
 ### Status: built, audited, and one audible fault found by the audit and fixed
