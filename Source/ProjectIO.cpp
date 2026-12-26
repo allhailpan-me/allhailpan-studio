@@ -321,7 +321,24 @@ namespace
     // bump is what stops the previous release opening the file and sounding
     // plausible. It is the fifth setting in a row in that position, which is
     // worth knowing when the notes are written.
-    constexpr int formatVersion = 20;
+    //
+    // 21 adds the time offset on each insert: how far the arrangement audio on
+    // that strip is shifted, in milliseconds, positive for later. TrackOffset.h
+    // has what the references call it, why it is stored as time rather than as
+    // a sample count, and why a live input never passes through it.
+    //
+    // Written for every insert including the master, which is the one place
+    // this differs from the trim beside it, and the reason is at
+    // AudioEngine::setInsertTimeOffsetMs rather than repeated here.
+    //
+    // What an older build does with it is the sixth case in a row in this
+    // position, and the audible direction is the clearest of the six: the
+    // attribute is dropped, so a cabinet microphone aligned against a direct
+    // signal comes back out of alignment and the two comb filter against each
+    // other, which is a hole in the middle of a guitar. That is audible and it
+    // is not a preference, so the bump is what stops the previous release
+    // opening the file and sounding plausible.
+    constexpr int formatVersion = 21;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -332,10 +349,20 @@ namespace
         matters wherever zero is a meaningful setting rather than a null one.
         `XmlElement::getDoubleAttribute` returns the caller's default only when
         the attribute is **absent**; when it is present it returns
-        `String::getDoubleValue`, and that returns a quiet NaN only for text
-        beginning literally `nan`, 0.0 for everything else that is not a
-        number. So `width="wide"`, `width=""`, a `width="100%"` left with its
-        sign by some tool, or any garbled bytes all arrive as 0.0.
+        `String::getDoubleValue`, and that returns a quiet NaN for text
+        beginning `nan`, an INFINITY for text beginning `inf`, and 0.0 for
+        everything else that is not a number. So `width="wide"`, `width=""`, a
+        `width="100%"` left with its sign by some tool, or any garbled bytes
+        all arrive as 0.0, while `width="infinite"` arrives as an infinity.
+
+        The infinity was missing from this comment until an audit of the time
+        offset found it, and the omission had already been copied into that
+        change: `readDoubleValue` consumes a sign and then matches `inf` as a
+        literal (`juce_CharacterFunctions.h:267-278`, read at 9.0.3), so any
+        attribute beginning with those three letters is an infinity rather than
+        a zero. It is named here because every reader of this comment is
+        deciding whether their attribute needs this helper, and "the only odd
+        case is `nan`" is the premise that makes them decide it does not.
 
         For a pan or a volume that is survivable, because zero is their own
         neutral. For the stereo width it is not: zero is mono, so a file that
@@ -703,6 +730,14 @@ void ProjectIO::resetEngine (AudioEngine& engine)
         // looking at. Through the engine for the same reason the loader is.
         engine.setInsertWidth (i, StereoWidth::unity);
 
+        // And the time offset, which is the same leak one more time and a
+        // quieter one than most: an alignment set up for one session's pair of
+        // microphones, inherited by a project that never had those microphones
+        // in it, is a strip playing a few milliseconds away from everything
+        // else for a reason that is nowhere near it. CLAUDE.md names the
+        // missing reset as the one of the four that survives testing.
+        engine.setInsertTimeOffsetMs (i, TrackOffset::defaultMs);
+
         // The input stage too, and it is exactly the shape of leak CLAUDE.md
         // names as the one of the four that survives testing: a polarity left
         // inverted to fix one session's microphone, inherited by a project that
@@ -1010,6 +1045,21 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
         e->setAttribute ("pan", (double) ctl.pan.load());
         e->setAttribute ("panMode", PanLaw::modeToStored (ctl.panMode.load()));
         e->setAttribute ("width", (double) ctl.width.load());
+
+        // The time offset, written for every strip rather than only when it is
+        // not zero, the way the fader, the pan and the width above are: a row
+        // that says what the strip is beats a row that says only what is
+        // unusual about it, and an absent attribute and an offset of nothing
+        // mean the same thing on the way back in.
+        //
+        // In milliseconds, which is how it is stored and how the control reads,
+        // rather than as the sample count the audio thread uses. A sample count
+        // in the file would mean a different amount of time at every rate, so a
+        // project written at 48 kHz and opened at 96 kHz would have every
+        // offset in it halved, with nothing on screen to say so. TrackOffset.h
+        // has that argument and Reaper's own storage agrees with it.
+        e->setAttribute ("offsetMs", engine.getInsertTimeOffsetMs (i));
+
         e->setAttribute ("mute", ctl.mute.load());
 
         // The input stage. Written for every strip that has one rather than
@@ -1569,6 +1619,33 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
             // the helper for what JUCE actually returns and why this is the one
             // attribute in this loop that cannot use the ordinary reader.
             engine.setInsertWidth (i, numericAttribute (*e, "width", StereoWidth::unity));
+
+            // The time offset, through the engine so that a figure outside the
+            // travel is resolved by the one function that owns the travel. A
+            // file older than 21 carries no attribute and comes back at no
+            // offset, which is what it meant: exactly the positions this studio
+            // has always read.
+            //
+            // THROUGH `numericAttribute`, and the first version of this line
+            // did not and was wrong, which is worth keeping rather than
+            // quietly fixing. It read the attribute with `getDoubleAttribute`
+            // on the argument that zero is the default here, so JUCE's reading
+            // of unparseable text lands exactly where an absent attribute
+            // lands and there is nothing for the helper to protect. The
+            // premise was false and an audit measured it:
+            // `String::getDoubleValue` returns an INFINITY for text beginning
+            // `inf`, not a zero, and `TrackOffset::clampMs` deliberately
+            // clamps an infinity to the end of the travel. So
+            // `offsetMs="inf"`, which is what a tool that writes `Infinity`
+            // or a hand edit leaves behind, opened that strip at half a
+            // second of shift, with its control reading +500.00 as though
+            // somebody had typed it.
+            //
+            // The helper refuses anything carrying a letter, so it returns the
+            // fallback and the strip opens where it was. `nan` is refused the
+            // same way, and `clampMs` inside the setter is the second line of
+            // defence rather than the only one.
+            engine.setInsertTimeOffsetMs (i, numericAttribute (*e, "offsetMs", TrackOffset::defaultMs));
 
             // The input stage, through the engine so that insert 0 is refused
             // here as well as in the menu, and so the trim is clamped by the
