@@ -1,5 +1,22 @@
 # Research backlog
 
+## Standing note: the timing offset tree is proved on all three platforms, and no release is cut for it
+
+Run **51933132413**, the pull request run for `9c8e3bd`, which is the tree
+merged as #132, finished **completed/success on all four jobs**: `tests`,
+`ubuntu-latest`, `windows-latest` and `macos-latest`, the last on a real runner
+rather than cancelled in allocation. So the platform evidence for this change is
+direct rather than argued from an earlier commit.
+
+**Deliberately not released.** v0.15.0 was cut on 12-24 and this is one user
+visible change since, plus #131's hardening, which has nothing audible in it.
+The 12-24 entry's own arithmetic is the precedent: five features was a minor
+bump. One is not. The other reason to wait is still open and is recorded below:
+the release body is silently truncated at 124 999 characters and
+`RELEASE_NOTES.md` is now past that by a wide margin, so every release cut
+before that is split publishes a body that stops mid sentence. Cutting a
+release tonight would make a fifth.
+
 ## Standing question: ANSWERED on 2026-12-24 by dispatching, publishing and verifying v0.15.0, whose one fault is in the release body rather than in the build
 
 **The two entries below are superseded as to their conclusion and sound as to
