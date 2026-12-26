@@ -7,6 +7,29 @@ Newest first.
 
 ---
 
+## 2026-12-26: the time offset on one strip, merged the same day
+
+### What is being looked at
+
+`Source/TrackOffset.h`, `Tests/TrackOffsetTest.cpp`, and the engine and file
+format that carry them: `AudioEngine::setInsertTimeOffsetMs`, the read shift
+and search window at the top of `AudioEngine::renderAudioClips`, the latch in
+`renderOffline`, and the `offsetMs` attribute in `ProjectIO`.
+
+### Why this target
+
+#132 merged on the morning of the 25th into the 26th and nothing has audited
+it. It moves a read position, it is new in both the playback and the export
+path, it adds a field to the file format, and it is per insert. Every one of
+those is on the auditor's list, and a read position that moves the wrong way
+is silence where the music was rather than a wrong number.
+
+### Status
+
+In progress.
+
+---
+
 ## 2026-12-25: the four modulators that are oscillators when driven hard enough
 
 ### What is being looked at
