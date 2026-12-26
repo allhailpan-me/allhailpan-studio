@@ -1540,9 +1540,14 @@ void AudioEngine::setInsertTimeOffsetMs (int index, double ms) noexcept
     // Resolved rather than clamped, for the same reason the width above gives:
     // the project loader comes through here too and a file is not a control.
     // An attribute that is not a number reads back as a NaN, every comparison
-    // against which is false, and a NaN in the read position would make the
-    // clip span test reject every sample, so the strip would play nothing at
-    // all while its control showed a figure that looks like a number.
+    // against which is false, and a NaN read position is therefore ACCEPTED by
+    // both of renderAudioClips' span tests rather than refused by them, which
+    // is the opposite of what this comment said until an audit measured it. It
+    // reaches ClipResampler::read, where it is cast to an int and then
+    // overflowed: undefined behaviour on the audio thread. The span tests
+    // refuse a NaN themselves now and this still resolves, because the point
+    // of a guard at the door is that nothing behind it has to be trusted.
+    // TrackOffset::clampMs carries the measurement.
     controls[(size_t) index].timeOffsetMs.store ((float) TrackOffset::clampMs (ms));
 
     // No graph lock and no updateLatency. Nothing else in the project moves
@@ -4071,7 +4076,15 @@ void AudioEngine::renderAudioClips (int numSamples)
             continue;
 
         const double clipEnd = clip.start + clip.playLength / secondsPerBeat;
-        if (clipEnd <= lo || clip.start > hi)
+
+        // Could this block reach the clip at all. Through TrackOffset.h rather
+        // than as the comparison this used to be, because it is a decision and
+        // has to agree with the per sample test below and with the window: a
+        // refusal one sample too wide is the front or the back of a clip
+        // missing, which is silence where the music was. The implication is
+        // asserted in TrackOffsetTest with clip edges placed exactly on the
+        // beats an insert reads, which is the only place these can be wrong.
+        if (! TrackOffset::spanCouldBeRead (clip.start, clipEnd, lo, hi))
             continue;
 
         const int insertIndex = juce::jlimit (0, kNumInserts - 1, clip.insert);
@@ -4150,14 +4163,24 @@ void AudioEngine::renderAudioClips (int numSamples)
         for (int i = 0; i < numSamples; ++i)
         {
             const double beat = TrackOffset::beatRead (blockBeats[(size_t) i], shift);
-            if (beat < clip.start || beat >= clipEnd)
+            if (! TrackOffset::spanHoldsBeat (beat, clip.start, clipEnd))
                 continue;
 
             const double seconds = warp != nullptr
                                  ? warpSourceAtSegment (warp, clip.warpCount, warpCursor, beat)
                                  : clip.readOffset + (beat - clip.start) * secondsPerBeat * clip.rate;
             const double frame   = seconds * srcRate;
-            if (frame < -(double) reach || frame >= (double) (frames + reach))
+
+            // Accepted rather than refused, for the reason the two span tests
+            // above carry: a guard written as a refusal refuses nothing
+            // against a NaN, because every comparison against one is false. A
+            // NaN here can only come from a NaN position or rate rather than
+            // from the offset, which TrackOffset.h refuses at its own door,
+            // but this is the one call site that can reach
+            // ClipResampler::read, and an audit measured what that does with
+            // a NaN: an undefined cast to an int and then a signed overflow
+            // on the audio thread. Tests/TrackOffsetProbe.cpp reproduces it.
+            if (! (frame >= -(double) reach && frame < (double) (frames + reach)))
                 continue;
 
             // Taken after warpSourceAtSegment has moved the cursor, so it is

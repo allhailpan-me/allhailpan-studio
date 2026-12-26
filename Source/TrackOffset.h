@@ -86,8 +86,14 @@
     it folds into is a whole sample figure. One sample at 48 kHz is 0.021 ms,
     which is seven millimetres of air, so the quantisation is far below the
     thing being corrected. It is said here rather than implied, because a
-    control that reads to three decimal places and acts in whole samples is a
-    number that is present, plausible and not quite what it says.
+    control that reads finer than it acts is a number that is present,
+    plausible and not quite what it says. This one does read finer than it
+    acts: `ControlText::offsetStepMs` is a hundredth of a millisecond and
+    `formatOffsetMs` prints two decimals, so at 48 kHz the readout resolves
+    about half a sample and a figure of 0.01 ms arrives at the audio thread as
+    no offset at all. The first version of this paragraph said three decimal
+    places, which is the kind of figure beside an argument that a reader checks
+    the comment against.
 
     PLUS OR MINUS 500 ms, WHICH NO REFERENCE PUBLISHES. It is a choice. It
     covers a microphone array at a few tenths of a millisecond, a Haas double
@@ -195,10 +201,34 @@ namespace TrackOffset
         parses the attribute, because `Research/BACKLOG.md` carries an open
         question about exactly this: a hand typed `nan` in a project file
         silences a strip, and the stereo width is the only attribute in the
-        file guarded against it. A NaN offset would be worse than a silent
-        strip rather than better, because every comparison against it is false:
+        file guarded against it.
+
+        A NaN offset is worse than a silent strip rather than better, and what
+        it actually does is **not** what the first four copies of this
+        paragraph said. They said every comparison against a NaN is false, so
         the clip span test would reject every sample and the strip would play
-        nothing, with a control reading a figure that looks like a number. */
+        nothing. The first half is true and the conclusion is backwards: both
+        span tests are written as refusals, so comparisons that are all false
+        mean the sample is **accepted**, not rejected. An audit measured where
+        that goes, in `Tests/TrackOffsetProbe.cpp`:
+
+        - the per sample test accepts a NaN beat
+        - the range test in front of the read accepts the NaN frame it produces
+        - `ClipResampler::read` at a NaN position casts it to an int, which is
+          undefined, and then adds a tap offset to the `-2147483648` that comes
+          out of that, which is a signed overflow. The sanitized build halts on
+          it at `ClipResampler.h:839`
+
+        So the outcome the old paragraph named is roughly what a release build
+        happens to do, because `INT_MIN` fails the kernel's own bounds test and
+        every tap is dropped. It arrives there through undefined behaviour on
+        the audio thread rather than through a refusal, and a reader who
+        checked the stated mechanism would have found it false and been free to
+        conclude the guard was belt and braces. It is not: it is the only thing
+        between a hand edited attribute and that path. The two span tests below
+        now refuse a NaN themselves, so the defined behaviour is the one the
+        paragraph always claimed, and this guard and that refusal are both kept
+        rather than one being trusted to cover the other. */
     inline double clampMs (double ms) noexcept
     {
         if (! (ms == ms))
@@ -356,5 +386,55 @@ namespace TrackOffset
     inline double beatRead (double blockBeat, double shiftInBeats) noexcept
     {
         return blockBeat - shiftInBeats;
+    }
+
+    //==========================================================================
+    /** THE TWO SPAN TESTS, WHICH HAVE TO AGREE WITH EACH OTHER AND WITH THE
+        WINDOW, and which were a pair of comparisons written out in the engine
+        until this audit moved them here.
+
+        `renderAudioClips` asks two questions about every clip. Once per clip:
+        could this block reach the span at all, given the widened window?
+        Then, once per sample: does this insert's read position land inside it?
+        The second is the one that decides what is heard and the first is only
+        there to skip clips cheaply, so the first must never refuse a clip the
+        second would have read. That is the whole contract, and it is three
+        facts about four comparison operators: nothing in it is arithmetic,
+        which is exactly why it went untested for as long as it was two `if`
+        statements in a six thousand line file.
+
+        They are here for the same reason `shiftBeats` and `beatRead` are. A
+        comparison that is a decision is a decision, and this one cannot
+        announce a mistake: widen the refusal by one sample and the front or
+        the back of a clip is silence, with no click, no error and nothing on
+        screen. `TrackOffsetTest` asserts the implication directly, with clip
+        edges placed exactly on the beats an insert reads, because a randomly
+        generated edge lands on a boundary with probability zero and the
+        boundary is the whole of what these say.
+
+        **Written as what is accepted rather than as what is refused, and that
+        is the second half of the correction above.** The engine had
+        `if (clipEnd <= lo || clip.start > hi) continue;` and
+        `if (beat < clip.start || beat >= clipEnd) continue;`. For any pair of
+        ordinary numbers those are these functions negated, exactly. For a NaN
+        they are not: a refusal built from comparisons that are all false
+        refuses nothing, so a NaN read position was accepted by both tests and
+        handed to `ClipResampler::read`, which is undefined for it. Phrased as
+        an acceptance, a NaN fails to be accepted and the sample is skipped,
+        which is the behaviour every comment here claimed it already had. */
+    inline bool spanCouldBeRead (double clipStart, double clipEnd,
+                                 double lowestBeat, double highestBeat) noexcept
+    {
+        return clipEnd > lowestBeat && clipStart <= highestBeat;
+    }
+
+    /** Whether one insert's read position lands inside one clip.
+
+        Half open, taking the start and not the end, because a clip's end is
+        the next clip's start and a beat on the join belongs to one of them and
+        not to both. */
+    inline bool spanHoldsBeat (double beat, double clipStart, double clipEnd) noexcept
+    {
+        return beat >= clipStart && beat < clipEnd;
     }
 }

@@ -44,11 +44,15 @@
 //     fails exactly here.
 //
 //   * A FIGURE THAT IS NOT A FIGURE READS AS NO OFFSET. A NaN arrives from a
-//     hand edited project file, and every comparison against a NaN is false,
-//     so a NaN read position would make the clip span test reject every sample
-//     and the strip would play nothing at all while its control showed
-//     something that looks like a number. Research/BACKLOG.md carries an open
-//     question about this across the rest of the file.
+//     hand edited project file, and every comparison against a NaN is false.
+//     What follows from that was written backwards here and in three comments
+//     in Source until an audit measured it: both span tests were written as
+//     refusals, and a refusal built out of comparisons that are all false
+//     refuses nothing, so a NaN read position was ACCEPTED by both and handed
+//     to ClipResampler::read, which casts it to an int and then overflows that
+//     int. Tests/TrackOffsetProbe.cpp reproduces all three steps.
+//     Research/BACKLOG.md carries an open question about NaN attributes across
+//     the rest of the file.
 //
 //   * THE SUM IS NOT CLAMPED AT ZERO. The compensation is never negative and
 //     the user's offset may be either sign, and a clamp at zero would silently
@@ -364,9 +368,11 @@ int main()
 
         // The NaN has to be refused on the way to samples as well, which is the
         // path the audio thread is actually on. A NaN multiplied through would
-        // arrive as a NaN read position, and every comparison against a NaN is
-        // false, so the clip span test would reject every sample and the strip
-        // would play nothing while its control showed a figure.
+        // arrive as a NaN read position, which section 9 below measures the
+        // real consequence of: the span tests accept it rather than refusing
+        // it, and it ends in an undefined cast inside the clip read. Both ends
+        // are guarded now and both are kept, because the point of a guard at
+        // the door is that nothing behind it has to be trusted.
         for (int r = 0; r < numRates; ++r)
         {
             check (TrackOffset::samplesFor (nan, rates[r]) == 0,
@@ -614,6 +620,230 @@ int main()
               || after.widest       != before.widest
               || after.totalLatency != before.totalLatency)
             fail ("an offset changed a delay line in the mixer");
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. The two span tests, which have to agree with each other and with the
+    //    window.
+    //
+    // `renderAudioClips` asks two questions. Once per clip: could this block
+    // reach the span at all, given the widened window. Then once per sample:
+    // does this insert's read position land inside it. The second decides what
+    // is heard and the first only exists to skip clips cheaply, so the first
+    // must never refuse a clip the second would have read.
+    //
+    // That is the one property, and until this audit it was reasoned rather
+    // than asserted, because both tests were a pair of comparisons written out
+    // in a six thousand line file that needs JUCE. There is nothing arithmetic
+    // in it: it is three facts about four comparison operators, and widening
+    // the refusal by one sample is the front or the back of a clip going
+    // silent with no click, no error and nothing on screen.
+    // -----------------------------------------------------------------------
+
+    // The operators themselves first, pinned one at a time, because a sweep
+    // over random spans lands on a boundary with probability zero and the
+    // boundary is the whole of what these say.
+    {
+        // Half open: a beat on the start is inside, a beat on the end is not,
+        // because a clip's end is the next clip's start and a beat on the join
+        // belongs to one of them and not to both.
+        check (TrackOffset::spanHoldsBeat (4.0, 4.0, 12.0),
+               "a beat exactly on a clip's start is not read, so one sample of its front is lost");
+        check (! TrackOffset::spanHoldsBeat (12.0, 4.0, 12.0),
+               "a beat exactly on a clip's end is read, so a join is read from both clips");
+        check (TrackOffset::spanHoldsBeat (11.999, 4.0, 12.0),
+               "a beat just inside a clip's end is not read");
+        check (! TrackOffset::spanHoldsBeat (3.999, 4.0, 12.0),
+               "a beat just before a clip's start is read");
+
+        // And the cheap test, whose two ends are not the same shape: a clip
+        // ending exactly on the lowest beat of the widened block has nothing
+        // left to contribute, because the per sample test is half open at that
+        // end, while a clip starting exactly on the highest beat has that one
+        // sample to contribute and must not be refused.
+        check (! TrackOffset::spanCouldBeRead (4.0, 12.0, 12.0, 20.0),
+               "a clip ending exactly on the block's lowest beat is still searched");
+        check (TrackOffset::spanCouldBeRead (4.0, 12.0, 11.999, 20.0),
+               "a clip ending a hair after the block's lowest beat is refused, and that hair "
+               "is a sample of its back edge");
+        check (TrackOffset::spanCouldBeRead (4.0, 12.0, 0.0, 4.0),
+               "a clip starting exactly on the block's highest beat is refused, and that is a "
+               "sample of its front edge gone silent");
+        check (! TrackOffset::spanCouldBeRead (4.0, 12.0, 0.0, 3.999),
+               "a clip starting after the block's highest beat is still searched");
+    }
+
+    // A NaN is refused by both, which is the correction this section was added
+    // for. Written as acceptances rather than as refusals for exactly this:
+    // every comparison against a NaN is false, so a refusal assembled out of
+    // them refuses nothing and a NaN was accepted twice and handed to the
+    // read. Tests/TrackOffsetProbe.cpp has the measurement of where that goes.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+
+        check (! TrackOffset::spanHoldsBeat (nan, 4.0, 12.0),
+               "a NaN read position is accepted by the per sample span test");
+        check (! TrackOffset::spanHoldsBeat (8.0, nan, 12.0),
+               "a clip with a NaN start is read");
+        check (! TrackOffset::spanHoldsBeat (8.0, 4.0, nan),
+               "a clip with a NaN end is read");
+        check (! TrackOffset::spanCouldBeRead (4.0, 12.0, nan, 20.0),
+               "a NaN lowest beat lets every clip through to the per sample read");
+        check (! TrackOffset::spanCouldBeRead (4.0, 12.0, 0.0, nan),
+               "a NaN highest beat lets every clip through to the per sample read");
+        check (! TrackOffset::spanCouldBeRead (nan, nan, 0.0, 20.0),
+               "a clip with a NaN span is searched");
+    }
+
+    // Then the implication, over the model of the loop that section 7 drives,
+    // with clip edges placed exactly on beats an insert reads rather than
+    // generated and hoped over. Three of the four clips per trial are built
+    // from a real read position for that reason: a clip whose front edge is
+    // exactly the last beat the block reaches is the case the cheap test is
+    // one operator away from refusing, and nothing random would ever produce
+    // it.
+    for (int trial = 0; trial < 3000; ++trial)
+    {
+        const double bpm  = uniform (20.0, 300.0);
+        const double rate = rates[uniformInt (0, numRates - 1)];
+        const double bps  = bpm / 60.0 / rate;
+
+        std::vector<int> shifts ((std::size_t) numInserts, 0);
+        TrackOffset::Window window;
+
+        for (int i = 0; i < numInserts; ++i)
+        {
+            const int compensation = uniformInt (0, 1) == 0 ? 0 : uniformInt (0, 9600);
+            const double ms = uniformInt (0, 2) == 0
+                                ? 0.0
+                                : uniform (-TrackOffset::limitMs, TrackOffset::limitMs);
+
+            shifts[(std::size_t) i] = TrackOffset::readShift (compensation,
+                                                              TrackOffset::samplesFor (ms, rate));
+            TrackOffset::widen (window, shifts[(std::size_t) i]);
+        }
+
+        // A small block, because deciding whether a clip is needed means
+        // asking every insert at every sample and this loop is the product of
+        // the two. The property does not depend on the block being long.
+        const int    blockSize = uniformInt (1, 64);
+        const double firstBeat = uniform (0.0, 10000.0);
+
+        const double lo = firstBeat - (double) window.back * bps;
+        const double hi = firstBeat + (double) (blockSize - 1) * bps
+                            + (double) window.forward * bps;
+
+        // One real read position to hang the awkward clips off.
+        const int    pickInsert = uniformInt (0, numInserts - 1);
+        const int    pickSample = uniformInt (0, blockSize - 1);
+        const double pickBeat
+            = TrackOffset::beatRead (firstBeat + (double) pickSample * bps,
+                                     TrackOffset::shiftBeats (shifts[(std::size_t) pickInsert], bps));
+
+        const double length = uniform (0.25, 32.0);
+
+        const double starts[] = { pickBeat,               // the beat is its first sample
+                                  pickBeat - length,      // the beat is exactly its end
+                                  pickBeat - length + bps,// the beat is its last sample
+                                  uniform (-32.0, 10032.0) };
+
+        for (const double clipStart : starts)
+        {
+            const double clipEnd = clipStart + length;
+
+            bool needed = false;
+
+            for (int i = 0; i < numInserts && ! needed; ++i)
+            {
+                const double shift = TrackOffset::shiftBeats (shifts[(std::size_t) i], bps);
+
+                for (int sample = 0; sample < blockSize; ++sample)
+                {
+                    const double beat
+                        = TrackOffset::beatRead (firstBeat + (double) sample * bps, shift);
+
+                    if (TrackOffset::spanHoldsBeat (beat, clipStart, clipEnd))
+                    {
+                        needed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (needed && ! TrackOffset::spanCouldBeRead (clipStart, clipEnd, lo, hi))
+                fail ("a clip the per sample read would have played was refused by the cheap "
+                      "test, which is silence at a clip edge with nothing to say so");
+        }
+    }
+
+    // And the measurement that says the check above can fail at all, which is
+    // the rule this project keeps: point it at something known to be wrong and
+    // require it to notice. A cheap test one sample tighter at each end has to
+    // refuse a clip the per sample read would have played, or nothing the loop
+    // above asserts means anything.
+    {
+        const double bps = 120.0 / 60.0 / 48000.0;
+        int caughtTooTight = 0;
+
+        for (int trial = 0; trial < 2000; ++trial)
+        {
+            const double firstBeat = uniform (0.0, 1000.0);
+            const int    blockSize = uniformInt (1, 64);
+            const double lo        = firstBeat;
+            const double hi        = firstBeat + (double) (blockSize - 1) * bps;
+
+            // A clip whose front edge is exactly the last beat of the block,
+            // which the honest test accepts and a tighter one refuses.
+            const double clipStart = hi;
+            const double clipEnd   = clipStart + 4.0;
+
+            if (TrackOffset::spanCouldBeRead (clipStart, clipEnd, lo, hi)
+                  && ! TrackOffset::spanCouldBeRead (clipStart, clipEnd, lo, hi - bps))
+                ++caughtTooTight;
+        }
+
+        check (caughtTooTight == 2000,
+               "the span check cannot tell a correct cheap test from one a sample too tight, so "
+               "it is not measuring anything");
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. The two published figures, pinned rather than left to the code to
+    //     define for itself.
+    //
+    // The travel is a choice and the header argues for it at length: it covers
+    // a microphone array at a few tenths of a millisecond, a Haas double at
+    // ten to thirty, and a feel nudge at one to twenty. Nothing asserted it.
+    // Mutating it upward survived every check in this file and every check in
+    // ControlTextTest, because both quantify over `limitMs` itself, and
+    // mutating it downward was caught only by a hardcoded sweep bound in a
+    // different file that does not say it is pinning anything. A published
+    // figure held up by a coincidence in another file is the shape CLAUDE.md
+    // asks for a check against.
+    // -----------------------------------------------------------------------
+    check (TrackOffset::limitMs == 500.0,
+           "the travel is not the plus or minus 500 ms the header publishes, and the argument "
+           "for that figure is in the header rather than in the code");
+
+    check (TrackOffset::defaultMs == 0.0,
+           "no offset is not zero milliseconds, which is what every project written before this "
+           "existed means by saying nothing");
+
+    // And the window's own defaults, on a window nothing has been folded into.
+    //
+    // The engine widens once per insert, so a default of -1 either way is
+    // invisible there: it is overtaken by the first non negative shift, and
+    // where every shift is negative it happens to be exactly tight, which was
+    // measured. Both survived the whole suite. What they break is the
+    // documented meaning of a `Window` that has been built and not widened,
+    // which is what the struct exists to define, and the existing unshifted
+    // mixer check cannot see it because it widens seventeen times first.
+    {
+        const TrackOffset::Window fresh;
+
+        check (fresh.back == 0 && fresh.forward == 0,
+               "a window nothing has been folded into already asks the clip search to look "
+               "outside its own block");
     }
 
     if (failures != 0)
