@@ -86,8 +86,14 @@
     it folds into is a whole sample figure. One sample at 48 kHz is 0.021 ms,
     which is seven millimetres of air, so the quantisation is far below the
     thing being corrected. It is said here rather than implied, because a
-    control that reads to three decimal places and acts in whole samples is a
-    number that is present, plausible and not quite what it says.
+    control that reads finer than it acts is a number that is present,
+    plausible and not quite what it says. This one does read finer than it
+    acts: `ControlText::offsetStepMs` is a hundredth of a millisecond and
+    `formatOffsetMs` prints two decimals, so at 48 kHz the readout resolves
+    about half a sample and a figure of 0.01 ms arrives at the audio thread as
+    no offset at all. The first version of this paragraph said three decimal
+    places, which is the kind of figure beside an argument that a reader checks
+    the comment against.
 
     PLUS OR MINUS 500 ms, WHICH NO REFERENCE PUBLISHES. It is a choice. It
     covers a microphone array at a few tenths of a millisecond, a Haas double

@@ -24,9 +24,228 @@ path, it adds a field to the file format, and it is per insert. Every one of
 those is on the auditor's list, and a read position that moves the wrong way
 is silence where the music was rather than a wrong number.
 
-### Status
+### The fault: a NaN read position was ACCEPTED by both span tests, not refused
 
-In progress.
+Four comments said the same thing, and the first half of it is true:
+
+> every comparison against a NaN is false, so the clip span test would reject
+> every sample and the strip would play nothing
+
+The conclusion is backwards. Both span tests in `renderAudioClips` were written
+as **refusals**, and a refusal assembled out of comparisons that are all false
+refuses nothing:
+
+```cpp
+if (clipEnd <= lo || clip.start > hi)      continue;   // once per clip
+if (beat < clip.start || beat >= clipEnd)  continue;   // once per sample
+```
+
+Against a NaN every one of those four comparisons is false, so the condition is
+false, so **nothing is skipped**. The NaN beat produces a NaN source time and a
+NaN frame, and the range test in front of the read has the same shape and the
+same consequence, so the NaN reaches `ClipResampler::read`. There it is cast to
+an int, which is undefined, and the tap loop adds a negative offset to the
+`-2147483648` that comes out of the cast, which is a signed overflow. Measured,
+with exactly the suite's own flags:
+
+```
+Source/ClipResampler.h:839:19: runtime error: signed integer overflow:
+  -2147483648 + -47 cannot be represented in type 'int'
+```
+
+So three tests in a row accept a NaN and the fourth thing it touches is
+undefined behaviour on the audio thread.
+
+**What saves it in a release build is the kernel's own bounds test**, which
+drops every tap because `centre + i` is nowhere near the buffer, so the read
+returns silence and the outcome the old comment named is roughly what somebody
+would observe. That is why this survived: the prediction was right about the
+symptom and wrong about the mechanism, and the mechanism is the part a reader
+checks. A reader who checked it found it false and was free to conclude the NaN
+guard in `clampMs` was belt and braces. It is not: it is the only thing between
+a hand edited `offsetMs` and that path, and `Research/BACKLOG.md` already
+carries an open question about NaN attributes across the rest of the loader,
+which is to say the guard may be the only thing standing there for a while yet.
+
+CLAUDE.md already records the same shape twice: "a comment that says the
+opposite of the code", which it says two real latency bugs both had, and the
+dithering note that "a NaN in the history makes every correction after it a NaN
+and then the cast to an integer undefined", which is this exact ending reached
+from a different direction.
+
+### What was done about it
+
+The two span tests are now `TrackOffset::spanCouldBeRead` and
+`TrackOffset::spanHoldsBeat`, **written as acceptances rather than as
+refusals**, which is the whole of the fix: a NaN fails to be accepted and the
+sample is skipped, so the defined behaviour is the one every comment claimed it
+already had. The range test in front of the read is turned round the same way,
+because it is the one call site that can reach `ClipResampler::read`.
+
+For every pair of ordinary numbers an acceptance is the old refusal negated
+exactly, and that is measured rather than asserted: the probe sweeps 1801
+positions across both tests and finds no disagreement. A NaN is the only
+behaviour change.
+
+They live in the header beside `shiftBeats` and `beatRead`, and for the reason
+those two are there: a comparison that is a decision is a decision, and this one
+cannot announce a mistake. Widen the refusal by one sample and the front or the
+back of a clip is silent, with no click, no error and nothing on screen.
+
+`Tests/TrackOffsetProbe.cpp` keeps the measurement. It is a probe and not a
+test because the third thing it measures halts a sanitized build, which is the
+finding, and `run.sh` does not run `*Probe.cpp`. The shipped comparisons are
+copied into it character for character rather than reimplemented: CLAUDE.md
+records that a probe demonstrating a fault against its own reimplementation of
+the code demonstrates nothing.
+
+Four copies of the wrong conclusion are corrected, in `TrackOffset.h`,
+`AudioEngine.cpp`, `AudioEngine.h` and `TrackOffsetTest.cpp`.
+
+### What was weaker than it looked, and is not now
+
+`TrackOffsetTest` was a strong file: it asserts direction, bit identity against
+the behaviour before the feature, the same amount of time at every rate, a
+symmetric rounding, the travel, the sum, containment of every read beat in the
+widened window over twenty thousand random mixers, and the real
+`LatencyGraph::compute` either side of every offset the control can produce.
+Three things were outside it.
+
+- **The implication the two span tests rest on.** Containment says every read
+  beat is inside the widened window. What `renderAudioClips` actually does with
+  that is compare a CLIP's span against the window, and the step from one to
+  the other is three facts about four comparison operators. It was reasoned
+  and the reasoning is correct; nothing asserted it, because both comparisons
+  were inline in a file that needs JUCE. Section 9 asserts it directly, with
+  clip edges placed exactly on beats an insert reads, three of the four clips
+  per trial, because a randomly generated edge lands on a boundary with
+  probability zero and the boundary is the whole of what these say. It ends by
+  requiring the check to notice a cheap test one sample too tight, so that a
+  pass means something.
+- **The published travel.** `limitMs` is a choice the header argues for over
+  five lines and no assertion pinned it. Mutating it UPWARD survived every
+  check in both test files, because both quantify over `limitMs` itself.
+  Mutating it downward was caught, by a hardcoded `-50000 .. 50000` sweep bound
+  in `ControlTextTest` that does not say it is pinning anything. A published
+  figure held up by a coincidence in another file is what CLAUDE.md asks for a
+  check against. Pinned in section 10.
+- **`Window`'s own defaults.** A default of `-1` in either direction survived
+  the whole suite. In the engine it is invisible: `widen` runs once per insert,
+  so the first non negative shift overtakes it, and where every shift is
+  negative `-1` happens to be exactly tight, since shifts are whole samples.
+  Measured, and it is a no-op in the engine as it stands. What it breaks is the
+  documented meaning of a `Window` that has been built and not widened, which
+  is what the struct exists to define, and the existing unshifted mixer check
+  cannot see it because it widens seventeen times before looking. Section 10
+  asserts the default on a fresh one.
+
+### Mutation testing: 36 tried, 33 caught
+
+`Research/track-offset-audit-mutations.py`, a second harness rather than an
+extension of the author's own, because the auditor must not be the author and a
+harness is an argument as much as the code is: a run that reuses the author's
+choice of what to break inherits the author's idea of what could go wrong. It
+aims at the lines #132's own thirty three never pointed at, and at the pair
+this audit moved into the header.
+
+Three survived, all genuine no-ops with measured reasons, and all three
+recorded in the harness:
+
+- **the ceiling in samples dropped**, and the same clamp with only its late end
+  kept. `clampMs` has already bounded the figure to the travel by the time the
+  round happens, so `samples` can never leave `[-ceiling, ceiling]` and neither
+  half of that clamp can fire. The header already says it is a guard against a
+  future rate rather than against anything reachable today. Recorded rather
+  than closed: the only test that could catch it would have to assert on a code
+  path no caller can reach.
+- **the rate guard widened from `> 0.0` to `>= 0.0`.** A rate of zero that gets
+  past the guard multiplies through to zero samples against a ceiling of zero,
+  so the answer is the zero the guard returns. A negative rate and a NaN rate
+  are both still refused, because `!(x >= 0.0)` is true for either. The
+  mutation changes the route to the answer and not the answer.
+
+**And one of this run's own predictions was wrong, which is kept rather than
+deleted.** A forward reach widened by the magnitude of any shift rather than
+only a negative one was predicted a no-op, on the argument that a window wider
+than it needs to be only admits clips the per sample test then rejects. That
+argument is true and it is not why the mutation behaves as it does: it was
+CAUGHT, by section 1's identity check that the window is exactly the old
+`widestClipDelay` loop when no offset is set, which fires on any positive
+compensation. A correct verdict reached through an argument that does not hold
+is the shape CLAUDE.md records at the tuner's ring, and it is how a fault
+survives the next reader, so the wrong prediction stays in the harness with its
+correction beside it.
+
+The two mutations that write either span test back as the refusal it replaced
+are now caught, by the NaN assertions, and before this run they were not.
+
+### What was checked and found sound
+
+Everything else, and the list is worth having because the next night should not
+repeat it.
+
+- **The arithmetic.** No fault, which is also what #132's own audit found. The
+  clamp, the conversion to samples and back, the rounding, the sum, the sign
+  convention and the window are all what they say.
+- **The search window is sufficient for any block, not just an evenly spaced
+  one.** The engine takes the minimum and maximum over the block's own beats,
+  so the widened span is `[min - back, max + forward]` and the extreme read
+  positions are `min - max(shift)` and `max - min(shift)`, which are exactly
+  those two. It holds at a loop wrap, where the block is not monotonic at all
+  and the span merely becomes conservative. `TrackOffsetTest`'s model assumes a
+  monotonic block, which is a faithful special case rather than a weakness.
+- **Both call sites of `renderAudioClips` are behind `sequencing`,** and the
+  live one is behind the device callback's `offlineActive` early return, so the
+  render latch cannot be read by the live path and `renderOffsetSamples` is
+  written before anything reads it. The one early `return false` in
+  `renderOffline` is ahead of `offlineActive.store (true)`, so the flag cannot
+  stick and silence the studio.
+- **One reader of `clipDelaySamples`,** and the offset is folded into the shift
+  at that one place, so nothing else in the engine can disagree about where an
+  insert reads.
+- **The four things new state needs.** Saved for every insert including the
+  master, restored through the engine so the travel and the NaN are resolved by
+  the one function that owns them, reset at `i = 0` rather than at 1 in
+  `resetEngine`, and not captured for undo, which matches every other mixer
+  control. The load loop's `isPositiveAndBelow (i, kNumInserts)` admits insert
+  0, which the header's "it applies on insert 0 like any other" claim depends
+  on.
+- **A late strip loses that much off the end of a bounce, and it is not a
+  divergence.** `renderAudioClips` runs only while the render is inside the
+  song, and live playback loses the same material because the transport wraps
+  at the end of the song. #132 states it and `Research/BACKLOG.md` carries the
+  fix as still to do.
+- **The figures in the prose.** A foot of air at 0.888 ms, a first null at
+  563 Hz, one sample at 48 kHz as 0.0208 ms and 7.1 mm, `limitMs` at 768 kHz as
+  384000 samples, a tenth of a millisecond as a null at 5 kHz: all correct.
+- **The UI.** The drag discipline writes on the gesture's end, a typed figure
+  applies at once, and the panel refreshes from the engine with
+  `dontSendNotification` so that showing a figure is not a change to it.
+
+### One comment corrected beyond the four
+
+`TrackOffset.h` justified its quantisation note with "a control that reads to
+three decimal places and acts in whole samples". The control reads to two:
+`ControlText::offsetStepMs` is 0.01 and `formatOffsetMs` prints `%+.2f`. The
+argument is unaffected and the figure beside it was wrong, which is the thing a
+reader checks the comment against.
+
+### What is still not covered
+
+- `renderAudioClips` itself. The span tests, the window and the shift are all
+  in the header and tested now, and the loop that calls them needs JUCE and a
+  device. What is left unasserted there is the order of the calls, not their
+  content.
+- The project file, which needs JUCE to parse XML. The reset, the save and the
+  load were read rather than executed.
+- The cross test between `LatencyGraph` and `TrackOffset`, which #132 recorded
+  as belonging to the session that owns the graph. `LatencyGraph.h` is held by
+  #72 and is untouched here.
+- `Fx/Unit.h`, found while picking a target: a JUCE free header with no test at
+  all and, today, no caller anywhere in `Source`. It is the control table every
+  effect's patch is meant to be saved through, and the first effect built on it
+  will be the first thing to find out whether it works. Worth a night of its
+  own once something uses it.
 
 ---
 
