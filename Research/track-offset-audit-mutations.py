@@ -236,6 +236,49 @@ MUTATIONS = [
      '        return parseFigure (text, "ms", -travelMs, travelMs);',
      '        return parseFigure (text, "ms", -travelMs, 0.0);'),
 
+    # ---- the two span tests, moved into the header by this audit ----------
+    ('the cheap test refuses a clip starting on the block\'s last beat',
+     'one sample of the front edge of a clip goes silent, and only when it starts there',
+     'TrackOffset.h',
+     '        return clipEnd > lowestBeat && clipStart <= highestBeat;',
+     '        return clipEnd > lowestBeat && clipStart < highestBeat;'),
+
+    ('the cheap test keeps a clip ending on the block\'s first beat',
+     'nothing audible: a clip the per sample test will reject anyway is searched',
+     'TrackOffset.h',
+     '        return clipEnd > lowestBeat && clipStart <= highestBeat;',
+     '        return clipEnd >= lowestBeat && clipStart <= highestBeat;'),
+
+    ('the cheap test needs only one end to agree',
+     'every clip in the project is read per sample, at every block, forever',
+     'TrackOffset.h',
+     '        return clipEnd > lowestBeat && clipStart <= highestBeat;',
+     '        return clipEnd > lowestBeat || clipStart <= highestBeat;'),
+
+    ('the cheap test is written as the refusal it replaced',
+     'exactly what shipped: a NaN window lets every clip through to the read',
+     'TrackOffset.h',
+     '        return clipEnd > lowestBeat && clipStart <= highestBeat;',
+     '        return ! (clipEnd <= lowestBeat || clipStart > highestBeat);'),
+
+    ('the per sample test drops a beat on a clip\'s start',
+     'the first sample of every clip is silent, at every offset including none',
+     'TrackOffset.h',
+     '        return beat >= clipStart && beat < clipEnd;',
+     '        return beat > clipStart && beat < clipEnd;'),
+
+    ('the per sample test takes a beat on a clip\'s end',
+     'a comp join is read from both takes for one sample, which is a click at every join',
+     'TrackOffset.h',
+     '        return beat >= clipStart && beat < clipEnd;',
+     '        return beat >= clipStart && beat <= clipEnd;'),
+
+    ('the per sample test is written as the refusal it replaced',
+     'exactly what shipped: a NaN read position is accepted and handed to the clip read',
+     'TrackOffset.h',
+     '        return beat >= clipStart && beat < clipEnd;',
+     '        return ! (beat < clipStart || beat >= clipEnd);'),
+
     ('the offset parser clamps to a tenth of the travel',
      'a figure typed from a neighbouring strip\'s readout is not the figure that arrives',
      'ControlText.h',
@@ -260,12 +303,22 @@ EXPECTED_SURVIVORS = {
         'anything below zero. So the mutation changes the route to the answer and not the '
         'answer',
 
-    'the window reaches forward by the size of any shift':
-        'MEASURED, and it is the one direction of this that is safe. A window wider than '
-        'it needs to be only admits clips the per sample span test then rejects, so it '
-        'costs a few comparisons and changes no sample. The test asserts containment, '
-        'which is the property that matters, and deliberately does not assert that the '
-        'window is tight. Written down so the next reader does not mistake it for a hole',
+    # 'the window reaches forward by the size of any shift' was PREDICTED here as
+    # a no-op and was CAUGHT, and the wrong prediction is kept rather than
+    # deleted because it is the same mistake this audit's main finding is about:
+    # a verdict reached from an argument that does not hold. The argument was
+    # that a window wider than it needs to be changes no sample, which is true.
+    # What it missed is that section 1 of TrackOffsetTest asserts the window is
+    # EXACTLY the old `widestClipDelay` loop when no offsets are set, so a
+    # forward reach that fires on a positive compensation is caught by an
+    # identity check rather than by the containment check it was reasoned
+    # about. Tightness is pinned where it matters and not in general.
+
+    'the ceiling in samples catches the late end only':
+        'MEASURED, and the same unreachable clamp as index 0 seen from one end. `clampMs` '
+        'has already bounded the figure to the travel, so `samples` is never below '
+        '-ceiling either, and dropping the lower half of a clamp that cannot fire is still '
+        'a clamp that cannot fire. Recorded with index 0 rather than closed separately',
 }
 
 
