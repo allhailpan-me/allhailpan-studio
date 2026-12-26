@@ -26,6 +26,7 @@
 #include "StripInput.h"
 #include "SlotMix.h"
 #include "StereoWidth.h"
+#include "TrackOffset.h"
 #include "MeterTap.h"
 #include "FxMove.h"
 #include "MeterBallistics.h"
@@ -446,7 +447,34 @@ public:
         // this mixer: a brace initialised list of two would leave sends 2
         // upward switched off, and nothing would say so.
         std::array<std::atomic<bool>, kNumSends> sendOff {};
+
+        // How far this strip's arrangement audio is shifted in time, in
+        // milliseconds, positive for later. TrackOffset.h has what the
+        // references call this, why it is stored as time rather than as a
+        // sample count, why it reaches no live input and why the compensation
+        // graph is never told about it.
+        //
+        // Stored as the figure the user typed rather than as the sample count
+        // the audio thread uses, which is the opposite discipline to the three
+        // inverted fields above and for a reason worth keeping beside the
+        // field: a sample count means a different amount of time at every
+        // sample rate, so a project written at 48 kHz and opened at 96 kHz
+        // would have every offset in it halved with nothing on screen to say
+        // so. The conversion happens once per block in renderAudioClips.
+        //
+        // Value initialised, which is TrackOffset::defaultMs and therefore no
+        // offset at all, and that has to be what an .ahp written before this
+        // existed means by saying nothing, what a fresh insert starts at and
+        // what a cleared mixer comes out as. The static_assert below is what
+        // keeps those three facts from drifting apart, as the three above it
+        // do for their own defaults.
+        std::atomic<float> timeOffsetMs { 0.0f };
     };
+
+    static_assert (TrackOffset::defaultMs == 0.0,
+                   "a value initialised timeOffsetMs must be no offset at all: it is what an "
+                   "older project, a fresh insert and a cleared mixer all come out as, and all "
+                   "three have to read exactly the positions this studio has always read");
 
     static_assert (SendEnable::defaultEnabled,
                    "sendOff stores the inverse of the switch so that a value initialised false "
@@ -529,6 +557,34 @@ public:
         solo depends on. */
     void   setInsertWidth (int insert, double width) noexcept;
     double getInsertWidth (int insert) const noexcept;
+
+    /** How far one strip's arrangement audio is shifted in time, in
+        milliseconds, positive for later. See TrackOffset.h.
+
+        Through the engine rather than by writing the atomic, for the same
+        reason as the width beside it: this one resolves rather than trusts, so
+        a file carrying a figure outside the travel, or one that is not a
+        number at all, becomes an offset this studio can read rather than a NaN
+        that makes every comparison against the read position false and plays
+        nothing at all.
+
+        **Accepted on every insert including the master**, which the trim and
+        the polarity above are not, and the difference is the point rather than
+        an oversight. Those two are a gain and a flip on everything summed into
+        the master, which is the whole mix. This is not: a playlist track can
+        be routed to the master insert, the studio draws that destination as
+        "Master", and an offset there shifts exactly the clips routed there and
+        nothing else. There is no asymmetry to protect against.
+
+        **No graph lock and no `updateLatency`, and that is the heart of why
+        this feature is cheap.** Nothing else in the project moves when one
+        strip is offset, so there is nothing for `LatencyGraph` to recompute.
+        It is asserted by the test rather than left as a convention, because
+        the symptom of getting it wrong is tracks sitting a few milliseconds
+        apart with nothing erroring, which CLAUDE.md names as the calculation
+        here least able to announce that it is wrong. */
+    void   setInsertTimeOffsetMs (int insert, double ms) noexcept;
+    double getInsertTimeOffsetMs (int insert) const noexcept;
 
     /** The VCA masters: which one scales a strip, and where each one sits.
 

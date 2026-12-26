@@ -60,6 +60,7 @@
 // ---------------------------------------------------------------------------
 
 #include "ControlText.h"
+#include "TrackOffset.h"
 
 #include "FaderLaw.h"
 #include "PanLaw.h"
@@ -1585,6 +1586,116 @@ int main()
                    "the step sweep cannot see the 0.001 step the fader shipped with, so it is asserting nothing");
             std::printf ("  the 0.001 step an audit removed moves %d of 2001 figures\n", moved);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 18. The time offset readout and its parser. TrackOffset.h carries what
+    //     the control means; this is about the text layer only.
+    //
+    //     Three things that could each be wrong on their own: the printer
+    //     keeping exactly one spelling of zero at two decimal places rather
+    //     than one, the parser taking "ms" and refusing every other unit, and
+    //     the round trip over the whole travel at the readout's own
+    //     quantisation.
+    {
+        const double travel = TrackOffset::limitMs;
+
+        // One spelling of zero, at the precision this printer actually uses.
+        // The guard it shares with the decibel printer was written for one
+        // decimal place, so a second decimal is exactly where a guard that
+        // compares against a literal would stop working.
+        checkText (ControlText::formatOffsetMs (0.0),    "0.00", "an offset at none does not print 0.00");
+        checkText (ControlText::formatOffsetMs (-0.0),   "0.00", "a negative zero offset prints a sign");
+        checkText (ControlText::formatOffsetMs (-0.004), "0.00", "an offset rounding to zero from below prints a sign");
+        checkText (ControlText::formatOffsetMs (0.004),  "0.00", "an offset rounding to zero from above prints a sign");
+
+        // And signed everywhere else, which is the whole of what a reader needs
+        // from it: late and early are opposite instructions.
+        checkText (ControlText::formatOffsetMs (12.5),  "+12.50", "a late offset does not print its sign");
+        checkText (ControlText::formatOffsetMs (-12.5), "-12.50", "an early offset does not print its sign");
+
+        for (int i = 0; i < 4001; ++i)
+        {
+            const double ms = -travel + 2.0 * travel * (double) i / 4000.0;
+            const auto printed = ControlText::formatOffsetMs (ms);
+
+            if (printed == "+0.00" || printed == "-0.00")
+                fail ("an offset prints a signed zero: \"" + printed + "\"");
+
+            if (ms > 0.005 && printed[0] != '+')
+                fail ("a late offset does not print a leading plus: \"" + printed + "\"");
+        }
+
+        // The unit, which is the one thing this parser does that the decibel
+        // one does not. Refusing a figure nobody can be sure of leaves the
+        // control where it was, which is the right answer: reading "12.5 s" as
+        // 12.5 would be a thousandth of what somebody asked for.
+        check (ControlText::parseOffsetMs ("12.5", travel).has_value(),
+               "a bare figure is refused");
+        check (ControlText::parseOffsetMs ("12.5 ms", travel).has_value(),
+               "the figure with its own unit is refused");
+        check (ControlText::parseOffsetMs ("12.5ms", travel).has_value(),
+               "the figure with its unit against it is refused");
+        check (ControlText::parseOffsetMs ("12.5 MS", travel).has_value(),
+               "the unit in capitals is refused");
+        check (! ControlText::parseOffsetMs ("12.5 s", travel).has_value(),
+               "seconds are read as milliseconds, which is a thousandth of what was asked for");
+        check (! ControlText::parseOffsetMs ("12.5 dB", travel).has_value(),
+               "a decibel figure is accepted as a time");
+        check (! ControlText::parseOffsetMs ("ms", travel).has_value(),
+               "a unit with no figure is accepted");
+        check (! ControlText::parseOffsetMs ("0x10", travel).has_value(),
+               "a hexadecimal figure is accepted, so a stray x sets a time nobody asked for");
+
+        // The travel, clamped at both ends the way every other control in this
+        // header clamps rather than refusing.
+        if (const auto past = ControlText::parseOffsetMs ("9000", travel))
+            checkClose (*past, travel, 1.0e-12, "a figure past the travel did not clamp to it");
+        else
+            fail ("a figure past the travel was refused rather than clamped");
+
+        if (const auto past = ControlText::parseOffsetMs ("-9000", travel))
+            checkClose (*past, -travel, 1.0e-12, "a figure past the travel did not clamp to it");
+        else
+            fail ("a figure past the travel was refused rather than clamped");
+
+        // And the round trip, at the readout's own quantisation, over the
+        // whole travel in both directions.
+        for (int hundredths = -50000; hundredths <= 50000; hundredths += 7)
+        {
+            const double ms = (double) hundredths / 100.0;
+            const std::string printed = ControlText::formatOffsetMs (ms);
+            const auto parsed = ControlText::parseOffsetMs (printed, travel);
+
+            if (! parsed.has_value())
+            {
+                fail ("the offset readout printed something its parser refuses: \"" + printed + "\"");
+                continue;
+            }
+
+            checkClose (*parsed, ms, 1.0e-9, "an offset figure does not come back as itself");
+            checkText (ControlText::formatOffsetMs (*parsed), printed,
+                       "printing a parsed offset does not give the readout back");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 19. The shared spelling of zero, on its own, because two printers now
+    //     depend on it and it has to leave everything that is not a plain
+    //     printed figure alone.
+    {
+        checkText (ControlText::oneSpellingOfZero ("-0.0"),   "0.0",   "a signed zero at one decimal survives");
+        checkText (ControlText::oneSpellingOfZero ("+0.000"), "0.000", "a signed zero at three decimals survives");
+        checkText (ControlText::oneSpellingOfZero ("-0"),     "0",     "a signed zero with no point survives");
+        checkText (ControlText::oneSpellingOfZero ("0.0"),    "0.0",   "an unsigned zero was altered");
+        checkText (ControlText::oneSpellingOfZero ("-6.0"),   "-6.0",  "a real negative figure lost its sign");
+        checkText (ControlText::oneSpellingOfZero ("-0.1"),   "-0.1",  "a small negative figure lost its sign");
+        checkText (ControlText::oneSpellingOfZero ("+0.01"),  "+0.01", "a small positive figure lost its sign");
+
+        // The one that matters for the fader: `-inf` is a figure this header
+        // prints on purpose and it is not a zero, whatever its digits do.
+        checkText (ControlText::oneSpellingOfZero ("-inf"), "-inf", "the closed fader lost its sign");
+        checkText (ControlText::oneSpellingOfZero (""),     "",     "an empty string was altered");
     }
 
     if (failures == 0)

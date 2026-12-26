@@ -1528,6 +1528,41 @@ double AudioEngine::getInsertWidth (int index) const noexcept
     return (double) controls[(size_t) index].width.load();
 }
 
+void AudioEngine::setInsertTimeOffsetMs (int index, double ms) noexcept
+{
+    // Every insert, the master included, which is the one place this differs
+    // from the trim and the polarity. See the declaration for why the master's
+    // exemption from those does not transfer to this.
+    if (index < 0 || index >= kNumInserts)
+        return;
+
+    // Resolved rather than clamped, for the same reason the width above gives:
+    // the project loader comes through here too and a file is not a control.
+    // An attribute that is not a number reads back as a NaN, every comparison
+    // against which is false, and a NaN in the read position would make the
+    // clip span test reject every sample, so the strip would play nothing at
+    // all while its control showed a figure that looks like a number.
+    controls[(size_t) index].timeOffsetMs.store ((float) TrackOffset::clampMs (ms));
+
+    // No graph lock and no updateLatency, and this is the one place that claim
+    // is made in code rather than in prose, so it is worth saying why rather
+    // than only that it is so. Nothing else in the project moves when one
+    // strip is offset: the shift is applied where that insert's own clips are
+    // read, so no other path's length changes and the answer the graph would
+    // recompute is the answer it already holds. TrackOffsetTest asserts it by
+    // computing the graph either side of a change, because the symptom of
+    // being wrong about it is tracks a few milliseconds apart with nothing
+    // erroring.
+}
+
+double AudioEngine::getInsertTimeOffsetMs (int index) const noexcept
+{
+    if (index < 0 || index >= kNumInserts)
+        return TrackOffset::defaultMs;
+
+    return (double) controls[(size_t) index].timeOffsetMs.load();
+}
+
 void AudioEngine::setInsertPolarity (int index, int channel, bool shouldInvert) noexcept
 {
     if (index <= 0 || index >= kNumInserts)
@@ -3976,10 +4011,44 @@ void AudioEngine::renderAudioClips (int numSamples)
         hi = std::max (hi, blockBeats[(size_t) i]);
     }
 
-    int widestClipDelay = 0;
-    for (auto& d : clipDelaySamples)
-        widestClipDelay = std::max (widestClipDelay, d.load());
-    lo -= widestClipDelay * beatsPerSample;
+    // EVERY INSERT'S READ SHIFT, COMPENSATION AND THE USER'S OFFSET TOGETHER,
+    // resolved once per block rather than once per clip, because several clips
+    // can land on one insert and the conversion from milliseconds to samples
+    // involves a rounding.
+    //
+    // A stack array of seventeen ints, which allocates nothing: this runs on
+    // the audio thread. The offset is converted here rather than published as a
+    // second atomic beside the one the user's figure lives in, because a
+    // published copy would need re-resolving whenever the device's sample rate
+    // changed, and a rate change that forgot to do it would leave every offset
+    // in the project meaning the wrong amount of time with nothing to say so.
+    // One source of truth and one multiply per insert per block.
+    std::array<int, (size_t) kNumInserts> insertReadShift {};
+    TrackOffset::Window searchWindow;
+
+    for (int i = 0; i < kNumInserts; ++i)
+    {
+        insertReadShift[(size_t) i]
+            = TrackOffset::readShift (clipDelaySamples[(size_t) i].load(),
+                                      TrackOffset::samplesFor ((double) controls[(size_t) i].timeOffsetMs.load(),
+                                                               sampleRate));
+
+        TrackOffset::widen (searchWindow, insertReadShift[(size_t) i]);
+    }
+
+    // WHICH CLIPS ARE WORTH READING, widened in both directions rather than
+    // one. The search below rejects a clip whose span misses the block's own
+    // beats, and a shifted read asks for beats the block does not contain, so
+    // a clip the unshifted comparison would reject can still be needed.
+    //
+    // `back` is what this studio has always had: compensation is never
+    // negative, so the read only ever reached backwards. `forward` is new with
+    // the offset and is zero in every project that has none, which is what
+    // keeps this line bit identical for anybody who never touches the control.
+    // Getting the new direction wrong is not a wrong number: it is the front
+    // of a clip missing, which is silence where the music was.
+    lo -= searchWindow.back    * beatsPerSample;
+    hi += searchWindow.forward * beatsPerSample;
 
     for (const auto& clip : snapshot.audio)
     {
@@ -3992,7 +4061,14 @@ void AudioEngine::renderAudioClips (int numSamples)
             continue;
 
         const int insertIndex = juce::jlimit (0, kNumInserts - 1, clip.insert);
-        const double shift = clipDelaySamples[(size_t) insertIndex].load() * beatsPerSample;
+
+        // The product is taken once per clip and the subtraction once per
+        // sample, which is what this loop already did. Both halves are in
+        // TrackOffset.h rather than written out here, because that is where
+        // the sign convention lives and a second copy of it beside the first
+        // is how this file's own export fault got in.
+        const double shift = TrackOffset::shiftBeats (insertReadShift[(size_t) insertIndex],
+                                                      beatsPerSample);
 
         // Read rather than stepped, because this loop is over clips and then
         // over samples: several clips can land on one insert, and calling
@@ -4059,7 +4135,7 @@ void AudioEngine::renderAudioClips (int numSamples)
 
         for (int i = 0; i < numSamples; ++i)
         {
-            const double beat = blockBeats[(size_t) i] - shift;
+            const double beat = TrackOffset::beatRead (blockBeats[(size_t) i], shift);
             if (beat < clip.start || beat >= clipEnd)
                 continue;
 

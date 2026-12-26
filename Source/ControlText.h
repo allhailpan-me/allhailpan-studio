@@ -171,8 +171,62 @@ namespace ControlText
     static constexpr double panStep    = 0.01;  // exactly the one per cent the readout prints
     static constexpr double trimStepDb = 0.1;   // exactly the one decimal the readout prints
 
+    /** The step the time offset control moves in, in milliseconds, and exactly
+        the two decimals its readout prints.
+
+        A hundredth of a millisecond is half a sample at 48 kHz, which is below
+        what the studio can act on: the offset is quantised to whole samples on
+        the way to the audio thread, and TrackOffset.h says so rather than
+        implying a continuous control. It is this fine because the thing being
+        corrected is not: a tenth of a millisecond between two microphones on
+        one cabinet still puts a comb filter null at 5 kHz, which is in the
+        middle of the instrument. */
+    static constexpr double offsetStepMs = 0.01;
+
     //==========================================================================
     // The printer and the parser every level here shares.
+
+    //==========================================================================
+    /** A printed figure with exactly one spelling of zero.
+
+        Tested on the printed digits rather than on the value, which is the only
+        place it can be tested: a guard on the value cannot see the rounding
+        that produces this, because -0.04 is a perfectly ordinary negative
+        number that prints as a negative zero. A signed format has two ways to
+        spell it and an unsigned one has one, so both are handled.
+
+        Shared rather than written at each printer, and the sharing is the
+        point: the decibel printer needed it at one decimal place and the time
+        offset printer needs it at two, so a guard written per printer would be
+        two chances to forget the one that is easy to miss, which is the
+        positive. Every digit is tested rather than the string being compared
+        against a literal, so adding a printer at any precision inherits it. */
+    inline std::string oneSpellingOfZero (const std::string& text)
+    {
+        std::size_t digits = 0;
+
+        for (const char c : text)
+        {
+            if (c == '+' || c == '-' || c == '.')
+                continue;
+
+            if (c < '0' || c > '9')
+                return text;        // not a plain printed figure: leave it alone
+
+            if (c != '0')
+                return text;
+
+            ++digits;
+        }
+
+        if (digits == 0)
+            return text;
+
+        // The sign is what comes off, and nothing else: the digits and the
+        // point are already a correct spelling of zero at whatever precision
+        // the caller printed at.
+        return text[0] == '+' || text[0] == '-' ? text.substr (1) : text;
+    }
 
     /** A level in decibels to one decimal place, with no unit and no sign on a
         boost.
@@ -211,17 +265,7 @@ namespace ControlText
         char buffer[32] = {};
         std::snprintf (buffer, sizeof (buffer), withSign ? "%+.1f" : "%.1f", db);
 
-        std::string text (buffer);
-
-        // Tested on the printed digits rather than on the value, which is the
-        // only place it can be tested: a guard on the value cannot see the
-        // rounding that produces this, because -0.04 is a perfectly ordinary
-        // negative number that prints as a negative zero. A signed format has
-        // two ways to spell it and an unsigned one has one, so both are here.
-        if (text == "-0.0" || text == "+0.0")
-            return "0.0";
-
-        return text;
+        return oneSpellingOfZero (buffer);
     }
 
     /** The decibel figure a typed string means, clamped to the control's own
@@ -268,9 +312,10 @@ namespace ControlText
         "+ 6" is a typo. An earlier version of this stripped every space in the
         string, which read "+ 6" as 6.
     */
-    inline std::optional<double> parseDb (const std::string& text,
-                                          double floorDb,
-                                          double ceilingDb)
+    inline std::optional<double> parseFigure (const std::string& text,
+                                              const std::string& unit,
+                                              double floorValue,
+                                              double ceilingValue)
     {
         // The end only. Leading space needs no trimming, because `strtod`
         // skips it itself, and a line that does nothing is a line somebody
@@ -321,16 +366,31 @@ namespace ControlText
             if (c >= 'A' && c <= 'Z')
                 c = (char) (c - 'A' + 'a');
 
-        if (! (tail.empty() || tail == "db"))
+        if (! (tail.empty() || tail == unit))
             return std::nullopt;
 
         if (std::isnan (parsed))
             return std::nullopt;
 
-        // The clamp is in decibels rather than in gain so that the ends of it
-        // are the ends of the printed scale: a reader who types the number
-        // their neighbour's strip shows gets that number.
-        return std::min (std::max (parsed, floorDb), ceilingDb);
+        // The clamp is in the printed quantity rather than in whatever the
+        // engine stores, so that the ends of it are the ends of the printed
+        // scale: a reader who types the number their neighbour's strip shows
+        // gets that number.
+        return std::min (std::max (parsed, floorValue), ceilingValue);
+    }
+
+    /** The decibel figure a typed string means. The unit it accepts is `dB`;
+        everything else about it is in the comment above.
+
+        A delegation rather than the parser itself, because the time offset
+        needs the same reader with a different unit and a second copy of this
+        would be a second place for the hexadecimal refusal, the comma, the
+        `inf` and the space rules to drift. */
+    inline std::optional<double> parseDb (const std::string& text,
+                                          double floorDb,
+                                          double ceilingDb)
+    {
+        return parseFigure (text, "db", floorDb, ceilingDb);
     }
 
     //==========================================================================
@@ -760,5 +820,47 @@ namespace ControlText
     inline std::optional<double> parseTrimDb (const std::string& text, double rangeDb)
     {
         return parseDb (text, -rangeDb, rangeDb);
+    }
+
+    //==========================================================================
+    // A time offset on one strip, in milliseconds. See TrackOffset.h for what
+    // the control means and where the behaviour came from.
+
+    /** The offset shown to two decimal places, always signed, with exactly one
+        spelling of zero.
+
+        **Signed always**, like the trim and unlike the fader, because the sign
+        is the whole of what a reader needs from it: a strip that is late and a
+        strip that is early are opposite instructions and the figure has to say
+        which at a glance. A leading plus is how Pro Tools labels its own field,
+        which it calls the "User Offset (+/-)".
+
+        **Two decimals**, which is `offsetStepMs` and is half a sample at
+        48 kHz. The constant carries the argument. */
+    inline std::string formatOffsetMs (double ms)
+    {
+        char buffer[32] = {};
+        std::snprintf (buffer, sizeof (buffer), "%+.2f", ms);
+
+        return oneSpellingOfZero (buffer);
+    }
+
+    /** The offset a typed string means, clamped to the control's own symmetric
+        travel, or nothing if it is not a figure.
+
+        The travel is passed in rather than read from `TrackOffset.h` so that
+        this header stays what it says it is, a text layer, and so that the
+        test can sweep travels the studio does not currently ship. That is the
+        same arrangement `parseTrimDb` has with `StripInput.h`.
+
+        **The unit it accepts is `ms`,** so "12.5 ms" is the figure with its
+        unit on and "12.5 s" is refused rather than read as 12.5 of something
+        else. Refusing leaves the control where it was, which is the right
+        answer for a figure nobody can be sure of: reading "12.5 s" as 12.5 ms
+        would be a thousandth of what somebody asked for, and reading it as
+        12500 ms would be a control that clamps to its end for a typo. */
+    inline std::optional<double> parseOffsetMs (const std::string& text, double travelMs)
+    {
+        return parseFigure (text, "ms", -travelMs, travelMs);
     }
 }

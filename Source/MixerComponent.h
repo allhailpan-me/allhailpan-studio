@@ -257,6 +257,55 @@ public:
             addAndMakeVisible (on);
         }
 
+        // THE TIME OFFSET ON THIS STRIP, which is in this panel rather than on
+        // the strip itself for two reasons. The strip is full: it already
+        // carries a name, a count, an input, an arm, a monitor override, a
+        // trim, two polarity buttons, a width, a pan, a fader, a mute and a
+        // solo, and a thirteenth control there would shorten every fader in
+        // the mixer to make room for one that is set once and then left. And
+        // the figure needs six characters with its sign, which is wider than
+        // the 40 pixel readout a strip's knobs print into.
+        //
+        // A horizontal slider with the figure on the right, which is exactly
+        // what a send's pan is, so the two read and are typed into
+        // identically.
+        timingTitle.setText ("timing", juce::dontSendNotification);
+        timingTitle.setColour (juce::Label::textColourId, Ahp::muted);
+        timingTitle.setFont (juce::FontOptions (11.5f));
+        addAndMakeVisible (timingTitle);
+
+        offset.setSliderStyle (juce::Slider::LinearHorizontal);
+        offset.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 20);
+        offset.setRange (-TrackOffset::limitMs, TrackOffset::limitMs, ControlText::offsetStepMs);
+        offset.setDoubleClickReturnValue (true, TrackOffset::defaultMs);
+        offset.setColour (juce::Slider::trackColourId, Ahp::bone);
+        offset.setColour (juce::Slider::backgroundColourId, Ahp::panel3);
+        offset.setColour (juce::Slider::textBoxTextColourId, Ahp::bone);
+        offset.setColour (juce::Slider::textBoxOutlineColourId, Ahp::panel3);
+        offset.setColour (juce::Slider::textBoxBackgroundColourId, Ahp::panel2);
+        offset.setColour (juce::Slider::textBoxHighlightColourId, Ahp::panel3);
+
+        // Keyboard focus stays off the slider itself, as it does on every other
+        // control in this rack, so arrow keys in the mixer do not nudge a
+        // figure somebody cannot see. The text box takes focus when clicked.
+        offset.setWantsKeyboardFocus (false);
+        offset.setTooltip (
+            "How far this strip's arrangement audio is shifted in time, in milliseconds.\n"
+            "Positive is later, negative is earlier. Type a figure or drag, and double click "
+            "for none. This is what lines a cabinet microphone up against a direct signal "
+            "taken from the same guitar, and what sets a double a few milliseconds off the "
+            "part it doubles.\n"
+            "It moves this strip and nothing else, it never delays what a player is "
+            "monitoring, and a bounce carries it. A strip playing a software instrument is "
+            "not shifted: that half is not built yet.");
+
+        offset.onValueChange = [this]
+        {
+            engine.setInsertTimeOffsetMs (selected, offset.getValue());
+            if (onEdited) onEdited();
+        };
+        addAndMakeVisible (offset);
+
         routing.setColour (juce::Label::textColourId, Ahp::muted);
         routing.setFont (juce::FontOptions (11.5f));
         routing.setJustificationType (juce::Justification::topLeft);
@@ -626,6 +675,20 @@ public:
         sendsTitle.setText (selected == 0 ? "sends   (the master has nowhere to send to)"
                                           : "sends",
                             juce::dontSendNotification);
+
+        // The offset, read from the engine rather than left at whatever the
+        // last strip was showing. Every control in this rack is refreshed from
+        // the engine when the selection changes and this is no different, but
+        // it is worth a line of its own because the failure is quiet: a panel
+        // still showing the previous strip's figure invites somebody to drag
+        // the slider, which would then write that figure onto a strip that
+        // never had it.
+        //
+        // dontSendNotification, so that showing a figure is not a change to
+        // it. Without that, selecting a strip would write its own offset back
+        // through the engine and mark the project edited for nothing, which is
+        // the fault the rest of this function avoids the same way.
+        offset.setValue (engine.getInsertTimeOffsetMs (selected), juce::dontSendNotification);
     }
 
     void toggleSendTap (int k)
@@ -774,6 +837,15 @@ public:
             rack.removeFromTop (5);
         }
         rack.removeFromTop (10);
+
+        // The timing row above the sends, because it is a property of the strip
+        // itself rather than of anything it feeds, and because a send's own row
+        // is the one in this rack that is short of width.
+        timingTitle.setBounds (rack.removeFromTop (18));
+        rack.removeFromTop (2);
+        offset.setBounds (rack.removeFromTop (22));
+        rack.removeFromTop (10);
+
         sendsTitle.setBounds (rack.removeFromTop (18));
         rack.removeFromTop (2);
         for (int k = 0; k < kNumSends; ++k)
@@ -1007,6 +1079,24 @@ private:
         {
             if (const auto db = ControlText::parseTrimDb (text.toStdString(), StripInput::trimRangeDb))
                 return *db;
+
+            return getValue();
+        }
+    };
+
+    /** The time offset on one strip, which prints and parses in milliseconds
+        and is always signed. ControlText.h carries both and the reasons. */
+    struct OffsetSlider  : public juce::Slider
+    {
+        juce::String getTextFromValue (double value) override
+        {
+            return juce::String (ControlText::formatOffsetMs (value));
+        }
+
+        double getValueFromText (const juce::String& text) override
+        {
+            if (const auto ms = ControlText::parseOffsetMs (text.toStdString(), TrackOffset::limitMs))
+                return *ms;
 
             return getValue();
         }
@@ -3606,7 +3696,8 @@ private:
     juce::OwnedArray<Strip> strips;
     juce::Rectangle<int>    rackArea, masterArea;
 
-    juce::Label rackTitle, routing, sendsTitle;
+    juce::Label rackTitle, routing, sendsTitle, timingTitle;
+    OffsetSlider offset;
     /** A rack slot's row.
 
         It exists for one reason: `juce::Button::onClick` is handed no
