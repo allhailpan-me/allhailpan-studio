@@ -122,10 +122,21 @@ MUTATIONS = [
      '        if (from == to || ! rack.occupied[to])\n            return plan;                    // lands in a gap, nothing displaced',
      '        if (from == to)\n            return plan;'),
 
+    # The anchor carries the comment above it because `copyTo` now holds the
+    # same three lines, and an anchor matching both would be rejected by the
+    # count check rather than mutating whichever came first.
     ('a full rack is not refused', 'a plugin is displaced off the end of the destination rack',
      'FxMove.h',
-     '        const int freeSlot = detail::freeBelowThenAbove (dest, to);\n        if (freeSlot < 0)\n            return plan;',
-     '        const int freeSlot = detail::freeBelowThenAbove (dest, to);\n        if (freeSlot < 0)\n            plan.allowed = true;',
+     '        // -1 means the destination rack is full. Refused rather than displacing\n'
+     '        // whatever is at the far end out of the rack: see the header comment.\n'
+     '        const int freeSlot = detail::freeBelowThenAbove (dest, to);\n'
+     '        if (freeSlot < 0)\n'
+     '            return plan;',
+     '        // -1 means the destination rack is full. Refused rather than displacing\n'
+     '        // whatever is at the far end out of the rack: see the header comment.\n'
+     '        const int freeSlot = detail::freeBelowThenAbove (dest, to);\n'
+     '        if (freeSlot < 0)\n'
+     '            plan.allowed = true;',
      ),
 
     ('a rack longer than a plan is accepted', 'a shift is written past the end of the plan',
@@ -141,7 +152,9 @@ MUTATIONS = [
     # ---- the remap, which is what the header is for ----------------------
     ('the dragged plugin is not remapped', 'every lane on the effect that was moved is left on the old slot',
      'FxMove.h',
-     '        if (address.insert == fromInsert && address.slot == plan.fromSlot)\n            return { toInsert, plan.toSlot };',
+     '        if (plan.kind == Kind::move\n'
+     '            && address.insert == fromInsert && address.slot == plan.fromSlot)\n'
+     '            return { toInsert, plan.toSlot };',
      '        if (false)\n            return { toInsert, plan.toSlot };'),
 
     ('the displaced plugins are not remapped', 'every lane on an effect the shift moved is redirected',
@@ -162,7 +175,8 @@ MUTATIONS = [
 
     ('the shifts are tested before the dragged plugin', 'the moved effect is sent wherever the first shift went',
      'FxMove.h',
-     '        if (address.insert == fromInsert && address.slot == plan.fromSlot)\n'
+     '        if (plan.kind == Kind::move\n'
+     '            && address.insert == fromInsert && address.slot == plan.fromSlot)\n'
      '            return { toInsert, plan.toSlot };\n'
      '\n'
      '        if (address.insert == toInsert)\n'
@@ -174,7 +188,8 @@ MUTATIONS = [
      '                if (plan.shifts[i].from == address.slot)\n'
      '                    return { toInsert, plan.shifts[i].to };\n'
      '\n'
-     '        if (address.insert == fromInsert && address.slot == plan.fromSlot)\n'
+     '        if (plan.kind == Kind::move\n'
+     '            && address.insert == fromInsert && address.slot == plan.fromSlot)\n'
      '            return { toInsert, plan.toSlot };'),
 
     ('the remap ignores which insert', 'a lane on another insert is moved because its slot number matches',
@@ -194,7 +209,7 @@ MUTATIONS = [
 
     ('movesAnything ignores the slots', 'a plan that does nothing is applied as though it did',
      'FxMove.h',
-     '            return allowed && (! sameRack || fromSlot != toSlot);',
+     '            return allowed && (kind == Kind::copy || ! sameRack || fromSlot != toSlot);',
      '            return allowed;'),
 ]
 
