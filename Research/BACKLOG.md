@@ -1311,6 +1311,120 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2026-12-27: duplicating an effect, and whether its automation is a fork or a relocation
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **Duplicating an effect, with its settings, into another slot or another insert** | **Chosen.** The absence is named in this codebase rather than guessed at: `Source/FxMove.h:45` gives it as the reason a drop does not follow Pro Tools' replace rule, "with no way to duplicate a plugin instance in this build a mouse slip would destroy a plugin and its automation outright". Every studio read has it, Avid documents the gesture and the automation question explicitly, and the move arithmetic it needs already exists and is tested. Every file it needs is clear of the nine open hardening pull requests. |
+| More than two sends per insert | **Rejected on the file hold for the fifth night.** Still the clearest "weaker than the norm" left in the mixer. `kNumSends` is `Project.h:25` and #77 and #79 hold that file. |
+| A compressor, which is still the single largest gap in the whole studio | **Rejected on the lane rule for the fourth night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. |
+| Routing a strip's output to another insert, which is what a real bus is | **Rejected on the file hold.** Needs `LatencyGraph.h`, held by #72. |
+| A tempo map, timeline markers, clip gain, per step probability, automating a send or a mute | **Rejected on the file hold, unchanged from 12-26, 12-25, 12-24, 12-23 and 12-20.** Each needs `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`, held by #77 and #79. Clip gain is the one of these worth naming again: for somebody who records vocals it is the most used edit in mixing, and it is a field on `Clip`. |
+| Automation write modes: read, touch, latch, write, trim | **Rejected on the file hold, and it is a real gap worth a later night.** Pro Tools defined these and every reference has them; this studio draws curves and cannot record a fader ride. The per strip mode is project state, so `Project.h`. |
+| Splitting `RELEASE_NOTES.md` so the release body stops being truncated | **Rejected on the file hold for the third night, and it is still a real defect.** Held by #77. |
+| Finishing the instrument half of the 12-26 time offset | **Considered seriously and not taken.** It is a named gap and its files are clear, but it is last night's feature rather than tonight's improvement, and the duplicate is both larger in daily value and better sourced. Left in the 12-26 entry's "still to do" where the next night can find it. |
+| Duplicating an effect, checked in the code first | **Confirmed absent before being believed**, which is CLAUDE.md's rule. `grep -rni "duplicat\|clone\|copyFx\|copyEffect" Source/AudioEngine.{h,cpp} Source/MixerComponent.h Source/FxMove.h` returns only the Avid quote about moved or duplicated inserts, the recording guard that borrows its wording, `Clip::deepCopy` for clips, and `FxMove.h`'s own sentence naming the absence. No code path instantiates a second copy of a loaded effect. |
+
+### What is being built
+
+A duplicate of a loaded effect, carrying its settings and its automation, into
+any slot of any insert, refused when the destination rack has no room and
+refused while recording. The rack arithmetic goes in `FxMove.h` beside the
+move, which is where the shift rule and the address remap already live.
+
+### Where the behaviour came from
+
+Researched before anything was written, from the manufacturers' own manuals and
+from Ardour's source, with the full report in tonight's pull request. The six
+questions that decide the design, and what the sources say:
+
+- **The gesture, and that one gesture serves both destinations.** Avid, Pro
+  Tools First Help 12.0, "Plug-In Inserts : Moving and Duplicating Plug-In
+  Inserts": "You can move or duplicate an insert by dragging it to a different
+  position on the same track or a different track", and "Option-drag (Mac) or
+  Alt-drag (Windows) the insert to a new insert location". Steinberg says the
+  same in the Nuendo and Cubase Operation Manual, "Copying Insert Effects":
+  "Hold down Alt/Opt, and drag the insert effect on an insert slot". So a
+  duplicate is a drop with a modifier, its destination may be any slot in any
+  rack, and there is no need for a separate "duplicate here" concept.
+
+- **A copy onto an occupied slot shifts, exactly as a move does.** Steinberg,
+  same page, v12: "If the destination slot already contains an insert effect,
+  the existing effect is moved down one slot." That is the only positional rack
+  host that documents the occupied case for a copy, and its answer agrees with
+  the move rule `FxMove.h` already implements, so one rule covers both
+  gestures.
+
+  **Steinberg changed this between versions and the older sentence is a trap.**
+  The v8 copying page says "If the destination slot already contains an insert
+  effect, it is replaced", while the v8 rearranging page on the same site says a
+  move shifts. Quoting v8 would document a replace and contradict the move. The
+  current manuals, v11 and v12, shift for both.
+
+- **A duplicate's automation is duplicated, not relocated.** This was the
+  question the research existed to settle and it is settled. Avid, same page,
+  inside the "To duplicate an insert:" procedure and not shared with the move:
+  "Duplicated plug-in inserts retain their original settings and automation."
+  Ardour reaches the same end state in code: `gtk2_ardour/processor_box.cc`
+  copies the plugin's full state, automation lists and their breakpoints
+  included, while `PBD::Stateful::ForceIDRegeneration` mints fresh controllable
+  and automation ids, so the copy arrives with the original's curves as its own
+  lanes and shares nothing with it.
+
+  **Cockos dissents, and deliberately.** REAPER User Guide v7.26, section 2.12:
+  a Ctrl drag copies the effect to another track, and "To copy automation
+  envelopes with the FX, use Shift Ctrl drag". So in Reaper the curves stay
+  behind unless a second modifier asks for them. Avid's rule is followed here
+  because it is the one stated for a rack shaped like this one and because it
+  matches what `remap` already does for a move, but the dissent is recorded so
+  that nobody later reads "automation travels" as unanimous.
+
+- **Steinberg, Apple, PreSonus, Image-Line, Bitwig and Ardour's own manual are
+  silent on the automation question**, named as such rather than filled in.
+
+- **Nobody documents a copy into a full rack.** Checked for specifically across
+  ten hosts. Apple is the nearest thing to an answer, documenting the copy only
+  as landing on "an unused slot" in both the Logic Pro User Guide and the Logic
+  Pro 9.1.6 manual. Refused here, which is this project's own decision and
+  consistent with the move rule and with its stated reason: displacing a plugin
+  out of a full rack would destroy an instance and its automation on a mouse
+  slip.
+
+- **Not while recording.** Avid, same page: "Plug-ins cannot be moved or
+  duplicated during recording." Already honoured for moves at
+  `AudioEngine.cpp:2333`, and the duplicate is a separate entry point that
+  needs the same guard and its own test.
+
+### The decisions that are this project's own, stated as decisions
+
+- **Refusing a copy into a full rack**, above. Unsourced, consistent with the
+  move.
+- **The menu names a destination slot rather than picking one.** No manual in
+  any of the ten hosts describes a duplicate that chooses its own slot: every
+  documented duplicate lands where it is dropped. The existing move menu already
+  offers "to slot" and "to insert" submenus, so the duplicate follows it and
+  nothing has to invent a placement rule. Live's Edit menu duplicate is the only
+  menu-item duplicate found anywhere and its manual does not say where the
+  result lands.
+- **The copy is a genuinely independent instance.** No manual states it; it is
+  everywhere assumed. Ardour's source is the one place it is demonstrable.
+
+### What was found while reading Ardour, and is a hazard rather than a rule
+
+Ardour strips a duplicated plugin's side-chain state rather than copying it,
+and its own comment calls that inadequate: "strip side-chain state (processor
+inside processor must be a side-chain) otherwise we'll end up with duplicate
+ports-names. (this needs a better solution which retains connections)". Nothing
+in this studio gives an effect a side-chain today, so there is nothing to strip,
+but this is where to look the day one appears.
+
+### Still to do
+
+Filled in as the night goes.
 
 ## 2026-12-26: a time offset on each strip, and the four references that agree on nothing
 
