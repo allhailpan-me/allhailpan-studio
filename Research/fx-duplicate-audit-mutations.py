@@ -59,14 +59,16 @@ FLAGS = [
 
 TEST = "FxMoveTest.cpp"
 
-# The two sweeps this audit added, switched off by name for the B run. The
+# The three sweeps this audit added, switched off by name for the B run. The
 # calls are replaced rather than the functions removed, so the B build is the
-# same file with two fewer properties asserted.
+# same file with three fewer properties asserted.
 NEW_SWEEPS = """    sweepEngineAcceptsEveryPlan();
     sweepControlsTravelWithTheEffect();
+    checkRackLengthIsRespected();
 """
 NEW_SWEEPS_OFF = """    (void) sweepEngineAcceptsEveryPlan;
     (void) sweepControlsTravelWithTheEffect;
+    (void) checkRackLengthIsRespected;
 """
 
 FREE_COUNT = """            int n = 0;
@@ -209,6 +211,57 @@ MUTATIONS = [
         detail::emitShifts (plan, to, freeSlot);""",
      """        const int freeSlot = detail::freeBelowThenAbove (rack, to);
         detail::emitShifts (plan, to, freeSlot);"""),
+    ('freeCount counts the whole array rather than the rack',
+     'a rack reports the eight slots it does not have as room',
+     'FxMove.h', FREE_COUNT, FREE_COUNT.replace("i < slots;", "i < maxSlots;")),
+
+    ('a reorder range checks the destination against the array',
+     'a drop past the end of a rack is planned rather than refused, and the engine has to catch it',
+     'FxMove.h',
+     """        if (rack.slots <= 0 || rack.slots > maxSlots
+            || ! rack.isOccupied (from)
+            || to < 0 || to >= rack.slots)
+            return plan;""",
+     """        if (rack.slots <= 0 || rack.slots > maxSlots
+            || ! rack.isOccupied (from)
+            || to < 0 || to >= maxSlots)
+            return plan;"""),
+
+    ('a move between racks range checks the destination against the source',
+     'a drop past the end of a SHORT destination rack is planned, which only two racks of unequal length can show',
+     'FxMove.h',
+     """        if (source.slots <= 0 || source.slots > maxSlots
+            || dest.slots <= 0 || dest.slots > maxSlots
+            || ! source.isOccupied (from)
+            || to < 0 || to >= dest.slots)
+            return plan;
+
+        if (! dest.occupied[to])
+        {
+            plan.allowed  = true;
+            plan.fromSlot = from;
+            plan.toSlot   = to;
+            return plan;
+        }
+
+        // -1 means the destination rack is full. Refused rather than displacing
+        // whatever is at the far end out of the rack: see the header comment.""",
+     """        if (source.slots <= 0 || source.slots > maxSlots
+            || dest.slots <= 0 || dest.slots > maxSlots
+            || ! source.isOccupied (from)
+            || to < 0 || to >= source.slots)
+            return plan;
+
+        if (! dest.occupied[to])
+        {
+            plan.allowed  = true;
+            plan.fromSlot = from;
+            plan.toSlot   = to;
+            return plan;
+        }
+
+        // -1 means the destination rack is full. Refused rather than displacing
+        // whatever is at the far end out of the rack: see the header comment."""),
 ]
 
 EXPECTED_SURVIVORS = {
@@ -310,7 +363,7 @@ def main():
     try:
         without = tests_without_the_new_sweeps(holder)
         if without is None:
-            print("the two new sweeps are no longer called the way this harness")
+            print("the new sweeps are no longer called the way this harness")
             print("switches them off, so the A/B column would be meaningless.")
             return 1
 
@@ -342,7 +395,7 @@ def main():
     print()
     print("%d mutations: %d caught by the tests, %d would not compile, %d survived, "
           "%d anchors stale" % (len(results), len(caught), nobuild, len(survived), len(anchor)))
-    print("%d of the %d were caught only with this audit's two sweeps switched on."
+    print("%d of the %d were caught only with this audit's three sweeps switched on."
           % (len(only_new), len(caught)))
     for r in only_new:
         print("  closed by the new sweeps  %2d  %s" % (r[0], r[1]))

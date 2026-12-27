@@ -590,8 +590,14 @@ void checkCopy (const Ids& sourceBefore, const Ids& destBefore,
     }
 
     // Every allowed copy does something, including one dropped on the slot it
-    // came from: the duplicate takes that slot and the original goes one later
-    // in the chain.
+    // came from: the duplicate takes that slot and the original is carried out
+    // of it by the shifts. WHICH SIDE of the duplicate the original lands on is
+    // not fixed, and this comment used to say it was: a rack with a gap below
+    // slides the run down and the original ends up later in the chain, and a
+    // rack whose only room is above slides it up and the duplicate is the later
+    // of the two. `FxMove.h` records the measurement, and the case that shows
+    // it is pinned in `checkDocumentedCopyShapes`. Which of the two is the
+    // automated one does not move either way: the lanes stay on the original.
     check (plan.movesAnything(), what + ": an allowed copy claimed to do nothing");
     check (plan.fromSlot == from && plan.toSlot == to,
            what + ": the plan named slots nobody asked for");
@@ -948,10 +954,15 @@ void checkDocumentedCopyShapes()
                "a copy onto an occupied slot did not push the occupant down one");
     }
 
-    // A copy dropped on the slot it came from. Steinberg's sentence does not
-    // exempt the source slot, so the original is the occupant that moves down
-    // one and the duplicate takes its place. This is the drop a user is most
-    // likely to try, and the lanes on the original have to follow the original.
+    // A copy dropped on the slot it came from, on a rack with room below it.
+    // Steinberg's sentence does not exempt the source slot, so the original is
+    // the occupant that moves down one and the duplicate takes its place. This
+    // is the drop a user is most likely to try, and the lanes on the original
+    // have to follow the original.
+    //
+    // "On a rack with room below it" is the whole of what this case pins and is
+    // why the one after it exists. Read as the general rule it is wrong, which
+    // `FxMove.h` records at length.
     {
         const Ids ids { 1, 2, 0, 0, 0, 0, 0, 0 };
         const auto rack = occupancyOf (ids, maxSlots);
@@ -965,6 +976,33 @@ void checkDocumentedCopyShapes()
                "a copy onto its own slot did not put the original one slot later");
         check (FxMove::remap (plan, 4, 4, { 4, 0 }) == FxMove::Address { 4, 1 },
                "a copy onto its own slot left the original's lanes on the duplicate");
+    }
+
+    // THE SAME DROP ON A RACK WHOSE ONLY ROOM IS ABOVE, which is the case that
+    // proves the rule the one above is not. `FxMove.h` states it as a
+    // measurement: "a rack full except slot 0 with the original in slot 3: the
+    // run slides up, the original lands in slot 2, and it is the duplicate that
+    // is later in the chain". Pinned here so that claim comes from something
+    // that still runs, rather than from a sentence nothing reproduces.
+    //
+    // The automation is the half that does not move with the gap pattern. The
+    // lanes follow the original to slot 2, so they are on the EARLIER of the
+    // two instances here and on the later one in the case above, and in both
+    // they are on the plugin that was already playing.
+    {
+        const Ids ids { 0, 1, 2, 3, 4, 5, 6, 7 };
+        const auto rack = occupancyOf (ids, maxSlots);
+        const auto plan = FxMove::copyTo (rack, 3, rack, 3, true);
+
+        Ids after = ids;
+        const int original = applyCopyPlan (plan, after, after, dup, "copy onto its own slot, no room below");
+
+        const Ids want { 1, 2, 3, dup, 4, 5, 6, 7 };
+        check (after == want,
+               "a copy onto its own slot with no room below did not slide the run up");
+        check (original == 3, "the wrong plugin was read as the original");
+        check (FxMove::remap (plan, 4, 4, { 4, 3 }) == FxMove::Address { 4, 2 },
+               "the original's lanes did not follow it up the rack");
     }
 
     // A copy into a gap is a plain placement and the rack does not close up
@@ -1577,6 +1615,102 @@ void sweepControlsTravelWithTheEffect()
     }
 }
 
+// ---------------------------------------------------------------------------
+// A RACK IS SIXTEEN SLOTS LONG AND EVERY RACK IN THIS STUDIO IS EIGHT, SO HALF
+// OF EVERY RACK IS A REGION NOTHING MAY READ.
+//
+// `Rack::occupied` is a fixed array of `FxMove::maxSlots`, which is more slots
+// than any rack here has, and `Rack::slots` says how much of it means anything.
+// Every rack the studio builds leaves the rest zeroed, so a bound taken against
+// the array rather than against the rack gives the same answer everywhere and
+// nothing can tell the two apart. It is not even an out of bounds read:
+// `occupied` is a member, so a stale entry lands inside the object, which is
+// the half of that mistake CLAUDE.md records as invisible to the sanitizers.
+//
+// So the racks here are dirtied on purpose. Every slot past `slots` is set
+// occupied, which no real rack does, and every builder has to answer exactly as
+// it does on a rack whose tail is clean. A plan is a function of the first
+// `slots` entries and of nothing else.
+//
+// Found by Research/fx-duplicate-audit-mutations.py, where bounding
+// `Rack::isOccupied` against `maxSlots` instead of `slots` survived the whole
+// suite. The guard as shipped is the right one and that mutation is still a
+// no-op on every rack the studio builds; what was missing was anything able to
+// say so.
+// ---------------------------------------------------------------------------
+bool samePlan (const FxMove::Plan& a, const FxMove::Plan& b)
+{
+    if (a.allowed != b.allowed || a.kind != b.kind || a.sameRack != b.sameRack
+        || a.fromSlot != b.fromSlot || a.toSlot != b.toSlot
+        || a.numShifts != b.numShifts)
+        return false;
+
+    for (int i = 0; i < a.numShifts; ++i)
+        if (! (a.shifts[i] == b.shifts[i]))
+            return false;
+
+    return true;
+}
+
+void checkRackLengthIsRespected()
+{
+    for (int slots = 1; slots <= maxSlots; ++slots)
+    {
+        for (int pattern = 0; pattern < (1 << slots); ++pattern)
+        {
+            FxMove::Rack clean, dirty;
+            clean.slots = slots;
+            dirty.slots = slots;
+
+            for (int i = 0; i < slots; ++i)
+            {
+                const bool held = ((pattern >> i) & 1) != 0;
+                clean.occupied[i] = held;
+                dirty.occupied[i] = held;
+            }
+
+            for (int i = slots; i < FxMove::maxSlots; ++i)
+                dirty.occupied[i] = true;
+
+            check (clean.freeCount() == dirty.freeCount(),
+                   "rack length: freeCount counted past the end of the rack");
+
+            // Deliberately past the end as well as inside it, because the slot
+            // the guard has to refuse is the one the array still has an entry
+            // for.
+            for (int slot = 0; slot < FxMove::maxSlots; ++slot)
+                check (clean.isOccupied (slot) == dirty.isOccupied (slot),
+                       "rack length: isOccupied read past the end of the rack");
+
+            for (int from = 0; from < FxMove::maxSlots; ++from)
+            {
+                for (int to = 0; to < FxMove::maxSlots; ++to)
+                {
+                    const std::string what = "rack length, " + std::to_string (slots)
+                                           + " slots, pattern " + std::to_string (pattern)
+                                           + ", " + std::to_string (from) + " to " + std::to_string (to);
+
+                    check (samePlan (FxMove::within (clean, from, to),
+                                     FxMove::within (dirty, from, to)),
+                           what + ": a reorder read past the end of the rack");
+
+                    check (samePlan (FxMove::across (clean, from, clean, to),
+                                     FxMove::across (dirty, from, dirty, to)),
+                           what + ": a move between racks read past the end of one");
+
+                    check (samePlan (FxMove::copyTo (clean, from, clean, to, true),
+                                     FxMove::copyTo (dirty, from, dirty, to, true)),
+                           what + ": a copy inside one rack read past the end of it");
+
+                    check (samePlan (FxMove::copyTo (clean, from, clean, to, false),
+                                     FxMove::copyTo (dirty, from, dirty, to, false)),
+                           what + ": a copy between two racks read past the end of one");
+                }
+            }
+        }
+    }
+}
+
 int main()
 {
     std::printf ("FxMove\n");
@@ -1592,6 +1726,7 @@ int main()
     checkKindIsNotCosmetic();
     sweepEngineAcceptsEveryPlan();
     sweepControlsTravelWithTheEffect();
+    checkRackLengthIsRespected();
 
     if (failures > 0)
     {
