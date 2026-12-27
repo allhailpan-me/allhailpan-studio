@@ -3662,10 +3662,17 @@ private:
             for (int k = 0; k < rack.slots; ++k)
             {
                 // Its own slot included, and that is not an oversight. A
-                // duplicate dropped where the original sits pushes the original
-                // one slot later and takes its place, which is Steinberg's
-                // documented rule for a copy onto an occupied slot and is the
-                // drop somebody is most likely to try.
+                // duplicate dropped where the original sits takes its place and
+                // the original is carried aside to make the room, which is
+                // Steinberg's documented rule for a copy onto an occupied slot
+                // and is the drop somebody is most likely to try.
+                //
+                // Carried aside, not pushed down: which side of the duplicate
+                // the original ends up on depends on where the rack's free slot
+                // is, and this comment said "one slot later" until an audit
+                // measured the case with no room below. `FxMove.h` carries the
+                // measurement. Either way the automation stays on the original,
+                // which is the part a user would notice.
                 copyToSlot.addItem (300 + k, "Slot " + juce::String (k + 1), hasRoom, false);
             }
             menu.addSubMenu ("Duplicate to slot", copyToSlot, hasRoom);
