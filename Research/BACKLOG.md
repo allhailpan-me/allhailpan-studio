@@ -1,5 +1,29 @@
 # Research backlog
 
+## Standing note: the duplicate is proved on all three platforms, no release is cut for it, and the merge commit's own title is wrong
+
+The tree merged as #134 finished **completed/success on all four jobs**:
+`tests`, `ubuntu-latest`, `windows-latest` and `macos-latest`, the last on a
+real runner rather than cancelled in allocation, so the platform evidence is
+direct rather than argued from an earlier commit.
+
+**Deliberately not released**, on the 12-26 note's own arithmetic below. There
+are now two user visible changes since v0.15.0 rather than one, the timing
+offset and this, and the 12-24 entry's precedent is that five features was a
+minor bump. The other reason is unchanged and is still open: the release body is
+silently truncated at 124 999 characters and `RELEASE_NOTES.md` is past that by
+a wide margin, so cutting tonight would publish a fifth body that stops mid
+sentence.
+
+**And the squash merge title on `main` says "with its settings and its
+automation", which is false.** It is the draft pull request's title, written
+before the automation decision changed, and a merged commit message cannot be
+edited. Recorded here rather than left, because it is the same fault the audit
+found in this file and in `FxMove.h`: a record that disagrees with the code
+sends the next person to change the code. The pull request body, the backlog
+entry below, `Source/FxMove.h` and `RELEASE_NOTES.md` all say the true thing,
+which is that a duplicate carries its settings and not its automation.
+
 ## Standing note: the timing offset tree is proved on all three platforms, and no release is cut for it
 
 Run **51933132413**, the pull request run for `9c8e3bd`, which is the tree
