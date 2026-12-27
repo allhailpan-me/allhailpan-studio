@@ -31,6 +31,47 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.15.0
 
+**You can duplicate an effect now, with its settings, into another slot or onto
+another strip.**
+
+Until now a plugin could be moved and not copied, so putting the same equaliser
+on two guitars meant loading it twice and matching it by ear, knob by knob, and
+trying a harder version of a compressor meant losing the settings of the one you
+had. Right click a slot in the effect rack and there are two new entries under
+the move ones: Duplicate to slot, which names a slot in the same rack, and
+Duplicate to insert, which puts it on another strip after whatever is already
+there.
+
+What arrives is a second, separate copy of the plugin at exactly the settings
+the original had, including its on or off button and its Mix amount, because
+both of those belong to the effect rather than to the slot it is sitting in.
+Turning a knob on one does nothing to the other: they share nothing at all.
+
+Three things worth knowing.
+
+A duplicate dropped on a slot that already has something in it pushes what was
+there along rather than replacing it, which is what Cubase does and is the same
+rule a move already followed here. A duplicate dropped on the slot the original
+is in does the same thing to the original, so you get both, one after the other.
+Which of the two ends up first depends on where the free slot in that rack
+happens to be.
+
+It does not bring the automation with it. Pro Tools copies a plugin's
+automation and Reaper leaves it behind unless you ask for it, and this follows
+Reaper, for a reason that is about this studio rather than a preference: an
+automation curve here lives on a clip in the playlist, so copying one would mean
+dropping new clips into your arrangement that you never asked for. Whatever was
+automating the original keeps automating the original, including when the
+duplicate pushes it into a different slot, and anything else that got pushed
+along keeps its own curves too.
+
+There has to be a free slot in the destination rack. A rack with all eight slots
+full refuses the duplicate and says so, rather than pushing a plugin off the end
+and destroying it. Same if a take starts between opening the menu and choosing
+the item, which is the one thing Pro Tools also refuses, and same for an effect
+that is in the project but not installed on this computer, since there is
+nothing to make a copy from.
+
 **Every strip has a timing offset now, in milliseconds, so you can line a
 cabinet microphone up against a direct signal instead of dragging a clip and
 hoping.**
