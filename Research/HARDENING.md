@@ -7,6 +7,37 @@ Newest first.
 
 ---
 
+## 2026-12-27: duplicating an effect, merged the same morning
+
+### What is being looked at
+
+`FxMove::copyTo` and the copy fork in `FxMove::remap`, merged this morning in
+#134, and the half of that gesture no test in this repository compiles:
+`AudioEngine::applyFxCopy` and `MixerComponent::duplicateFx`.
+
+### Why this target
+
+#134 merged at 11:57 on the 27th and nothing has audited it. It is the first
+gesture in the studio that creates a plugin instance rather than relocating
+one, and the pull request itself names the fault it was written to prevent as
+the quiet kind: reuse the move's answer for the dragged plugin's address and
+every automation lane on the original jumps onto the duplicate, leaving the
+plugin still in the chain with no automation and the new one driving curves
+nobody aimed at it. Nothing errors and the project still loads.
+
+`Source/Fx/Unit.h` was the other candidate, being the one JUCE free header in
+`Source` with no test at all. It was passed over because nothing in `Source`
+includes it: it is the table infrastructure for effects that do not exist yet,
+and the `Fx/Plugin.h` its own comment says wraps it is not in the repository.
+Recorded here so a later night does not spend the same half hour finding that
+out. Testing it would prove something about code nothing runs.
+
+### What is still to do
+
+Everything below this line is tonight's work in progress.
+
+---
+
 ## 2026-12-26: the time offset on one strip, merged the same day
 
 ### What is being looked at
