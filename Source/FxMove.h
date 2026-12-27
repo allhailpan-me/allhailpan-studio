@@ -223,6 +223,12 @@ namespace FxMove
         }
     };
 
+    /** Which gesture the plan is for.
+
+        Not cosmetic: it decides whether the room has to be real and what
+        `remap` does with the source address. See the header comment. */
+    enum class Kind { move, copy };
+
     /** What a move comes to.
 
         APPLIED IN THREE STEPS, IN THIS ORDER, AND THE ORDER IS LOAD BEARING:
@@ -273,12 +279,6 @@ namespace FxMove
             return allowed && (kind == Kind::copy || ! sameRack || fromSlot != toSlot);
         }
     };
-
-    /** Which gesture the plan is for.
-
-        Not cosmetic: it decides whether the room has to be real and what
-        `remap` does with the source address. See the header comment. */
-    enum class Kind { move, copy };
 
     /** An automation or modulator address: which insert, and which slot in it.
         The parameter index is not here because a move never changes it: the
