@@ -2543,13 +2543,26 @@ bool AudioEngine::applyFxCopy (const FxMove::Plan& plan, int fromInsert, int toI
     incoming.lastAuto.assign ((size_t) duplicate->getParameters().size(), -1.0f);
     incoming.plugin = std::move (duplicate);
 
+    // Clamped rather than trusted, which is the one thing this function was
+    // taking on faith. Every other argument is checked, and checked against the
+    // rack the engine actually holds rather than against the plan, on the
+    // stated ground that a plan is a value and a caller can hand over any value
+    // it likes. A blend is a value too, and SlotMix::clampDry exists because of
+    // what the unclamped one does: setFxDry clamps on the way in from the
+    // project loader because an .ahp is hand editable XML, and a NaN reaching
+    // the audio thread as a gain silences the insert from this slot down with
+    // nothing to say which slot did it. The only caller today reads the figure
+    // off the original's own atomic, where it is already clamped, so this
+    // changes no behaviour and closes the one gap in the guard.
+    const float blend = (float) SlotMix::clampDry ((double) dryBlend);
+
     // The blend starts latched where it is going to sit rather than ramping to
     // it, for the reason setFx gives: a ramp left at the default would fade the
     // duplicate in from the whole of its processed signal over the blend's five
     // milliseconds, on the front of the first block it ever plays, which for a
     // duplicate of a blended effect is an audible swell that the original does
     // not have.
-    incoming.dryRamp.latch ((double) dryBlend);
+    incoming.dryRamp.latch ((double) blend);
 
     auto& dest       = insertSlots[(size_t) toInsert];
     auto& destBypass = controls[(size_t) toInsert].bypass;
@@ -2581,7 +2594,7 @@ bool AudioEngine::applyFxCopy (const FxMove::Plan& plan, int fromInsert, int toI
 
         std::swap (dest.fx[(size_t) plan.toSlot], incoming);
         destBypass[(size_t) plan.toSlot].store (bypassed);
-        destDry[(size_t) plan.toSlot].store (dryBlend);
+        destDry[(size_t) plan.toSlot].store (blend);
 
         // CLAUDE.md's standing rule, and a duplicate is on its list twice over:
         // it adds a plugin's reported latency to that insert's chain, and the

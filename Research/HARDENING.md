@@ -32,9 +32,198 @@ and the `Fx/Plugin.h` its own comment says wraps it is not in the repository.
 Recorded here so a later night does not spend the same half hour finding that
 out. Testing it would prove something about code nothing runs.
 
-### What is still to do
+### Nothing in the shipped arithmetic is wrong
 
-Everything below this line is tonight's work in progress.
+Both harnesses #134 shipped with were re-run against the tree as merged rather
+than taken on trust: `fx-copy-mutations.py` reports 23 of 23 caught with no
+survivors, and `fx-move-mutations.py` 21 of 23 with its two recorded no-ops
+intact and no stale anchors. `AudioEngine::applyFxCopy` and
+`MixerComponent::duplicateFx` were read line by line against
+`AudioEngine::applyFxMove` and `setFx`, which are the two functions they are
+variations of, and the order every comment in them claims is the order they
+have. The plan is right, the appliers are right, and the fork in the remap, the
+one thing the gesture exists to get right, is right and is swept.
+
+So this is not a night that found a fault in the signal. It is a night that
+found three breakages nothing could tell from the code, and one claim corrected
+in one place of three.
+
+### The three breakages that survived, worst first
+
+`Research/fx-duplicate-audit-mutations.py` is tonight's harness. It
+deliberately does not aim where the other two already do, which is `within`,
+`across`, `copyTo` and `remap`'s two branches. It aims at the two predicates
+the mixer's MENU is built from rather than the plan, at the shift list read as
+a list, and at which free slot is chosen rather than which direction.
+
+**1. Half of every rack is a region nothing may read, and nothing could tell a
+bound that respects it from one that does not.** `Rack::occupied` is a fixed
+array of `FxMove::maxSlots`, which is 16, and `Rack::slots` says how much of it
+means anything. Every rack in the studio is 8. Bounding `Rack::isOccupied`
+against the array instead of against the rack survived the whole suite, and so
+did the same mistake in `within`'s range check on the destination slot.
+
+The guard as shipped is the right one and both mutations are no-ops on every
+rack the studio builds, because they all leave the tail zeroed. The reason that
+is worth a check anyway is how invisible it is: the answer is identical on every
+real rack, AND the stale entry is a member of the object rather than past the
+end of an allocation, so it is the half of an out of bounds read that CLAUDE.md
+records as invisible to the sanitizers. A later gesture that reuses a `Rack` and
+shortens `slots` would be the first thing to find it, and it would find it as a
+plan built from a plugin that is not there.
+
+Closed by dirtying the racks on purpose: every slot past `slots` set occupied,
+which no real rack does, and all four plan builders plus both predicates
+required to answer exactly as they do on a clean rack. A plan is a function of
+the first `slots` entries and of nothing else.
+
+**2. The unequal length rack case was pinned for the copy and not for the
+move.** `across` range checking the destination slot against the SOURCE rack's
+length survived. The identical breakage in `copyTo` is caught, because the
+copy's refusals pin a pair of racks of unequal length. #134's own commit message
+explains exactly why that pin exists and why it cannot be seen any other way:
+nothing in the studio has two racks of different lengths today, so a destination
+checked against the source's length is invisible everywhere else in the file. It
+pinned it for the gesture it was adding and left the older one, which more of
+the studio reaches, uncovered. Now pinned for `across` too, along with the two
+empty rack cases it was also missing.
+
+### The claim corrected in one place of three
+
+#134's own audit found that a duplicate dropped on its own slot does not always
+push the original one slot later in the chain: a rack whose only room is above
+slides the run upward, and the duplicate ends up the later of the two. It
+corrected `FxMove::Plan`'s paragraph and `Research/BACKLOG.md` and left the same
+sentence standing in two places.
+
+The one that matters is `MixerComponent`'s menu, which still said a duplicate
+"pushes the original one slot later and takes its place" as a flat statement of
+what the gesture does. That is the comment a reader meets first, and it is
+beside the code that decides whether the gesture is offered at all. The other
+was in `Tests/FxMoveTest.cpp`, where it read as the general rule rather than as
+the one rack shape the case below it pins. Both corrected.
+
+And the measurement the correction rests on is now reproducible rather than
+asserted. `FxMove.h` states it as a measured fact, "a rack full except slot 0
+with the original in slot 3: the run slides up, the original lands in slot 2,
+and it is the duplicate that is later in the chain", and nothing in the
+repository produced that number. Pinned now, and it reproduces exactly: the
+original lands in slot 2, the duplicate in slot 3, and the lanes follow the
+original to 2.
+
+### The one guard in `applyFxCopy` that was taking a value on faith
+
+Fixed rather than recorded, because it is one line and it closes the only hole
+in a guard that is otherwise exhaustive. `applyFxCopy` checks its inserts, its
+plan's kind, its slots, its shift list and its `sameRack` flag, and it checks
+them against the rack the engine actually holds rather than against the plan, on
+the stated ground that a plan is a value and a caller can hand over any value it
+likes. Then it stored its `dryBlend` argument straight into the atomic the audio
+thread reads, and latched the ramp with it, unclamped.
+
+A blend is a value too. `SlotMix::clampDry` exists for what the unclamped one
+does, and `setFxDry` calls it on the way in from the project loader because an
+`.ahp` is hand editable XML: a NaN arriving at the audio thread as a gain
+silences the insert from that slot down with nothing to say which slot did it.
+The only caller today reads the figure off the original's own atomic, where it
+is already clamped, so this is defence rather than a fix and changes no
+behaviour. It is the same line `setFxDry` already has.
+
+### Mutation testing: 19 tried, 18 caught
+
+Each one is run twice, once against the test as it stands and once against a
+copy with this audit's three new sweeps switched off, so the A/B column says
+which of them the additions actually earned rather than leaving that as a
+claim. Two of the eighteen are caught only with the new sweeps on, and they are
+the two in finding 1 above. The third, finding 2, is caught by a pinned case
+rather than by a sweep.
+
+The two new sweeps on the engine side caught nothing in this batch, and that is
+stated rather than glossed. They hold cross component arguments that no
+mutation in `FxMove.h` can reach, because what they are about lives in
+`AudioEngine.cpp` and `MixerComponent.h`.
+
+### The one survivor, which is a genuine no-op
+
+**`remap` taking the last matching shift rather than the first.** `remap` walks
+the shift list and returns on the first shift whose source matches the address;
+both appliers walk the same list in order and mutate as they go. Those are the
+same reading of one list only while no slot is the source of two shifts, and
+nothing asserted that. While it holds there is at most one match, so first and
+last are the same shift and the two readings cannot disagree.
+
+Recorded as a no-op rather than as a gap because the thing it rests on is now
+checked instead of assumed: `checkNoSlotShiftsTwice` asserts it for every plan
+all three builders produce, since all three fill the list in through
+`emitShifts`.
+
+### What was checked and found sound
+
+- `Rack::freeCount` is NOT a self referential oracle, which was the first
+  suspicion of the night and the most promising one. The test computes its
+  expectation of whether a plan should be allowed from `freeCount`, which is
+  production code in the same header and is also what the mixer's menu is gated
+  on. It looked like a test comparing a function against itself. It is not: the
+  plan decides allowance through `freeBelowThenAbove`, by a completely separate
+  route, so the two sides are independent and four separate breakages of
+  `freeCount` are all caught. A hypothesis worth recording dead so the next
+  night does not chase it.
+- `AudioEngine::applyFxCopy`'s two steps, against the three `applyFxMove`
+  applies and against the paragraph in `FxMove::Plan` that is the authority for
+  both. The shifts come first and there is no lift, which is the whole of the
+  gesture. Bypass and blend are carried with every displaced plugin and the
+  duplicate arrives with the pair read off the original, which is what makes it
+  a duplicate of what was heard rather than of what was loaded.
+- `incoming` is declared before the graph lock and destroyed after it, so the
+  frees land outside, and everything the audio thread indexes is sized on the
+  message thread. `preparePlugin` and `addListener` run before the lock is
+  taken, and `updateLatency` inside it, which is CLAUDE.md's standing rule and
+  which a duplicate is on the list for twice over.
+- The order in `MixerComponent::duplicateFx`: the description, state, bypass and
+  blend are read off the original before the instance is asked for, because the
+  original is addressed by slot and a copy into its own rack shifts it; the plan
+  is made after the wait rather than before it, because the message thread is
+  live while a plugin starts; and the listener goes on after the state is
+  restored, so a refused duplicate does not leave the project dirty for an edit
+  that did not happen. All three are right and all three are reasoned in place.
+- A plugin that is missing from this computer cannot be duplicated, and reads as
+  an occupied slot everywhere else, which is why the menu says so rather than
+  offering an item that does nothing.
+- Recording is refused for both gestures at the top of the menu, not only in the
+  engine, so the reason reaches the user.
+- The missing plugin table is rebuilt rather than edited in place, and curves
+  are remapped once each rather than once per clip holding one.
+
+### What is still not covered
+
+- `AudioEngine::applyFxCopy` and `MixerComponent::duplicateFx` are still not
+  compiled by anything here, and the two models of them in `FxMoveTest.cpp` are
+  transcriptions. If somebody edits the engine and not the models, the sweep
+  goes on passing. The section says so in its own comment rather than leaving a
+  reader to assume otherwise.
+- Nothing exercises the asynchronous path itself: an instance that arrives after
+  the rack has changed, or after a take has started, is reasoned about and
+  refused in three places and tested in none.
+- The duplicate's own `dryAlign` is a fresh delay line that `updateLatency`
+  sizes under the graph lock. `setFx` has had the identical shape since long
+  before this gesture, so it is not #134's, but whether that sizing can
+  allocate is a question for a night on `updateLatency` rather than for this
+  one.
+
+### Fx/Unit.h, recorded so the next night does not repeat the search
+
+It is the one JUCE free header in `Source` with no test at all, which is the
+top of this routine's target list, and it was passed over on purpose. Nothing
+in `Source` includes it, and the `Fx/Plugin.h` its own comment says turns any
+of its tables into a hosted plugin is not in the repository. It is
+infrastructure for effects that do not exist yet. A test there would prove
+something about code nothing runs, and its first real user is what should bring
+one.
+
+Its own documentation is already ahead of the tree in one place: it names
+`Fx/Plugin.h` as though that file existed. Worth correcting whenever the first
+effect lands rather than now, since the paragraph will have to be rewritten then
+anyway.
 
 ---
 

@@ -35,6 +35,25 @@ of bounds checks elsewhere in this project looked like they survived, and every
 one was an out of bounds read that the sanitized suite catches and a plain -O2
 build does not.
 
+WHAT IT FOUND, SO THE SCORE BELOW IS READ CORRECTLY
+
+Three breakages survived the suite as #134 left it, and the tests in
+Tests/FxMoveTest.cpp were extended until each was caught. So re-running this
+file now reports 18 of 19 caught and that is the point of it: the number means
+the gaps are closed, not that there were none.
+
+  * 6, bounding Rack::isOccupied against the occupancy array rather than
+    against the rack's own length.
+  * 17, the same mistake in `within`'s range check on the destination slot.
+  * 18, `across` range checking the destination slot against the SOURCE rack's
+    length. The identical breakage in `copyTo` was already caught, because the
+    copy's refusals pin a pair of racks of unequal length and the move's did
+    not: the newer gesture closed the hole and the older one, which more of the
+    studio reaches, was left open.
+
+The one that still survives is 12, and it is a genuine no-op rather than a
+gap: see EXPECTED_SURVIVORS.
+
 The unmutated tree is built and run first, both ways, so that a result of
 nothing but NO BUILD cannot be read as a harness that found no faults.
 

@@ -1161,6 +1161,31 @@ void checkRefusals()
     FxMove::Rack empty;
     empty.slots = 0;
     check (! FxMove::within (empty, 0, 0).allowed,   "a rack with no slots was allowed");
+    check (! FxMove::across (empty, 0, rack, 0).allowed,
+           "a source rack with no slots was allowed");
+    check (! FxMove::across (rack, 0, empty, 0).allowed,
+           "a destination rack with no slots was allowed");
+
+    // Two racks of different lengths, which the copy's refusals pin for
+    // `copyTo` and nothing pinned for `across`. Nothing in the studio has a
+    // pair like this today, because every insert holds the same eight slots,
+    // and that is exactly why it has to be pinned: a destination slot checked
+    // against the SOURCE rack's length is invisible everywhere else in this
+    // file, and it lets a move name a slot the destination does not have.
+    //
+    // Added after `Research/fx-duplicate-audit-mutations.py` found that
+    // breakage surviving in `across` while the same breakage in `copyTo` was
+    // caught. The newer gesture closed the hole and the older one, which more
+    // of the studio reaches, was left open.
+    FxMove::Rack shortRack;
+    shortRack.slots = 4;
+    shortRack.occupied[0] = true;
+    check (! FxMove::across (rack, 0, shortRack, 6).allowed,
+           "a move past the end of a shorter destination rack was allowed");
+    check (FxMove::across (rack, 0, shortRack, 2).allowed,
+           "a move into a shorter destination rack that has room was refused");
+    check (! FxMove::across (shortRack, 6, rack, 2).allowed,
+           "a move from past the end of a shorter source rack was allowed");
 
     // Putting a plugin back where it already is. Allowed, because a user who
     // drops a plugin on its own slot has not asked for anything to go wrong,
