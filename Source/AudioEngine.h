@@ -837,6 +837,48 @@ public:
     */
     bool applyFxMove (const FxMove::Plan& plan, int fromInsert, int toInsert);
 
+    /** Carries out a duplicate worked out by `FxMove::copyTo`: a second
+        instance of an effect, carrying its settings, placed in a slot of its
+        own insert's rack or of another's.
+
+        **The instance arrives already made, and that is not an arbitrary
+        split.** Instantiating a plugin reads a file, runs the plugin's own
+        startup and allocates, and none of that may happen with the graph lock
+        held, because the audio thread only ever *tries* that lock and every
+        moment it is held is a block that can be dropped. So the caller makes
+        the copy, hands its settings over, and this function does the part that
+        has to be atomic: the shifts, the placement, and the recount. The
+        engine still prepares it, for the sample rate and block size it is
+        about to be played at, because that is this object's business and not
+        the interface's.
+
+        `bypassed` and `dryBlend` are the original's, which the caller reads
+        before asking. **They travel with a duplicate for the same reason they
+        travel with a move**, which `applyFxMove` states: they belong to the
+        effect rather than to the slot it is sitting in. A duplicate of a
+        saturator blended to a fifth that arrived at the whole of its processed
+        signal would not be a duplicate of what was heard, and a duplicate of a
+        bypassed effect that arrived switched on would change the sound of a
+        chain nobody asked to change.
+
+        What does NOT travel is the automation, and `FxMove.h` carries both the
+        sources and the reason. The addresses of everything the duplicate
+        displaced do travel, and that is the caller's half, exactly as it is
+        for a move.
+
+        @returns false when nothing was done: a plan that was refused or is not
+                 a copy, an index out of range, no instance to place, a plan
+                 that does not fit the rack this engine can see, or a recorder
+                 running. Avid documents the last one for this gesture in the
+                 same breath as for the move ("Plug-ins cannot be moved or
+                 duplicated during recording") and it is a separate entry point,
+                 so it carries its own guard. True means the duplicate is in and
+                 playing; there is no half of it to undo.
+    */
+    bool applyFxCopy (const FxMove::Plan& plan, int fromInsert, int toInsert,
+                      std::unique_ptr<juce::AudioPluginInstance> duplicate,
+                      bool bypassed, float dryBlend);
+
     /** The occupancy of one insert's rack as this engine sees it, which is the
         plugins it actually holds. A caller that also knows about slots whose
         plugin is missing from this computer has to add those: see

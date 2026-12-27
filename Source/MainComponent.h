@@ -250,7 +250,7 @@ private:
     ChannelRackComponent rack { project, engine };
     ModulatorPanel       modPanel { project, engine };
     MixReportPanel       mixReport { engine };
-    MixerComponent     mixer     { engine, project };
+    MixerComponent     mixer     { engine, project, plugins.formats, editWatcher };
     SpinningLogo       logo;
 
     // top bar
