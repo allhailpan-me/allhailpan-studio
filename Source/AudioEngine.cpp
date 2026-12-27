@@ -2318,6 +2318,16 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
     if (! plan.allowed)
         return false;
 
+    // A copy plan applied here would lift the original out of `fromSlot` and
+    // put it in `toSlot`, which is a plugin destroyed by a duplicate: a copy
+    // plan describes two steps and this function applies three. Nothing reaches
+    // it today, because `MixerComponent::moveFx` only ever builds `within` and
+    // `across` plans, and applyFxCopy guards the mirror image of this at
+    // length. Guarded both ways round rather than one, because a plan is a
+    // value and the two kinds are a type apart only in the enum.
+    if (plan.kind != FxMove::Kind::move)
+        return false;
+
     if (! plan.movesAnything())
         return true;                  // dropped on its own slot: nothing to do, and nothing wrong
 

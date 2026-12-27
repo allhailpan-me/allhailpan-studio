@@ -82,19 +82,31 @@
 
     WHAT A COPY IS, AND WHERE ITS RULES COME FROM
 
-    The same gesture with a modifier held duplicates the effect instead of
-    relocating it, which is the thing this header said in its own words could
-    not be done: "with no way to duplicate a plugin instance in this build a
-    mouse slip would destroy a plugin and its automation outright".
+    Duplicating the effect instead of relocating it, which is the thing this
+    header said in its own words could not be done: "with no way to duplicate a
+    plugin instance in this build a mouse slip would destroy a plugin and its
+    automation outright".
 
-    - **One gesture serves both destinations.** Avid, Pro Tools First Help 12.0,
-      "Plug-In Inserts : Moving and Duplicating Plug-In Inserts": "You can move
-      or duplicate an insert by dragging it to a different position on the same
-      track or a different track", by "Option-drag (Mac) or Alt-drag (Windows)".
-      Steinberg agrees in the Nuendo and Cubase Operation Manual, "Copying
-      Insert Effects": "Hold down Alt/Opt, and drag the insert effect on an
-      insert slot". So a duplicate lands wherever it is dropped and there is no
-      second "duplicate here" concept to design.
+    - **One operation serves both destinations, and it is not a drag here.**
+      Avid, Pro Tools First Help 12.0, "Plug-In Inserts : Moving and
+      Duplicating Plug-In Inserts": "You can move or duplicate an insert by
+      dragging it to a different position on the same track or a different
+      track", by "Option-drag (Mac) or Alt-drag (Windows)". Steinberg agrees in
+      the Nuendo and Cubase Operation Manual, "Copying Insert Effects": "Hold
+      down Alt/Opt, and drag the insert effect on an insert slot".
+
+      **Both of those are modifier drags and this studio has neither, for the
+      copy or for the move.** A rack slot here opens a menu, so what those
+      sentences settle is the shape rather than the input: one operation, whose
+      destination may be any slot in any rack, rather than a separate "duplicate
+      here" with a placement rule of its own. A drag would be the right gesture
+      to add and is not this.
+
+      The menu does invent one placement rule, and `MixerComponent` says which:
+      "Duplicate to slot" names the slot, which is what the manuals describe,
+      and "Duplicate to insert" cannot, because a menu has no drop position, so
+      it lands after everything already in that rack, exactly as "Move to
+      insert" does. That is this project's own and is recorded as such.
 
     - **A copy onto an occupied slot shifts, exactly as a move does.**
       Steinberg, same page, v12: "If the destination slot already contains an
@@ -141,9 +153,14 @@
 
     **The duplicate itself arrives with no automation**, which is a departure
     from Avid and is recorded as one rather than implied. Avid states the
-    opposite, in the duplicate procedure rather than in the sentence it shares
-    with the move: "Duplicated plug-in inserts retain their original settings
-    and automation." Cockos documents the other default and makes carrying the
+    opposite twice on the page quoted above, and the second of the two is the
+    one that cannot be read as being only about the move, because it sits
+    inside the "To duplicate an insert:" procedure: "Inserts that are moved or
+    duplicated retain their original settings and automation", and
+    "Duplicated plug-in inserts retain their original settings and automation."
+    Both are quoted verbatim and they are different sentences, which is worth
+    saying because this header now carries each of them in a different
+    section. Cockos documents the other default and makes carrying the
     curves a second gesture, in the REAPER User Guide v7.26 section 2.12: "To
     copy automation envelopes with the FX, use Shift Ctrl drag."
 
@@ -225,13 +242,27 @@ namespace FxMove
 
     /** Which gesture the plan is for.
 
-        Not cosmetic: it decides whether the room has to be real and what
-        `remap` does with the source address. See the header comment. */
+        Not cosmetic. It decides three things, and the first of them is the one
+        that destroys a plugin if it is got wrong:
+
+          * whether the plan is applied with a lift or without one. A move
+            lifts the plugin out of `fromSlot` first; a copy must not, because
+            `fromSlot` still holds the original.
+          * whether the room has to be real, which follows from the same thing:
+            a move inside one rack can borrow the slot it vacates and a copy has
+            nothing to borrow.
+          * what `remap` does with the source address: relocate it, or leave it
+            on the original.
+
+        See the header comment for all three. */
     enum class Kind { move, copy };
 
-    /** What a move comes to.
+    /** What a move or a duplicate comes to.
 
-        APPLIED IN THREE STEPS, IN THIS ORDER, AND THE ORDER IS LOAD BEARING:
+        **HOW IT IS APPLIED DEPENDS ON `kind`, AND GETTING THAT WRONG DESTROYS
+        A PLUGIN.** Both orders are load bearing and neither is the other.
+
+        A MOVE, IN THREE STEPS, IN THIS ORDER:
 
           1. lift the plugin out of `fromSlot`, leaving it empty,
           2. apply `shifts` in the order they appear, each one moving a slot's
@@ -244,13 +275,27 @@ namespace FxMove
         that shift overwrites the plugin being dragged, which is a plugin
         destroyed by a reorder.
 
+        A COPY, IN TWO STEPS, IN THIS ORDER:
+
+          1. apply `shifts` in the order they appear, exactly as above,
+          2. put a NEW instance into `toSlot`.
+
+        **There is no step for `fromSlot`, and a lift there is the original
+        deleted by a duplicate.** For a copy inside one rack the shifts may well
+        carry the original, which is correct and is why the shifts come first:
+        `toSlot` is only clear once they have run. `AudioEngine::applyFxCopy`
+        and `Tests/FxMoveTest.cpp`'s `applyCopyPlan` are the two appliers, and
+        a third should be read against this paragraph rather than against
+        either of them.
+
         Each shift's destination being empty when its step runs is the whole
         reason the order is computed in here rather than left to the caller.
 
-        `allowed` false means nothing is to be done: either the move was asked
-        for with a slot that holds nothing or is out of range, or the
-        destination rack is full. A refused move changes nothing at all, which
-        is the point of refusing rather than displacing. */
+        `allowed` false means nothing is to be done: the operation was asked for
+        with a slot that holds nothing or is out of range, or the destination
+        rack is full, which for a copy includes a full rack it is copying inside
+        of. A refused plan changes nothing at all, which is the point of
+        refusing rather than displacing. */
     struct Plan
     {
         bool allowed = false;
@@ -265,15 +310,24 @@ namespace FxMove
             no-op is allowed and does nothing, so a caller can treat it as
             success without checking first.
 
-            **Every allowed copy does something, including one dropped on the
-            slot it came from.** That is not a no-op the way the same move is: a
-            copy onto an occupied slot shifts the occupant down, and when the
-            occupant is the original, the duplicate takes its place and the
-            original moves one slot later in the chain. Steinberg's sentence
-            describes exactly that and does not exempt the source slot from it.
-            Treating it as a no-op would make the one drop a user is most likely
-            to try, duplicating an effect where it already sits, the one drop
-            that silently does nothing. */
+            **Every allowed copy does something, including one onto the slot it
+            came from.** That is not a no-op the way the same move is: the
+            duplicate takes the slot and the original is carried out of it by
+            the shifts. Treating it as a no-op would make the one thing a user
+            is most likely to try, duplicating an effect where it already sits,
+            the one thing that silently does nothing.
+
+            **Which side of the duplicate the original ends up on is not fixed,
+            and an earlier version of this paragraph said it was.** It claimed
+            the original "moves one slot later in the chain", on the strength of
+            Steinberg's "moved down one slot". That is what happens when the
+            rack has a gap below, and `freeBelowThenAbove` goes upward when it
+            has none, which is the same choice no manual reaches that the move
+            section records at length. Measured on a rack full except slot 0
+            with the original in slot 3: the run slides up, the original lands
+            in slot 2, and it is the duplicate that is later in the chain. The
+            automation stays on the original either way, so what moves with the
+            gap pattern is which of the two instances is the automated one. */
         bool movesAnything() const noexcept
         {
             return allowed && (kind == Kind::copy || ! sameRack || fromSlot != toSlot);
@@ -440,9 +494,18 @@ namespace FxMove
         at all beyond checking that the slot being copied holds something, since
         a copy takes nothing out of it.
 
-        Refused when the destination rack has no free slot, which for a copy
-        into its own rack includes the case where the only apparent room is the
-        slot being copied from. That slot is not room: the original stays in it.
+        Refused when the destination rack has no free slot. For a copy into its
+        own rack that includes a rack whose every slot is taken, where the same
+        drag as a move could never be refused: the move borrows the slot it
+        vacates and the copy vacates nothing.
+
+        **That rests on the caller passing the same value twice and is not
+        something the arithmetic in here maintains.** `from` is never excluded
+        from the search: it does not have to be, because in one rack it reads as
+        occupied. Hand this function a stale copy of the source rack as `dest`
+        and it could plan a shift onto the original. `AudioEngine::applyFxCopy`
+        checks every plan against the rack it actually holds for exactly this
+        class of disagreement, and refuses rather than applying half of it.
 
         @param sourceAndDestAreOneRack  true when `source` and `dest` are the
                same insert's rack, in which case they must be the same value.
@@ -489,10 +552,13 @@ namespace FxMove
         displaced come back unchanged, which is most of them: the least
         disturbance rule above exists to keep it that way.
 
-        The dragged plugin is tested first, and testing the shifts first would
-        answer identically: no shift ever reads the slot being vacated, because
-        that slot is what the shifts slide into, and for a move between racks
-        the two tests are about different inserts anyway. So the order is a
+        For a move the dragged plugin is tested first, and testing the shifts
+        first would answer identically: no shift ever reads the slot being
+        vacated, because that slot is what the shifts slide into, and for a move
+        between racks the two tests are about different inserts anyway. **That
+        argument is about a move and does not carry to a copy**, where the
+        shifts do read `fromSlot`, because nothing is vacated; the conclusion
+        still holds only because the first test is gated on the kind. So the order is a
         statement of which case is the clearer one to read, not a correctness
         requirement, and `Research/fx-move-mutations.py` records a deliberate
         swap of the two as a survivor for exactly that reason. What the order

@@ -1331,9 +1331,10 @@ blindly. Newest first.
 
 ### What is being built
 
-A duplicate of a loaded effect, carrying its settings and its automation, into
-any slot of any insert, refused when the destination rack has no room and
-refused while recording. The rack arithmetic goes in `FxMove.h` beside the
+A duplicate of a loaded effect, carrying its settings, its bypass and its
+blend, into any slot of any insert, refused when the destination rack has no
+room and refused while recording. It carries no automation, which is a
+departure from the best sourced answer and is the correction below. The rack arithmetic goes in `FxMove.h` beside the
 move, which is where the shift rule and the address remap already live.
 
 ### Where the behaviour came from
@@ -1365,23 +1366,43 @@ questions that decide the design, and what the sources say:
   move shifts. Quoting v8 would document a replace and contradict the move. The
   current manuals, v11 and v12, shift for both.
 
-- **A duplicate's automation is duplicated, not relocated.** This was the
-  question the research existed to settle and it is settled. Avid, same page,
-  inside the "To duplicate an insert:" procedure and not shared with the move:
-  "Duplicated plug-in inserts retain their original settings and automation."
-  Ardour reaches the same end state in code: `gtk2_ardour/processor_box.cc`
-  copies the plugin's full state, automation lists and their breakpoints
-  included, while `PBD::Stateful::ForceIDRegeneration` mints fresh controllable
-  and automation ids, so the copy arrives with the original's curves as its own
-  lanes and shares nothing with it.
+- **A duplicate's automation is duplicated, not relocated. THAT SENTENCE WAS
+  WRITTEN BEFORE THE CODE AND IS NOT WHAT SHIPPED.** It is kept rather than
+  edited away, the way this file keeps the spectrum analyser's wrong window
+  constant with its correction, because an audit found it hours later and the
+  failure it invites is the exact one the feature is built to prevent: a reader
+  who believes it sees that `FxMove::remap` does not fork a curve, concludes
+  the remap is the bug, and deletes the `kind == Kind::move` test, which sends
+  every lane on the original onto the duplicate. That is mutation 0 in
+  `Research/fx-copy-mutations.py`.
 
-  **Cockos dissents, and deliberately.** REAPER User Guide v7.26, section 2.12:
-  a Ctrl drag copies the effect to another track, and "To copy automation
-  envelopes with the FX, use Shift Ctrl drag". So in Reaper the curves stay
-  behind unless a second modifier asks for them. Avid's rule is followed here
-  because it is the one stated for a rack shaped like this one and because it
-  matches what `remap` already does for a move, but the dissent is recorded so
-  that nobody later reads "automation travels" as unanimous.
+  **What is true of the sources is unchanged.** Avid, same page, inside the "To
+  duplicate an insert:" procedure and not shared with the move: "Duplicated
+  plug-in inserts retain their original settings and automation." Ardour
+  reaches the same end state in code: `gtk2_ardour/processor_box.cc` copies the
+  plugin's full state, automation lists and their breakpoints included, while
+  `PBD::Stateful::ForceIDRegeneration` mints fresh controllable and automation
+  ids, so the copy arrives with the original's curves as its own lanes and
+  shares nothing with it.
+
+  **Cockos dissents, deliberately, and Cockos is what shipped.** REAPER User
+  Guide v7.26, section 2.12: a Ctrl drag copies the effect to another track,
+  and "To copy automation envelopes with the FX, use Shift Ctrl drag". So in
+  Reaper the curves stay behind unless a second modifier asks for them.
+
+  **Why the decision changed once the code was being written.** Automation here
+  is not a property of a plugin. A curve is an `AutoCurve` held by a clip
+  (`Project.h`, `std::shared_ptr<AutoCurve> curve`), with a target naming the
+  parameter, so forking a curve means creating clips in the arrangement, at a
+  position and on a track nobody chose, every time somebody duplicates an
+  effect to try a variant of it. That is a change to the song, and no manual
+  in any of the ten studios describes a duplicate that writes to the
+  arrangement. Avid's rule is right for Avid's architecture, where an
+  automation playlist belongs to a track and a plugin rather than to a clip.
+
+  So the duplicate arrives with no automation, the original keeps its own, and
+  everything the duplicate displaced takes its lanes with it.
+  `Source/FxMove.h` is the authority on this and says the same.
 
 - **Steinberg, Apple, PreSonus, Image-Line, Bitwig and Ardour's own manual are
   silent on the automation question**, named as such rather than filled in.
@@ -1422,9 +1443,70 @@ ports-names. (this needs a better solution which retains connections)". Nothing
 in this studio gives an effect a side-chain today, so there is nothing to strip,
 but this is where to look the day one appears.
 
+### What the audit found
+
+The arithmetic survived it: `copyTo` is `across` shaped whichever rack it lands
+in, the slot being copied from is never borrowed as room, a refused copy moves
+no address, the duplicate is in the bounce because it is an ordinary plugin in
+an ordinary slot, and nothing is instantiated or allocated under the graph
+lock. The auditor swept the whole pipeline, including the disagreement nothing
+in `Tests/` can see, between the mixer's wide view of a rack and the engine's
+narrower one: 7596 applied and 1152 refused per direction with no slot ever
+holding a plugin in the engine and a missing entry in the project at once.
+
+What it found instead was five things, four of them in prose rather than in
+code, which is the category this project keeps being bitten by:
+
+1. **This entry recorded the opposite automation decision from the one the code
+   implements.** Corrected above rather than deleted. The worst of the five,
+   because a record that disagrees with the code sends the next person to
+   "fix" the code.
+2. **`FxMove::Plan`'s own documentation still described three steps with the
+   lift first**, for a struct that now also carries copy plans, where a lift is
+   the original deleted. The shipped appliers both do the right thing; the
+   authority they were meant to read did not say so. Now documents both orders
+   and says which `kind` each belongs to.
+3. **A comment claimed the original "moves one slot later in the chain"** when a
+   duplicate lands on its own slot. Measured, it can move one slot earlier: a
+   rack with no gap below slides its run upward, which is the same choice no
+   manual reaches that the move already records. The paragraph now carries the
+   measurement and the wrong claim with it.
+4. **The copy section opened by describing a modifier drag this studio does not
+   have**, for the copy or for the move, and concluded that nothing had to
+   invent a placement rule while "Duplicate to insert" was inventing one four
+   hundred lines away. Both corrected.
+5. **The edit listener was attached before the state was restored**, so a
+   duplicate that was then refused left the project marked dirty for an edit
+   that did not happen. Every other state load in the studio runs inside
+   `ignoreEditsForAWhile` for this reason and there is no reaching that from
+   the mixer, so the listener is attached after the restore instead.
+
+Two more things it raised that were taken rather than argued with:
+
+- **The blocking `createPluginInstance` was the wrong overload**, and JUCE says
+  so in the header rather than in anybody's opinion: an AudioUnit v3 plugin must
+  not be instantiated that way on the message thread, and this studio registers
+  AudioUnit on macOS. Now asynchronous, like `MainComponent::loadFx`, which
+  moved the plan to after the wait: the message thread is live while a plugin
+  starts, so planning before it and applying after it is how the project and
+  the engine come to disagree.
+- **Three ways a duplicate can fail said nothing at all.** A plugin that will
+  not start, a rack that filled up while it was starting, and a take that began
+  in the same window are exactly the cases the menu cannot predict, and the menu
+  comment two screens up says that an item offered, chosen and then silently
+  doing nothing is a studio that looks broken. Each now says which it was.
+
 ### Still to do
 
-Filled in as the night goes.
+- **A drag.** The manuals document this gesture as a modifier drag and the rack
+  has no drag at all, for the move either. The menu is what exists.
+- **Carrying the automation, as a second operation**, which is Reaper's answer
+  rather than a compromise: "Duplicate with automation" would have to create
+  the clips the curves live on, and where those clips go is the design question
+  that stopped it tonight.
+- **A side-chain**, if one is ever added to an effect here. Ardour strips a
+  duplicate's side-chain state rather than copying it, and its own comment calls
+  that inadequate.
 
 ## 2026-12-26: a time offset on each strip, and the four references that agree on nothing
 

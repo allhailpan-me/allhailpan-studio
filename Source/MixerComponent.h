@@ -3400,19 +3400,36 @@ private:
         The gesture and its rules are sourced in `FxMove.h`. What is here is the
         order, and the order is the only place this can go wrong quietly:
 
-          1. plan it over the whole truth, the way a move is planned, so the
-             rack and the addresses cannot be arranged differently,
-          2. make the instance and give it the original's state,
-          3. hand it to the engine, which does the atomic half,
-          4. put the project's addresses through the same plan,
-          5. push the arrangement, or the engine runs automation off a snapshot
+          1. take the description, the state, the bypass and the blend off the
+             original NOW, because the original is addressed by slot and a copy
+             into its own rack shifts it,
+          2. ask for the instance, which is asynchronous,
+          3. when it arrives, give it the state and plan the copy against the
+             rack AS IT IS THEN,
+          4. hand it to the engine, which does the atomic half,
+          5. put the project's addresses through the same plan,
+          6. push the arrangement, or the engine runs automation off a snapshot
              that predates the shifts.
 
-        **Step 2 is deliberately not under the graph lock and deliberately not
-        in the engine.** Making a plugin instance reads a file and runs the
-        plugin's own startup, which is the one thing that must never happen
-        while the audio thread is trying for that lock. `AudioEngine::applyFxCopy`
-        says the same thing from its side.
+        **Step 2 is asynchronous because JUCE says it has to be.** The blocking
+        overload's own documentation, read out of
+        `juce_AudioPluginFormatManager.h` at the 9.0.3 tag: "If you intend to
+        instantiate a AudioUnit v3 plug-in then you must either use the
+        non-blocking asynchronous version below or call this method from a
+        thread other than the message thread and without blocking the message
+        thread." `PluginManager` registers AudioUnit on macOS, so the blocking
+        call is the one path JUCE documents as unsupported for a format this
+        studio hosts, and even where it works it freezes the window for however
+        long a large sampler takes to start. `MainComponent::loadFx` already
+        loads an effect this way and this follows it.
+
+        **Which is why step 3 plans late rather than early.** The message thread
+        is alive while the plugin starts, so the rack can change underneath
+        this: another duplicate, a move, a removal. Planning before the wait and
+        applying after it is how the project and the engine come to disagree.
+        The plan is therefore made against the rack as it is when the instance
+        arrives, and `AudioEngine::applyFxCopy` checks it again against the rack
+        it actually holds.
 
         **The state is copied rather than the instance**, because there is no
         such thing as copying an instance: `getStateInformation` and
@@ -3422,71 +3439,109 @@ private:
         with the original, which is the one thing every studio assumes and only
         Ardour's source demonstrates.
 
-        @returns false when nothing happened at all: a slot holding an effect
-                 this computer has no copy of, a rack with no room, a plugin
-                 that would not start, or a recorder running.
+        Nothing is reported back, because nothing useful could be: the answer
+        arrives after the menu has closed. The three ways it can come to
+        nothing say so in a box instead, and each of them is a way that could
+        not be predicted when the menu was built.
     */
-    bool duplicateFx (int fromInsert, int fromSlot, int toInsert, int toSlot)
+    void duplicateFx (int fromInsert, int fromSlot, int toInsert, int toSlot)
     {
         // An effect that is in the project and not on this computer reads as an
         // occupied slot everywhere else, correctly, and cannot be duplicated:
-        // there is nothing to take a description or a state from. Refused here
-        // rather than planned and then abandoned, so the project is never put
-        // through a plan the engine did not apply.
+        // there is nothing to take a description or a state from.
         auto* original = engine.getFx (fromInsert, fromSlot);
         if (original == nullptr)
-            return false;
+            return;
 
-        const auto plan = FxMove::copyTo (rackFor (fromInsert), fromSlot,
-                                          rackFor (toInsert), toSlot,
-                                          fromInsert == toInsert);
-        if (! plan.allowed)
-            return false;
-
-        juce::String error;
-        auto instance = formats.createPluginInstance (original->getPluginDescription(),
-                                                      engine.getSampleRate(),
-                                                      engine.getBlockSize(), error);
-        if (instance == nullptr)
-            return false;
-
-        // The same listener every other plugin in the studio is given, and
-        // given before the state arrives so that nothing about the duplicate
-        // goes unnoticed.
-        instance->addListener (&edits);
-
-        // An instrument that has nothing to save gives back nothing, and
-        // setStateInformation is not obliged to cope with an empty block, so
-        // the copy is only made when there is something to copy. A plugin with
-        // no state is a plugin whose defaults are its state.
-        juce::MemoryBlock state;
-        original->getStateInformation (state);
-        if (state.getSize() > 0)
-            instance->setStateInformation (state.getData(), (int) state.getSize());
-
-        // Read off the original before the engine starts moving slots about,
-        // because a copy into its own rack shifts the original and these are
-        // addressed by slot.
+        // Read off the original before anything is asked for, because by the
+        // time the instance arrives the original may have been moved, removed,
+        // or shifted by somebody else's edit, and these are all addressed by
+        // slot. What is duplicated is the effect as it was when the user asked.
+        const auto description = original->getPluginDescription();
         const bool  bypassed = engine.insert (fromInsert).bypass[(size_t) fromSlot].load();
         const float dryBlend = engine.getFxDry (fromInsert, fromSlot);
 
-        if (! engine.applyFxCopy (plan, fromInsert, toInsert, std::move (instance),
-                                  bypassed, dryBlend))
-            return false;
+        juce::MemoryBlock state;
+        original->getStateInformation (state);
 
-        // Everything the duplicate displaced takes its lanes with it. The
-        // original's lanes stay on the original, which `FxMove::remap` knows
-        // because the plan says it is a copy: see that header for what
-        // answering the move's question here would do.
-        remapAddresses (plan, fromInsert, toInsert);
-        refresh();
-        edited();
+        juce::Component::SafePointer<MixerComponent> safe (this);
+        const auto name = description.name;
 
-        // For the reason moveFx gives at length: the addresses are not engine
-        // state, automation runs off a snapshot holding copies of them, and
-        // only pushing the arrangement rebuilds it.
-        project.changed();
-        return true;
+        formats.createPluginInstanceAsync (description, engine.getSampleRate(), engine.getBlockSize(),
+            [safe, name, state, bypassed, dryBlend, fromInsert, fromSlot, toInsert, toSlot]
+            (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
+        {
+            if (safe == nullptr)
+                return;
+            auto& self = *safe;
+
+            const auto refuse = [&name] (const juce::String& why)
+            {
+                juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                                  .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                                  .withTitle ("Couldn't duplicate " + name)
+                                                  .withMessage (why)
+                                                  .withButton ("OK"),
+                                              nullptr);
+            };
+
+            if (instance == nullptr)
+            {
+                refuse (error.isNotEmpty() ? error : juce::String ("The plugin didn't start."));
+                return;
+            }
+
+            // THE STATE BEFORE THE LISTENER, and the order is the whole of what
+            // it does. Plugins notify their listeners while they restore, which
+            // is why every other state load in the studio runs inside
+            // MainComponent::ignoreEditsForAWhile. There is no reaching that
+            // from here, so the listener is attached after the restore instead.
+            // Attached before it, a duplicate that is then refused leaves the
+            // project marked dirty for an edit that did not happen, and the
+            // user is asked to save a session nothing changed in. A plugin that
+            // notifies later, off its own timer, is beyond either remedy.
+            //
+            // A plugin that writes nothing from getStateInformation duplicates
+            // at its defaults. Nothing here can do better, and such a plugin
+            // already loses its settings through ProjectIO for the same reason.
+            if (state.getSize() > 0)
+                instance->setStateInformation (state.getData(), (int) state.getSize());
+
+            instance->addListener (&self.edits);
+
+            // Planned here rather than before the wait: see the comment above.
+            const auto plan = FxMove::copyTo (self.rackFor (fromInsert), fromSlot,
+                                              self.rackFor (toInsert), toSlot,
+                                              fromInsert == toInsert);
+            if (! plan.allowed)
+            {
+                refuse ("There is no room for it. The rack filled up while the plugin was starting.");
+                return;
+            }
+
+            if (! self.engine.applyFxCopy (plan, fromInsert, toInsert, std::move (instance),
+                                           bypassed, dryBlend))
+            {
+                refuse (self.engine.isRecordingAudio() || self.engine.isRecordingMidi()
+                          ? juce::String ("A take started while the plugin was loading, and an effect "
+                                          "cannot be duplicated during recording.")
+                          : juce::String ("The rack changed while the plugin was starting."));
+                return;
+            }
+
+            // Everything the duplicate displaced takes its lanes with it. The
+            // original's lanes stay on the original, which `FxMove::remap` knows
+            // because the plan says it is a copy: see that header for what
+            // answering the move's question here would do.
+            self.remapAddresses (plan, fromInsert, toInsert);
+            self.refresh();
+            self.edited();
+
+            // For the reason moveFx gives at length: the addresses are not
+            // engine state, automation runs off a snapshot holding copies of
+            // them, and only pushing the arrangement rebuilds it.
+            self.project.changed();
+        });
     }
 
     /** Where a move to another insert lands: after everything already in that
@@ -3581,9 +3636,12 @@ private:
 
         // A duplicate names its destination the same way a move does, and for
         // the same reason: no manual in any of the ten studios read describes a
-        // duplicate that chooses its own slot, every documented one lands where
-        // it is dropped, and a menu that invented a placement rule would be
-        // inventing it. See `FxMove.h`.
+        // duplicate that chooses its own slot, and every documented one lands
+        // where it is dropped. "Duplicate to slot" is that. "Duplicate to
+        // insert" cannot be, because a menu has no drop position in another
+        // rack, so it lands after everything already in that one, which is this
+        // project's own rule and is the same one "Move to insert" uses. See
+        // `FxMove.h` and `appendSlot`.
         menu.addSeparator();
 
         // Two reasons a duplicate cannot be offered at all, and both are said
