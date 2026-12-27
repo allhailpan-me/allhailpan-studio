@@ -2318,6 +2318,16 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
     if (! plan.allowed)
         return false;
 
+    // A copy plan applied here would lift the original out of `fromSlot` and
+    // put it in `toSlot`, which is a plugin destroyed by a duplicate: a copy
+    // plan describes two steps and this function applies three. Nothing reaches
+    // it today, because `MixerComponent::moveFx` only ever builds `within` and
+    // `across` plans, and applyFxCopy guards the mirror image of this at
+    // length. Guarded both ways round rather than one, because a plan is a
+    // value and the two kinds are a type apart only in the enum.
+    if (plan.kind != FxMove::Kind::move)
+        return false;
+
     if (! plan.movesAnything())
         return true;                  // dropped on its own slot: nothing to do, and nothing wrong
 
@@ -2448,6 +2458,145 @@ bool AudioEngine::applyFxMove (const FxMove::Plan& plan, int fromInsert, int toI
         updateLatency();
     }
 
+    return true;
+}
+
+bool AudioEngine::applyFxCopy (const FxMove::Plan& plan, int fromInsert, int toInsert,
+                               std::unique_ptr<juce::AudioPluginInstance> duplicate,
+                               bool bypassed, float dryBlend)
+{
+    static_assert (kNumFxSlots <= FxMove::maxSlots,
+                   "FxMove::maxSlots has to cover a whole rack: a plan writes one shift per slot");
+
+    if (! juce::isPositiveAndBelow (fromInsert, kNumInserts)
+        || ! juce::isPositiveAndBelow (toInsert, kNumInserts))
+        return false;
+
+    // A plan made for the other gesture is refused rather than applied, because
+    // the two differ in what the caller has already done with the project's
+    // addresses: a move relocates the source address and a copy leaves it on
+    // the original. Applying a move plan here would place the duplicate where
+    // the engine agrees with the plan and the automation does not.
+    if (! plan.allowed || plan.kind != FxMove::Kind::copy)
+        return false;
+
+    if (duplicate == nullptr)
+        return false;
+
+    if (! juce::isPositiveAndBelow (plan.fromSlot, kNumFxSlots)
+        || ! juce::isPositiveAndBelow (plan.toSlot, kNumFxSlots)
+        || plan.numShifts > kNumFxSlots)
+        return false;
+
+    if ((plan.sameRack) != (fromInsert == toInsert))
+        return false;
+
+    // Avid's one documented restriction on this gesture, which names the
+    // duplicate as well as the move: "Plug-ins cannot be moved or duplicated
+    // during recording". A duplicate adds an effect to a chain, so it moves
+    // that insert's compensation figure, and RecordAlign.h latches that figure
+    // once when a take starts precisely so it cannot move partway through
+    // somebody's performance.
+    if (isRecordingAudio() || isRecordingMidi())
+        return false;
+
+    // Does the plan fit the rack this engine actually holds? The same question
+    // applyFxMove asks and for the same reason, with one difference that is the
+    // whole of this gesture: THERE IS NO LIFT. A copy takes nothing out of the
+    // source, so no slot is freed before the shifts run, and a plan that
+    // borrowed the source slot as room would be caught here rather than
+    // overwriting the original with its own duplicate.
+    //
+    // Only the destination rack is walked, because that is the only rack a copy
+    // writes to: when the two are one rack, the source is this one.
+    {
+        bool destFull[kNumFxSlots] {};
+        for (int slot = 0; slot < kNumFxSlots; ++slot)
+            destFull[slot] = insertSlots[(size_t) toInsert].fx[(size_t) slot].plugin != nullptr;
+
+        for (int i = 0; i < plan.numShifts; ++i)
+        {
+            const auto shift = plan.shifts[i];
+            if (! juce::isPositiveAndBelow (shift.from, kNumFxSlots)
+                || ! juce::isPositiveAndBelow (shift.to, kNumFxSlots)
+                || destFull[shift.to])
+                return false;
+
+            destFull[shift.to]   = destFull[shift.from];
+            destFull[shift.from] = false;
+        }
+
+        if (destFull[plan.toSlot])
+            return false;
+    }
+
+    // Everything the new slot needs, allocated out here on the message thread,
+    // which is the same list setFx prepares and for the same reasons: the audio
+    // thread indexes the scratch, the dry copy and lastAuto and must never be
+    // the one to grow them.
+    FxSlot incoming;
+    preparePlugin (*duplicate);
+    duplicate->addListener (&latencyWatcher);        // after prepareToPlay, as setChannelPlugin says
+    incoming.channels = channelsFor (*duplicate);
+    incoming.scratch.setSize (incoming.channels, bufferCapacity());
+    incoming.dry.setSize (2, bufferCapacity(), false, true, true);
+    incoming.lastAuto.assign ((size_t) duplicate->getParameters().size(), -1.0f);
+    incoming.plugin = std::move (duplicate);
+
+    // The blend starts latched where it is going to sit rather than ramping to
+    // it, for the reason setFx gives: a ramp left at the default would fade the
+    // duplicate in from the whole of its processed signal over the blend's five
+    // milliseconds, on the front of the first block it ever plays, which for a
+    // duplicate of a blended effect is an audible swell that the original does
+    // not have.
+    incoming.dryRamp.latch ((double) dryBlend);
+
+    auto& dest       = insertSlots[(size_t) toInsert];
+    auto& destBypass = controls[(size_t) toInsert].bypass;
+    auto& destDry    = controls[(size_t) toInsert].fxDry;
+
+    {
+        const juce::SpinLock::ScopedLockType lock (graphLock);
+
+        // Two steps rather than the move's three, and in this order. The shifts
+        // come first because the duplicate's slot is only clear once they have
+        // run; there is nothing to lift out of the way first, which is exactly
+        // why a copy cannot borrow the source slot as room.
+        for (int i = 0; i < plan.numShifts; ++i)
+        {
+            const auto shift = plan.shifts[i];
+            std::swap (dest.fx[(size_t) shift.to], dest.fx[(size_t) shift.from]);
+
+            // Bypass and blend belong to the effect and not to the slot, so a
+            // displaced plugin takes them with it. Left behind, the chain that
+            // was built is not the chain that plays: the displaced effect comes
+            // back switched on and at full wet, and the duplicate arriving in
+            // its slot is silently switched off or blended down. The same two
+            // lines applyFxMove carries, and the same reason.
+            destBypass[(size_t) shift.to].store (destBypass[(size_t) shift.from].load());
+            destBypass[(size_t) shift.from].store (false);
+            destDry[(size_t) shift.to].store (destDry[(size_t) shift.from].load());
+            destDry[(size_t) shift.from].store (SlotMix::noDry);
+        }
+
+        std::swap (dest.fx[(size_t) plan.toSlot], incoming);
+        destBypass[(size_t) plan.toSlot].store (bypassed);
+        destDry[(size_t) plan.toSlot].store (dryBlend);
+
+        // CLAUDE.md's standing rule, and a duplicate is on its list twice over:
+        // it adds a plugin's reported latency to that insert's chain, and the
+        // shifts it made room with change nothing about the total only for
+        // plugins that report a fixed latency, which nothing here may assume of
+        // all of them.
+        updateLatency();
+    }
+
+    // `incoming` now holds whatever the destination slot was holding, and it
+    // was declared before the lock so that it is destroyed out here, after the
+    // lock has gone. A slot with no plugin owns no allocation today, which is a
+    // property of setFx and applyFxMove rather than of anything in here, so
+    // this does not lean on it: a free is an allocator call like any other and
+    // the audio thread only ever *tries* the graph lock.
     return true;
 }
 

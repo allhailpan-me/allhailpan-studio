@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
-// Checks what happens when an effect is moved from one slot to another:
-// FxMove.h.
+// Checks what happens when an effect is moved from one slot to another, and
+// what happens when it is duplicated instead: FxMove.h.
 //
 // Nothing in here can announce that it is wrong. A plan that slides the wrong
 // run of slots still produces a rack full of plugins that all still process
@@ -46,6 +46,44 @@
 //     that restates what the code it is checking already did is the kind of
 //     test this project warns about, so it is bounded against the request
 //     rather than against the plan now.
+//
+// A COPY IS THE SAME GESTURE WITH ONE THING TAKEN OUT OF THE ARITHMETIC, AND
+// EVERY DIFFERENCE BELOW FOLLOWS FROM IT. Nothing is lifted. A copy is applied
+// in two steps, the shifts and then a brand new identity into the slot it was
+// dropped on, where a move has three. Two consequences, and the file asserts
+// both rather than taking the header's word for them:
+//
+//   * THE ROOM HAS TO BE REAL. A reorder inside one rack can never be refused,
+//     because the slot being vacated is the room. A copy vacates nothing, so a
+//     full rack is full even when it is the rack the copy came from, and the
+//     slot being copied from is not room however much it looks like it: the
+//     original stays in it. Allowing that drop would write the duplicate over
+//     the original. The pair that says this is the same drag, on the same full
+//     rack, allowed as a move and refused as a copy, and it is pinned as well
+//     as swept because a plan carrying the wrong kind satisfies every property
+//     about counts and order.
+//   * THE SOURCE ADDRESS FORKS RATHER THAN TRAVELS. A move takes its
+//     automation with it, so the dragged plugin's address becomes the
+//     destination. A copy leaves the original in the chain and still playing,
+//     so that address has to stay on the original, which may itself have been
+//     pushed aside to make room, and the slot the duplicate took is named by
+//     no address that existed before. Answer the move's question for a copy
+//     and every lane on the original jumps onto the duplicate the moment it is
+//     made: the plugin still in the chain has none and the new one drives
+//     curves nobody aimed at it. Nothing errors and the project still loads,
+//     which is this file's whole subject.
+//
+//     So the remap of the source address is checked against where the ORIGINAL
+//     ended up, read out of the applied rack rather than predicted from the
+//     plan, and separately checked never to name the duplicate's slot. It is
+//     asserted for a copy inside one rack as well as across two, because the
+//     one rack case is where the original really does move and so the one
+//     where a move's answer looks most plausible.
+//
+// `checkAddresses` is reused for both gestures unchanged. It asks only whether
+// every address that resolved to a plugin still resolves to the same plugin,
+// which is a question about identities rather than about which gesture moved
+// them, so it assumes nothing about the dragged plugin having relocated.
 //
 //   ./Tests/run.sh
 // ---------------------------------------------------------------------------
@@ -457,6 +495,600 @@ void sweepThereAndBack()
 }
 
 // ---------------------------------------------------------------------------
+// DUPLICATING AN EFFECT. The two steps the header specifies for a copy, in its
+// order: the shifts, and then a brand new identity into the slot it was
+// dropped on. There is no lift, which is the whole difference.
+//
+// Returns the identity that was duplicated, read before the shifts run,
+// because a copy into its own rack can carry the original along with
+// everything else the duplicate displaced. `source` and `dest` are the same
+// object in that case, and that aliasing is what the refusal exists for: there
+// is no lift to make a hole in the rack first.
+// ---------------------------------------------------------------------------
+int applyCopyPlan (const FxMove::Plan& plan, Ids& source, Ids& dest, int newId,
+                   const std::string& what)
+{
+    check (plan.movesAnything(), what + ": an allowed copy had nothing to do");
+    if (! plan.movesAnything())
+        return 0;
+
+    const int original = source[(size_t) plan.fromSlot];
+    check (original != 0, what + ": the plan duplicated a slot that holds nothing");
+
+    for (int i = 0; i < plan.numShifts; ++i)
+    {
+        const auto shift = plan.shifts[i];
+        check (dest[(size_t) shift.to] == 0,
+               what + ": a shift ran onto a slot that was still occupied");
+        check (dest[(size_t) shift.from] != 0,
+               what + ": a shift moved a slot that holds nothing");
+        dest[(size_t) shift.to]   = dest[(size_t) shift.from];
+        dest[(size_t) shift.from] = 0;
+    }
+
+    check (dest[(size_t) plan.toSlot] == 0,
+           what + ": the destination slot was not clear by the time the duplicate arrived");
+    dest[(size_t) plan.toSlot] = newId;
+    return original;
+}
+
+// Everything one copy has to satisfy, for one before state and one drag.
+// Called from both sweeps, so that a copy inside one rack and a copy between
+// two are held to exactly the same claims: the header says a copy is `across`
+// shaped whichever it is, and that is itself one of the claims.
+//
+// `oneRack` true means `sourceBefore` and `destBefore` are two names for the
+// same rack and `fromInsert` and `toInsert` are the same insert, which is how
+// the caller knows and the header does not.
+void checkCopy (const Ids& sourceBefore, const Ids& destBefore,
+                int sourceSlots, int destSlots, int from, int to, bool oneRack,
+                int fromInsert, int toInsert, const std::string& what)
+{
+    const auto sourceRack = occupancyOf (sourceBefore, sourceSlots);
+    const auto destRack   = occupancyOf (destBefore, destSlots);
+
+    const auto plan = FxMove::copyTo (sourceRack, from, destRack, to, oneRack);
+
+    check (plan.kind == FxMove::Kind::copy, what + ": a copy was not planned as a copy");
+    check (plan.sameRack == oneRack,
+           what + ": the plan disagreed with the caller about whether the racks are one");
+
+    if (sourceBefore[(size_t) from] == 0)
+    {
+        // Nothing to duplicate. Refused rather than read as a request to put
+        // something empty into the destination, which would displace a plugin
+        // to make room for nothing.
+        check (! plan.allowed, what + ": copying an empty slot was allowed");
+        return;
+    }
+
+    // Refused when and only when the destination rack has no free slot in it,
+    // asserted both ways round because refusing is this project's own decision
+    // rather than anybody's documented rule. A full rack is full even when it
+    // is the rack the copy came from: the original stays in its slot, so that
+    // slot is not room.
+    const bool hasRoom = destRack.freeCount() > 0;
+    check (plan.allowed == hasRoom,
+           what + (hasRoom ? ": a copy into a rack with room was refused"
+                           : ": a copy into a full rack was allowed"));
+
+    if (! plan.allowed)
+    {
+        // A refused copy is inert: no work described, no slots named, and
+        // every address in either rack comes back exactly as it went in.
+        check (plan.numShifts == 0, what + ": a refused copy carried shifts");
+        check (plan.fromSlot == -1 && plan.toSlot == -1,
+               what + ": a refused copy named slots to act on");
+        check (! plan.movesAnything(), what + ": a refused copy claimed to do something");
+
+        for (int insert : { fromInsert, toInsert })
+            for (int slot = 0; slot < maxSlots; ++slot)
+                check (FxMove::remap (plan, fromInsert, toInsert, { insert, slot })
+                           == FxMove::Address { insert, slot },
+                       what + ": a refused copy moved an address");
+        return;
+    }
+
+    // Every allowed copy does something, including one dropped on the slot it
+    // came from: the duplicate takes that slot and the original goes one later
+    // in the chain.
+    check (plan.movesAnything(), what + ": an allowed copy claimed to do nothing");
+    check (plan.fromSlot == from && plan.toSlot == to,
+           what + ": the plan named slots nobody asked for");
+
+    // Every shift is one step, inside the destination rack. One step is
+    // Steinberg's sentence for both gestures: "the existing effect is moved
+    // down one slot".
+    for (int i = 0; i < plan.numShifts; ++i)
+    {
+        const auto shift = plan.shifts[i];
+        check (shift.from >= 0 && shift.from < destSlots
+                   && shift.to >= 0 && shift.to < destSlots,
+               what + ": a shift reached outside the destination rack");
+        check (shift.to - shift.from == 1 || shift.from - shift.to == 1,
+               what + ": a shift moved a plugin more than one slot");
+    }
+
+    // Making room is one rule for both gestures, which is what lets the header
+    // say a copy is `across` shaped whichever rack it lands in. Asserted
+    // against `across` itself rather than restated here, so a copy that grew
+    // its own idea of which way to push, or of when there is room, fails even
+    // where the direction is invisible to every other property.
+    const auto asAcross = FxMove::across (sourceRack, from, destRack, to);
+    check (asAcross.allowed == plan.allowed
+               && asAcross.toSlot == plan.toSlot
+               && asAcross.numShifts == plan.numShifts,
+           what + ": the copy did not make room the way a move between racks does");
+    for (int i = 0; i < plan.numShifts && i < asAcross.numShifts; ++i)
+        check (asAcross.shifts[i] == plan.shifts[i],
+               what + ": the copy shifted a different run from the move");
+
+    // Apply it. The duplicate arrives as an identity nothing in either rack
+    // has, which is what lets the conservation check below say that one
+    // plugin appeared and nothing else did.
+    constexpr int newId = 90;
+
+    Ids sourceAfter = sourceBefore, destOwn = destBefore;
+    Ids& destAfter = oneRack ? sourceAfter : destOwn;
+
+    const int original = applyCopyPlan (plan, sourceAfter, destAfter, newId, what);
+
+    check (destAfter[(size_t) to] == newId,
+           what + ": the duplicate did not land on the slot it was dropped on");
+
+    check (inOrder (destAfter, destSlots).size() == inOrder (destBefore, destSlots).size() + 1,
+           what + ": the destination rack did not gain exactly one plugin");
+
+    auto beforeAll = inOrder (sourceBefore, sourceSlots);
+    auto afterAll  = inOrder (sourceAfter,  sourceSlots);
+    if (! oneRack)
+    {
+        for (int id : inOrder (destBefore, destSlots))
+            beforeAll.push_back (id);
+        for (int id : inOrder (destAfter, destSlots))
+            afterAll.push_back (id);
+    }
+    beforeAll.push_back (newId);
+    check (sorted (afterAll) == sorted (beforeAll),
+           what + ": a plugin was created or destroyed");
+
+    // A COPY IS NOT A LINK. Every identity sits in exactly one slot afterwards,
+    // so the duplicate is an instance of its own rather than a second reference
+    // to the original, and the original is still in a slot of its own. A plan
+    // that asked for the duplicate to be put where the original still sits
+    // reads as one identity in two places here.
+    {
+        const auto all = sorted (afterAll);
+        for (size_t i = 1; i < all.size(); ++i)
+            check (all[i] != all[i - 1], what + ": one plugin ended up in two slots");
+    }
+
+    // The duplicate aside, the plugins come out in the order they went in, and
+    // between two racks the source rack is not touched at all, because a copy
+    // takes nothing out of it.
+    check (withoutId (inOrder (destAfter, destSlots), newId) == inOrder (destBefore, destSlots),
+           what + ": the order of the destination rack changed");
+    if (! oneRack)
+        check (sourceAfter == sourceBefore,
+               what + ": a copy changed the rack it was taken from");
+
+    checkAddresses (plan, fromInsert, toInsert, sourceBefore, destBefore,
+                    sourceAfter, destAfter, sourceSlots, destSlots, what);
+
+    // THE FORK. The address of the plugin that was dragged names the ORIGINAL
+    // afterwards, wherever the shifts left it, and never the slot the
+    // duplicate took. Where the original ended up is read out of the applied
+    // rack rather than predicted, so a plan and a remap that agree with each
+    // other and disagree with the rack cannot both pass.
+    int originalSlot = -1;
+    for (int slot = 0; slot < sourceSlots; ++slot)
+        if (sourceAfter[(size_t) slot] == original)
+            originalSlot = slot;
+
+    if (originalSlot < 0)
+    {
+        fail (what + ": the original is no longer in the rack it was copied from");
+    }
+    else
+    {
+        const auto forked = FxMove::remap (plan, fromInsert, toInsert,
+                                           { fromInsert, plan.fromSlot });
+        check (forked == FxMove::Address { fromInsert, originalSlot },
+               what + ": the source address stopped naming the original");
+        check (! (forked == FxMove::Address { toInsert, plan.toSlot }),
+               what + ": the source address was handed to the duplicate");
+    }
+}
+
+// `Kind` is not cosmetic, swept rather than only pinned: wherever a copy is
+// allowed, the dragged plugin's address must NOT come out where the same drag
+// as a move would have sent it. A move takes its lanes to the destination; a
+// copy leaves them on the original, which is still in the chain. Equal answers
+// here mean the duplicate has been handed the original's automation, which is
+// the one fault this header exists to prevent and the one that looks like
+// nothing at all.
+void checkGesturesDiffer (const FxMove::Plan& asCopy, const FxMove::Plan& asMove,
+                          int fromInsert, int toInsert, int from, const std::string& what)
+{
+    if (! asCopy.allowed)
+        return;
+
+    const FxMove::Address dragged { fromInsert, from };
+    check (! (FxMove::remap (asCopy, fromInsert, toInsert, dragged)
+                  == FxMove::remap (asMove, fromInsert, toInsert, dragged)),
+           what + ": a copy sent the dragged plugin's lanes where a move would have");
+}
+
+// ---------------------------------------------------------------------------
+// A copy inside one rack. Swept exhaustively: every rack size, every occupancy
+// pattern, every source and every destination. No part of this space is safe
+// to sample, because the refusal lives in here as much as in the two rack
+// case, which is the thing that is not true of a move, and because the shapes
+// that tell the directions and the fork apart are the ones with gaps in
+// particular places.
+// ---------------------------------------------------------------------------
+void sweepCopyWithin()
+{
+    for (int slots = 1; slots <= maxSlots; ++slots)
+    {
+        for (int pattern = 0; pattern < (1 << slots); ++pattern)
+        {
+            Ids before {};
+            int nextId = 1;
+            for (int i = 0; i < slots; ++i)
+                if ((pattern >> i) & 1)
+                    before[(size_t) i] = nextId++;
+
+            const auto rack = occupancyOf (before, slots);
+
+            for (int from = 0; from < slots; ++from)
+            {
+                for (int to = 0; to < slots; ++to)
+                {
+                    const std::string what = "copy " + std::to_string (from) + " to "
+                                           + std::to_string (to) + " in pattern "
+                                           + std::to_string (pattern) + " of "
+                                           + std::to_string (slots);
+
+                    checkCopy (before, before, slots, slots, from, to, true, 3, 3, what);
+
+                    if (before[(size_t) from] == 0)
+                        continue;
+
+                    const auto asCopy = FxMove::copyTo (rack, from, rack, to, true);
+                    const auto asMove = FxMove::within (rack, from, to);
+
+                    // The pair that tells the two gestures apart, over the whole
+                    // space rather than at one pinned shape: a reorder can always
+                    // be made room for and a copy only when the rack really has
+                    // some. The difference is the lift and nothing else.
+                    check (asMove.allowed, what + ": a reorder was refused");
+                    check (asCopy.allowed == (rack.freeCount() > 0),
+                           what + ": a copy was not refused exactly when the rack is full");
+
+                    // Dropping a plugin on its own slot is nothing for a move
+                    // and a real edit for a copy. It is the drop a user is most
+                    // likely to try, so treating it as a no-op would make it the
+                    // one drop that silently does nothing.
+                    if (from == to)
+                    {
+                        check (! asMove.movesAnything(),
+                               what + ": a move onto its own slot was not a no-op");
+                        if (asCopy.allowed)
+                            check (asCopy.movesAnything(),
+                                   what + ": a copy onto its own slot did nothing");
+                    }
+
+                    checkGesturesDiffer (asCopy, asMove, 3, 3, from, what);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A copy from one insert's rack to another's. The destination side is swept
+// exhaustively, because that is where the refusal and the direction live; the
+// source side is sampled, because all a copy asks of the source rack is that
+// the slot holds something and 256 by 256 by 64 is a lot of iterations to
+// prove that nothing in it moves.
+// ---------------------------------------------------------------------------
+void sweepCopyAcross()
+{
+    std::mt19937 rng (20261227u);
+
+    for (int destPattern = 0; destPattern < (1 << maxSlots); ++destPattern)
+    {
+        for (int sample = 0; sample < 8; ++sample)
+        {
+            const int sourcePattern = (int) (rng() & 0xff);
+
+            Ids source {}, dest {};
+            int nextId = 1;
+            for (int i = 0; i < maxSlots; ++i)
+                if ((sourcePattern >> i) & 1)
+                    source[(size_t) i] = nextId++;
+            for (int i = 0; i < maxSlots; ++i)
+                if ((destPattern >> i) & 1)
+                    dest[(size_t) i] = nextId++;
+
+            const auto sourceRack = occupancyOf (source, maxSlots);
+            const auto destRack   = occupancyOf (dest, maxSlots);
+
+            for (int from = 0; from < maxSlots; ++from)
+            {
+                for (int to = 0; to < maxSlots; ++to)
+                {
+                    const std::string what = "copy " + std::to_string (from) + " to "
+                                           + std::to_string (to) + ", racks "
+                                           + std::to_string (sourcePattern) + " and "
+                                           + std::to_string (destPattern);
+
+                    checkCopy (source, dest, maxSlots, maxSlots, from, to, false, 1, 2, what);
+
+                    if (source[(size_t) from] == 0)
+                        continue;
+
+                    checkGesturesDiffer (FxMove::copyTo (sourceRack, from, destRack, to, false),
+                                         FxMove::across (sourceRack, from, destRack, to),
+                                         1, 2, from, what);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a copy says when it is asked for something that makes no sense, and the
+// one refusal that is a decision rather than a guard.
+// ---------------------------------------------------------------------------
+void checkCopyRefusals()
+{
+    Ids ids {};
+    ids[0] = 1;
+    ids[3] = 2;
+    const auto rack = occupancyOf (ids, maxSlots);
+
+    check (! FxMove::copyTo (rack, -1, rack, 2, true).allowed,
+           "copying a negative source was allowed");
+    check (! FxMove::copyTo (rack, 99, rack, 2, true).allowed,
+           "copying a source past the end was allowed");
+    check (! FxMove::copyTo (rack, 0, rack, -1, true).allowed,
+           "a copy to a negative destination was allowed");
+    check (! FxMove::copyTo (rack, 0, rack, 99, true).allowed,
+           "a copy to a destination past the end was allowed");
+    check (! FxMove::copyTo (rack, 1, rack, 2, true).allowed,
+           "copying an empty source slot was allowed");
+
+    FxMove::Rack tooBig;
+    tooBig.slots = FxMove::maxSlots + 1;
+    for (int i = 0; i < FxMove::maxSlots; ++i)
+        tooBig.occupied[i] = true;
+    check (! FxMove::copyTo (tooBig, 0, rack, 1, false).allowed,
+           "a source rack longer than a plan was allowed to be copied from");
+    check (! FxMove::copyTo (rack, 0, tooBig, 1, false).allowed,
+           "a destination rack longer than a plan was allowed to be copied into");
+
+    FxMove::Rack empty;
+    empty.slots = 0;
+    check (! FxMove::copyTo (empty, 0, rack, 0, false).allowed,
+           "a source rack with no slots was allowed");
+    check (! FxMove::copyTo (rack, 0, empty, 0, false).allowed,
+           "a destination rack with no slots was allowed");
+
+    // Two racks of different lengths. Nothing in the studio has a pair like
+    // this today, because every insert holds the same eight slots, and that is
+    // exactly why it is pinned: a destination slot checked against the SOURCE
+    // rack's length is invisible everywhere else in this file, and it lets a
+    // copy name a slot the destination does not have.
+    FxMove::Rack shortRack;
+    shortRack.slots = 4;
+    shortRack.occupied[0] = true;
+    check (! FxMove::copyTo (rack, 0, shortRack, 6, false).allowed,
+           "a copy past the end of a shorter destination rack was allowed");
+    check (FxMove::copyTo (rack, 0, shortRack, 2, false).allowed,
+           "a copy into a shorter destination rack that has room was refused");
+    check (! FxMove::copyTo (shortRack, 6, rack, 2, false).allowed,
+           "a copy from past the end of a shorter source rack was allowed");
+
+    // THE ONE THE WHOLE DISTINCTION RESTS ON. A full rack has no room for a
+    // duplicate, and the slot being copied from is not room however much it
+    // looks like it: a reorder borrows that slot because the plugin is lifted
+    // out of it first, and a copy leaves the original sitting in it. Allowing
+    // this drop would put the duplicate on top of the original, which is the
+    // one outcome a positional rack must never produce.
+    Ids full {};
+    for (int i = 0; i < maxSlots; ++i)
+        full[(size_t) i] = i + 1;
+    const auto fullRack = occupancyOf (full, maxSlots);
+
+    check (FxMove::within (fullRack, 0, 3).allowed,
+           "a reorder inside a full rack was refused");
+    check (! FxMove::copyTo (fullRack, 0, fullRack, 3, true).allowed,
+           "a copy inside a full rack was allowed");
+    check (! FxMove::copyTo (fullRack, 0, fullRack, 0, true).allowed,
+           "a copy onto its own slot in a full rack was allowed");
+    check (! FxMove::copyTo (rack, 0, fullRack, 3, false).allowed,
+           "a copy into another insert's full rack was allowed");
+
+    // And a refused copy is inert, which is the point of refusing rather than
+    // displacing: there is nothing for a caller to apply and no address moves.
+    const auto refused = FxMove::copyTo (fullRack, 0, fullRack, 3, true);
+    check (refused.numShifts == 0,      "a refused copy carried shifts");
+    check (refused.fromSlot == -1 && refused.toSlot == -1,
+           "a refused copy named slots to act on");
+    check (! refused.movesAnything(),   "a refused copy claimed to do something");
+    for (int slot = 0; slot < maxSlots; ++slot)
+        check (FxMove::remap (refused, 1, 1, { 1, slot }) == FxMove::Address { 1, slot },
+               "a refused copy moved an address");
+}
+
+// ---------------------------------------------------------------------------
+// The shapes from the manuals for a copy, pinned as the examples they are, so
+// that a later change which still satisfies every property above but no longer
+// does what Steinberg describes fails here with the citation in front of it.
+// ---------------------------------------------------------------------------
+void checkDocumentedCopyShapes()
+{
+    constexpr int dup = 90;         // the duplicate, as a fresh identity
+
+    // "If the destination slot already contains an insert effect, the existing
+    // effect is moved down one slot" (Steinberg, Nuendo and Cubase Operation
+    // Manual v12, Copying Insert Effects). The v8 wording of that same page
+    // says it is replaced instead, and is deliberately not followed: see the
+    // header.
+    {
+        const Ids ids { 1, 2, 3, 0, 0, 0, 0, 0 };
+        const auto rack = occupancyOf (ids, maxSlots);
+        Ids after = ids;
+        applyCopyPlan (FxMove::copyTo (rack, 0, rack, 1, true), after, after, dup,
+                       "copy onto an occupied slot");
+        const Ids want { 1, dup, 2, 3, 0, 0, 0, 0 };
+        check (after == want,
+               "a copy onto an occupied slot did not push the occupant down one");
+    }
+
+    // A copy dropped on the slot it came from. Steinberg's sentence does not
+    // exempt the source slot, so the original is the occupant that moves down
+    // one and the duplicate takes its place. This is the drop a user is most
+    // likely to try, and the lanes on the original have to follow the original.
+    {
+        const Ids ids { 1, 2, 0, 0, 0, 0, 0, 0 };
+        const auto rack = occupancyOf (ids, maxSlots);
+        const auto plan = FxMove::copyTo (rack, 0, rack, 0, true);
+        check (plan.movesAnything(), "a copy onto its own slot was a no-op");
+
+        Ids after = ids;
+        applyCopyPlan (plan, after, after, dup, "copy onto its own slot");
+        const Ids want { dup, 1, 2, 0, 0, 0, 0, 0 };
+        check (after == want,
+               "a copy onto its own slot did not put the original one slot later");
+        check (FxMove::remap (plan, 4, 4, { 4, 0 }) == FxMove::Address { 4, 1 },
+               "a copy onto its own slot left the original's lanes on the duplicate");
+    }
+
+    // A copy into a gap is a plain placement and the rack does not close up
+    // behind it, exactly as a move into a gap is.
+    {
+        const Ids ids { 1, 2, 0, 0, 3, 0, 0, 0 };
+        const auto rack = occupancyOf (ids, maxSlots);
+        Ids after = ids;
+        applyCopyPlan (FxMove::copyTo (rack, 0, rack, 6, true), after, after, dup,
+                       "copy into a gap");
+        const Ids want { 1, 2, 0, 0, 3, 0, dup, 0 };
+        check (after == want, "a copy into a gap did not leave the rack alone");
+    }
+
+    // Onto another insert's occupied slot: the occupant goes down, the way the
+    // move's pinned shape does, and the source rack keeps its plugin. That
+    // last line is the whole of what a copy is, and it is the only thing that
+    // separates this shape from the move's.
+    //
+    // The rack has a gap on BOTH sides of the destination, which is the only
+    // shape that can tell the two search directions apart: with a gap only
+    // below, a rule that searched upward first finds nothing there and falls
+    // back to the same answer.
+    {
+        const Ids source { 9, 0, 0, 0, 0, 0, 0, 0 };
+        const Ids dest   { 0, 1, 2, 0, 3, 0, 0, 0 };
+        Ids sourceAfter = source, destAfter = dest;
+        applyCopyPlan (FxMove::copyTo (occupancyOf (source, maxSlots), 0,
+                                       occupancyOf (dest, maxSlots), 1, false),
+                       sourceAfter, destAfter, dup, "copy across");
+
+        const Ids wantDest { 0, dup, 1, 2, 3, 0, 0, 0 };
+        check (destAfter == wantDest,
+               "a copy onto another insert's occupied slot did not push the occupant down");
+        check (sourceAfter == source,
+               "a copy took the plugin out of the rack it came from");
+    }
+
+    // Upward only when there is no room below at all, for a copy as for a move.
+    {
+        const Ids source { 9, 0, 0, 0, 0, 0, 0, 0 };
+        const Ids dest   { 0, 1, 2, 3, 4, 5, 6, 7 };
+        Ids sourceAfter = source, destAfter = dest;
+        applyCopyPlan (FxMove::copyTo (occupancyOf (source, maxSlots), 0,
+                                       occupancyOf (dest, maxSlots), 2, false),
+                       sourceAfter, destAfter, dup, "copy across, full below");
+
+        const Ids wantDest { 1, 2, dup, 3, 4, 5, 6, 7 };
+        check (destAfter == wantDest,
+               "a copy with no room below did not slide the run up into the only gap");
+    }
+
+    // Room is consumed. A rack with one slot free takes one duplicate and then
+    // has none, which is what makes the refusal a bound on the rack as it is
+    // rather than a statement about the rack the user started with.
+    {
+        const Ids ids { 1, 2, 3, 4, 5, 6, 7, 0 };
+        const auto rack = occupancyOf (ids, maxSlots);
+        const auto first = FxMove::copyTo (rack, 0, rack, 2, true);
+        check (first.allowed, "a copy into the one free slot of a rack was refused");
+
+        Ids after = ids;
+        applyCopyPlan (first, after, after, dup, "room is consumed");
+        const Ids want { 1, 2, dup, 3, 4, 5, 6, 7 };
+        check (after == want, "a copy into the last free slot slid the wrong run");
+
+        const auto filled = occupancyOf (after, maxSlots);
+        check (! FxMove::copyTo (filled, 0, filled, 2, true).allowed,
+               "a second copy into a rack the first one filled was allowed");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Kind` is not cosmetic. The two gestures share the arithmetic that makes
+// room and differ in exactly two places. Pinned as well as swept because a
+// plan carrying the wrong kind satisfies every property about counts, order
+// and conservation: the two places it shows are whether the room has to be
+// real and where the dragged plugin's automation ends up.
+// ---------------------------------------------------------------------------
+void checkKindIsNotCosmetic()
+{
+    Ids full {};
+    for (int i = 0; i < maxSlots; ++i)
+        full[(size_t) i] = i + 1;
+    const auto fullRack = occupancyOf (full, maxSlots);
+
+    // The room. A reorder borrows the slot it vacates; a copy vacates nothing.
+    check (FxMove::within (fullRack, 0, 5).allowed,
+           "a reorder inside a full rack was refused");
+    check (! FxMove::copyTo (fullRack, 0, fullRack, 5, true).allowed,
+           "a copy inside a full rack was allowed, which would overwrite the original");
+
+    // The address. One occupancy, one drag, two gestures: the move sends the
+    // dragged plugin's lanes to the destination and the copy leaves them on the
+    // original, which is still in the chain and still playing.
+    const Ids source { 7, 0, 0, 0, 0, 0, 0, 0 };
+    const Ids dest   { 0, 1, 2, 0, 0, 0, 0, 0 };
+    const auto sourceRack = occupancyOf (source, maxSlots);
+    const auto destRack   = occupancyOf (dest, maxSlots);
+
+    const auto asMove = FxMove::across (sourceRack, 0, destRack, 1);
+    const auto asCopy = FxMove::copyTo (sourceRack, 0, destRack, 1, false);
+
+    check (asMove.kind == FxMove::Kind::move && asCopy.kind == FxMove::Kind::copy,
+           "a plan did not say which gesture it is for");
+    check (asMove.numShifts == asCopy.numShifts,
+           "the two gestures made room differently");
+
+    check (FxMove::remap (asMove, 1, 2, { 1, 0 }) == FxMove::Address { 2, 1 },
+           "a move did not take the dragged plugin's lanes to the destination");
+    check (FxMove::remap (asCopy, 1, 2, { 1, 0 }) == FxMove::Address { 1, 0 },
+           "a copy took the original's lanes to the duplicate");
+
+    // And the no-op. Dropping a plugin on its own slot asks a move for nothing
+    // and asks a copy for a duplicate in front of the original.
+    const Ids two { 1, 2, 0, 0, 0, 0, 0, 0 };
+    const auto twoRack = occupancyOf (two, maxSlots);
+    check (! FxMove::within (twoRack, 0, 0).movesAnything(),
+           "a move onto its own slot was not a no-op");
+    check (FxMove::copyTo (twoRack, 0, twoRack, 0, true).movesAnything(),
+           "a copy onto its own slot was a no-op");
+}
+
+// ---------------------------------------------------------------------------
 // What a plan says when it is asked for something that makes no sense. Every
 // one of these has to be refused rather than clamped: a slot number that came
 // from somewhere unexpected is a bug upstream, and the cheapest way to turn it
@@ -606,6 +1238,11 @@ int main()
     sweepThereAndBack();
     checkRefusals();
     checkDocumentedShapes();
+    sweepCopyWithin();
+    sweepCopyAcross();
+    checkCopyRefusals();
+    checkDocumentedCopyShapes();
+    checkKindIsNotCosmetic();
 
     if (failures > 0)
     {
