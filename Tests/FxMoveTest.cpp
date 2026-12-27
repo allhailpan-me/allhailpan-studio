@@ -1230,6 +1230,353 @@ void checkDocumentedShapes()
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// THE ENGINE HALF OF A DUPLICATE, WHICH NOTHING ELSE HERE COMPILES.
+//
+// Everything above this line is about the plan. A plan is only half of the
+// gesture: `AudioEngine::applyFxCopy` re-checks it against the rack the engine
+// actually holds and then applies it, and `MixerComponent::duplicateFx` puts
+// the project's addresses through the same plan. None of that is reachable
+// from a test in here, because it needs JUCE, and the last two audits of a
+// same day merge both found their faults on exactly that side.
+//
+// So the two things the engine does that the plan does not are modelled here,
+// transcribed from `AudioEngine.cpp` rather than reasoned about, and the
+// properties asserted against them are the ones those functions state in prose
+// and nothing measures:
+//
+//   * the re-check can never refuse a plan the mixer legitimately made. The
+//     mixer plans over a WIDER view of the rack than the engine holds, because
+//     `MixerComponent::rackFor` counts a slot whose plugin is missing from this
+//     computer as occupied and the engine only knows about plugins it has. The
+//     engine's comment argues the wider view can only ever be more cautious.
+//     Argued, not measured, and if it is wrong the duplicate dies with "The
+//     rack changed while the plugin was starting" when nothing changed.
+//
+//   * bypass and blend travel with the effect rather than staying with the
+//     slot number. That claim already failed once in this studio: an audit
+//     found `setFx` leaving the blend behind while `applyFxMove` carried it,
+//     so a saturator blended to a fifth was removed and the equaliser loaded
+//     into its slot played at a fifth from its first block. The copy's loop is
+//     a third transcription of those lines and nothing checks it.
+//
+// A MODEL OF THE ENGINE IS NOT THE ENGINE, and this file cannot pretend
+// otherwise: if somebody edits `applyFxCopy` and not these two functions, the
+// sweep goes on passing. What it does buy is the direction that matters more
+// here. The plan is what changes, because it is the part with two mutation
+// harnesses pointed at it and the part a later gesture will extend, and a plan
+// that the engine would refuse or apply wrongly now fails in here rather than
+// on somebody's machine. Both models name the function they came from so the
+// pairing can be rechecked.
+// ---------------------------------------------------------------------------
+
+// `SlotMix::noDry`, which `SlotMix.h` pins to this value with a static_assert
+// of its own, so the literal here cannot drift away from it silently. Not
+// included: it reaches GainRamp.h and JUCE, and one constant is not worth the
+// stubs.
+constexpr float noDry = 0.0f;
+
+// Transcribed from the occupancy walk in `AudioEngine::applyFxCopy`. `present`
+// is the engine's own view: a slot holds a plugin or it does not, with no
+// notion of one that is missing from this computer.
+//
+// The one difference from the move's walk is the whole of the gesture and is
+// the reason this is a separate function there and here: THERE IS NO LIFT. A
+// copy takes nothing out of the source, so no slot is freed before the shifts
+// run.
+bool engineAcceptsCopy (const FxMove::Plan& plan, const Ids& present, int slots)
+{
+    if (plan.numShifts > slots)
+        return false;                   // `plan.numShifts > kNumFxSlots`
+
+    bool destFull[FxMove::maxSlots] {};
+    for (int slot = 0; slot < slots; ++slot)
+        destFull[slot] = present[(size_t) slot] != 0;
+
+    for (int i = 0; i < plan.numShifts; ++i)
+    {
+        const auto shift = plan.shifts[i];
+        if (shift.from < 0 || shift.from >= slots
+            || shift.to < 0 || shift.to >= slots
+            || destFull[shift.to])
+            return false;
+
+        destFull[shift.to]   = destFull[shift.from];
+        destFull[shift.from] = false;
+    }
+
+    return ! destFull[plan.toSlot];
+}
+
+// What one slot of the destination insert carries besides its plugin. Both
+// live in `AudioEngine::InsertControls` and are addressed by slot number, so
+// both have to be carried along when the thing in that slot moves.
+struct SlotControls
+{
+    bool  bypassed = false;
+    float dry = noDry;
+
+    bool operator== (const SlotControls&) const = default;
+};
+
+using Controls = std::array<SlotControls, maxSlots>;
+
+// Transcribed from the two steps inside the graph lock in
+// `AudioEngine::applyFxCopy`: the shifts, then the new instance. `ids` is the
+// destination rack as identities, where a missing plugin is an identity too,
+// because the engine carries a missing slot's bypass and blend exactly as it
+// carries an occupied one's: those live in the controls array whether or not
+// this computer has the plugin.
+void applyCopyInEngine (const FxMove::Plan& plan, Ids& ids, Controls& controls,
+                        int newId, const SlotControls& duplicate)
+{
+    for (int i = 0; i < plan.numShifts; ++i)
+    {
+        const auto shift = plan.shifts[i];
+        std::swap (ids[(size_t) shift.to], ids[(size_t) shift.from]);
+
+        controls[(size_t) shift.to]   = controls[(size_t) shift.from];
+        controls[(size_t) shift.from] = SlotControls {};
+    }
+
+    ids[(size_t) plan.toSlot]      = newId;
+    controls[(size_t) plan.toSlot] = duplicate;
+}
+
+// ---------------------------------------------------------------------------
+// No slot is ever the source of two shifts.
+//
+// This is what makes two pieces of code that read the same shift list agree.
+// `FxMove::remap` walks it and returns on the FIRST shift whose `from` matches
+// the address; both appliers walk it in order and mutate as they go. Those two
+// readings are the same reading only while each slot appears at most once as a
+// source, and nothing asserted it. Emit a list where one did appear twice and
+// the remap answers for the first step while the rack ends up at the last,
+// which is a lane left addressing a slot its plugin passed through.
+//
+// Asserted for every plan the three builders produce rather than only for the
+// copy, because it is the shift list's property and all three fill it in
+// through `emitShifts`.
+// ---------------------------------------------------------------------------
+void checkNoSlotShiftsTwice (const FxMove::Plan& plan, const std::string& what)
+{
+    for (int i = 0; i < plan.numShifts; ++i)
+        for (int j = i + 1; j < plan.numShifts; ++j)
+        {
+            check (! (plan.shifts[i].from == plan.shifts[j].from),
+                   what + ": one slot was the source of two shifts");
+            check (! (plan.shifts[i].to == plan.shifts[j].to),
+                   what + ": two shifts landed on the same slot");
+        }
+}
+
+// ---------------------------------------------------------------------------
+// The re-check never refuses a plan the mixer made, over every way a rack can
+// be divided into plugins this computer has, plugins it does not, and gaps.
+//
+// Swept over three states per slot rather than two, because the whole point is
+// the disagreement between the two views and a two state sweep cannot express
+// it: `rackFor` returns `occupied` for a missing plugin and `fxRack` returns
+// empty for the same slot, so a shift the plan emits may well read a slot the
+// engine finds empty. Only the destination rack is walked by the engine, so
+// only the destination rack needs the full sweep, and the source rack only has
+// to hold the plugin being copied.
+// ---------------------------------------------------------------------------
+void sweepEngineAcceptsEveryPlan()
+{
+    for (int slots = 1; slots <= maxSlots; ++slots)
+    {
+        // Three states per slot, counted in base three: 0 empty, 1 a plugin
+        // this computer has, 2 a plugin recorded as missing from it.
+        int states = 1;
+        for (int i = 0; i < slots; ++i)
+            states *= 3;
+
+        for (int pattern = 0; pattern < states; ++pattern)
+        {
+            Ids present {};             // what the engine holds
+            FxMove::Rack wide;          // what `rackFor` reports
+            wide.slots = slots;
+
+            int nextId = 1;
+            int digits = pattern;
+            for (int i = 0; i < slots; ++i, digits /= 3)
+            {
+                const int state = digits % 3;
+                wide.occupied[i] = state != 0;
+                if (state == 1)
+                    present[(size_t) i] = nextId++;
+            }
+
+            for (int from = 0; from < slots; ++from)
+            {
+                // A missing plugin cannot be duplicated at all: there is
+                // nothing to take a description or a state from, and
+                // `duplicateFx` returns before it asks for an instance. So the
+                // only sources worth sweeping are the ones the engine holds.
+                if (present[(size_t) from] == 0)
+                    continue;
+
+                for (int to = 0; to < slots; ++to)
+                {
+                    const std::string what = "engine, racks " + std::to_string (pattern)
+                                           + ", " + std::to_string (from) + " to " + std::to_string (to);
+
+                    // Inside one rack, which is the case where the two views
+                    // differ on the slot the original sits in as well.
+                    const auto inside = FxMove::copyTo (wide, from, wide, to, true);
+                    if (inside.allowed)
+                        check (engineAcceptsCopy (inside, present, slots),
+                               what + ": the engine refused a copy plan inside one rack");
+
+                    // And between two, where the source rack is some other
+                    // insert and only this one is walked. A source holding one
+                    // plugin in `from` is enough: `copyTo` reads the source for
+                    // nothing else.
+                    FxMove::Rack lone;
+                    lone.slots = slots;
+                    lone.occupied[from] = true;
+
+                    const auto between = FxMove::copyTo (lone, from, wide, to, false);
+                    if (between.allowed)
+                        check (engineAcceptsCopy (between, present, slots),
+                               what + ": the engine refused a copy plan between two racks");
+
+                    // All four shapes a plan comes in, because the shift list
+                    // is filled in by one function for all of them and both
+                    // readings of it are shared.
+                    checkNoSlotShiftsTwice (inside,  what + " (copy inside one rack)");
+                    checkNoSlotShiftsTwice (between, what + " (copy between two racks)");
+                    checkNoSlotShiftsTwice (FxMove::within (wide, from, to),
+                                            what + " (reorder)");
+                    checkNoSlotShiftsTwice (FxMove::across (lone, from, wide, to),
+                                            what + " (move between two racks)");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bypass and blend travel with the effect, and the project agrees with the
+// engine about where a missing plugin's pair went.
+//
+// Two claims in one sweep because they are the same arithmetic read by two
+// different pieces of code. The engine carries the pair with its own loop over
+// the shifts; `MixerComponent::remapAddresses` moves a missing plugin's record
+// in `project.missingFx` with `FxMove::remap`. If those disagree, a plugin that
+// is missing from this computer comes back from a save carrying somebody else's
+// bypass, and it is somebody else's bypass on an effect nobody can see to check.
+// ---------------------------------------------------------------------------
+void sweepControlsTravelWithTheEffect()
+{
+    constexpr int newId = 90;
+    const SlotControls duplicateControls { true, 0.375f };
+
+    for (int slots = 1; slots <= maxSlots; ++slots)
+    {
+        int states = 1;
+        for (int i = 0; i < slots; ++i)
+            states *= 3;
+
+        for (int pattern = 0; pattern < states; ++pattern)
+        {
+            Ids before {};
+            Controls controlsBefore {};
+            FxMove::Rack wide;
+            wide.slots = slots;
+
+            int nextId = 1;
+            int digits = pattern;
+            for (int i = 0; i < slots; ++i, digits /= 3)
+            {
+                const int state = digits % 3;
+                wide.occupied[i] = state != 0;
+                if (state == 0)
+                    continue;
+
+                // Every identity gets a bypass and a blend nothing else has,
+                // so a pair that ended up on the wrong effect is visible as
+                // the wrong pair rather than as a plausible one. A blend of
+                // zero is the default, so no identity is given one: a slot at
+                // the default is indistinguishable from a slot nothing carried
+                // a value into, which is the one thing this is looking for.
+                before[(size_t) i] = nextId;
+                controlsBefore[(size_t) i] = { (nextId % 2) == 0, (float) nextId / 32.0f };
+                ++nextId;
+            }
+
+            for (int from = 0; from < slots; ++from)
+            {
+                if (! wide.occupied[from])
+                    continue;
+
+                for (int to = 0; to < slots; ++to)
+                {
+                    const auto plan = FxMove::copyTo (wide, from, wide, to, true);
+                    if (! plan.allowed)
+                        continue;
+
+                    const std::string what = "controls, rack " + std::to_string (pattern)
+                                           + ", " + std::to_string (from) + " to " + std::to_string (to);
+
+                    checkNoSlotShiftsTwice (plan, what);
+
+                    Ids after = before;
+                    Controls controlsAfter = controlsBefore;
+                    applyCopyInEngine (plan, after, controlsAfter, newId, duplicateControls);
+
+                    // Every identity still in the rack carries the pair it
+                    // went in with, wherever the shifts left it.
+                    for (int slot = 0; slot < slots; ++slot)
+                    {
+                        const int id = before[(size_t) slot];
+                        if (id == 0)
+                            continue;
+
+                        int landed = -1;
+                        for (int k = 0; k < slots; ++k)
+                            if (after[(size_t) k] == id)
+                                landed = k;
+
+                        if (landed < 0)
+                        {
+                            fail (what + ": an effect left the rack during a duplicate");
+                            continue;
+                        }
+
+                        check (controlsAfter[(size_t) landed] == controlsBefore[(size_t) slot],
+                               what + ": an effect did not take its bypass and blend with it");
+
+                        // And the project moved its address to the same slot
+                        // the engine moved its pair to. `remapAddresses` runs
+                        // `remap` over `project.missingFx` exactly like this.
+                        const auto to2 = FxMove::remap (plan, 0, 0, { 0, slot });
+                        check (to2 == FxMove::Address { 0, landed },
+                               what + ": the project and the engine disagreed about where an effect went");
+                    }
+
+                    // The duplicate arrives with the pair read off the
+                    // original, which is what makes it a duplicate of what was
+                    // heard rather than of what was loaded.
+                    check (controlsAfter[(size_t) plan.toSlot] == duplicateControls,
+                           what + ": the duplicate did not arrive with the original's bypass and blend");
+
+                    // And nothing is left behind in a slot that ended up
+                    // empty. This is the fault an audit already found in
+                    // `setFx`: a blend left in a vacated slot is applied to
+                    // whatever arrives there next, from its first block, with
+                    // the control having read the old value all along.
+                    for (int slot = 0; slot < slots; ++slot)
+                        if (after[(size_t) slot] == 0)
+                            check (controlsAfter[(size_t) slot] == SlotControls {},
+                                   what + ": a vacated slot kept the bypass or blend of what left it");
+                }
+            }
+        }
+    }
+}
+
 int main()
 {
     std::printf ("FxMove\n");
@@ -1243,6 +1590,8 @@ int main()
     checkCopyRefusals();
     checkDocumentedCopyShapes();
     checkKindIsNotCosmetic();
+    sweepEngineAcceptsEveryPlan();
+    sweepControlsTravelWithTheEffect();
 
     if (failures > 0)
     {
