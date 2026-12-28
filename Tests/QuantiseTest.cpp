@@ -1055,6 +1055,136 @@ static void bothEndsOnTheGridStillLeavesANoteToPlay()
     }
 }
 
+static void bothEndsOnTheGridMeansBothEndsOnTheGrid()
+{
+    // The gap an audit found. `bothEndsOnTheGridStillLeavesANoteToPlay` above
+    // asks only that a both-ends pass leaves a note long enough to play, and
+    // `bothEndsCanBeAskedSeparately` asks only that the gate is consulted per
+    // end, so between them nothing asserted that the END of the note actually
+    // arrives on the grid. Breaking `moveEnds` so that Target::both stops
+    // moving ends at all passed the whole suite: a quantise that moves only
+    // the starts, reports success, and leaves every note off exactly as
+    // ragged as it was played.
+    //
+    // The expected positions come from the grid written out in this file from
+    // the published definition, not from the header.
+    std::mt19937 rng (6400);
+    std::uniform_real_distribution<double> position (0.0, 24.0);
+
+    for (double grid : { 1.0, 0.5, 0.25 })
+        for (double swing : { 0.5, 0.66 })
+        {
+            // One pitch each and lengths well over the grid, so nothing here
+            // reaches the overlap pass: this check is about where the two ends
+            // land, and a trim would answer a different question.
+            std::vector<TimebaseNote> notes;
+            for (int i = 0; i < 60; ++i)
+                notes.push_back (note (position (rng), grid * 2.5, 20 + i));
+
+            const auto before = notes;
+
+            auto o = straight (grid);
+            o.swing = swing;
+            o.target = Quantise::Target::both;
+
+            Quantise::apply (notes, o);
+
+            check (notes.size() == before.size(), "a both-ends pass lost a note");
+
+            for (size_t i = 0; i < notes.size() && i < before.size(); ++i)
+            {
+                // Index aligned: the pass sorts by start, and these were
+                // generated unsorted, so find each note by its pitch.
+                const TimebaseNote* played = nullptr;
+                for (const auto& b : before)
+                    if (b.note == notes[i].note)
+                        played = &b;
+
+                check (played != nullptr, "a pitch came out of a both-ends pass that did not go in");
+                if (played == nullptr)
+                    continue;
+
+                const double wantedStart = nearestByDefinition (played->start, grid, swing);
+                const double wantedEnd = nearestByDefinition (played->start + played->length, grid, swing);
+
+                checkClose (notes[i].start, wantedStart, 1.0e-9,
+                            "a both-ends pass did not put the start on the grid");
+                checkClose (notes[i].start + notes[i].length, wantedEnd, 1.0e-9,
+                            "a both-ends pass did not put the END on the grid");
+
+                // And it has to be a different answer from leaving the end
+                // where it was played, or the check above would pass against a
+                // pass that moved nothing. A length of two and a half steps
+                // cannot have both of its ends already on the grid.
+                check (std::abs (wantedEnd - (played->start + played->length)) > 0.0
+                       || std::abs (wantedStart - played->start) > 0.0,
+                       "the generated note was already quantised, so this check proved nothing");
+            }
+        }
+}
+
+static void anUnusableGridBehavesLikeASixteenth()
+{
+    // `stepBeats` replaces an unusable grid with a sixteenth rather than
+    // dividing by zero, and nothing checked it: the header's own fallback was
+    // never called, because the one sweep that passes a grid of zero asserts
+    // only the invariants, and a grid of zero satisfies all of them by moving
+    // nothing at all. So removing the fallback passed the whole suite, and the
+    // studio would have had a grid setting that silently does nothing instead
+    // of one that falls back to a usable step.
+    check (Quantise::stepBeats (straight (0.0)) == 0.25, "a grid of zero did not fall back to a sixteenth");
+    check (Quantise::stepBeats (straight (-1.0)) == 0.25, "a negative grid did not fall back to a sixteenth");
+    check (Quantise::stepBeats (straight (std::numeric_limits<double>::quiet_NaN())) == 0.25,
+           "a grid that is not a number did not fall back to a sixteenth");
+    check (Quantise::stepBeats (straight (std::numeric_limits<double>::infinity())) == 0.25,
+           "an infinite grid did not fall back to a sixteenth");
+    check (Quantise::stepBeats (straight (0.125)) == 0.125, "a usable grid was replaced");
+
+    // And the fallback has to be the behaviour of the whole pass and not just
+    // of one accessor, which is the half that would have been missed by
+    // checking `stepBeats` alone: a note has to come out exactly where a
+    // sixteenth grid would have put it, bit for bit.
+    std::mt19937 rng (6401);
+    std::uniform_real_distribution<double> position (0.0, 32.0);
+    std::uniform_real_distribution<double> length (0.05, 2.0);
+    std::uniform_int_distribution<int> pitch (0, 127);
+
+    std::vector<TimebaseNote> played;
+    for (int i = 0; i < 300; ++i)
+        played.push_back (note (position (rng), length (rng), pitch (rng)));
+
+    const double unusable[] = { 0.0, -1.0, -0.25,
+                                std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity(),
+                                -std::numeric_limits<double>::infinity() };
+
+    for (double grid : unusable)
+        for (int which = 0; which < 3; ++which)
+            for (double strength : { 0.4, 1.0 })
+            {
+                auto asked = straight (grid, strength);
+                asked.target = (Quantise::Target) which;
+
+                auto sixteenth = asked;
+                sixteenth.grid = 0.25;
+
+                auto a = played, b = played;
+                const auto ra = Quantise::apply (a, asked);
+                const auto rb = Quantise::apply (b, sixteenth);
+
+                check (a.size() == b.size(), "an unusable grid changed the note count");
+                check (ra.moved == rb.moved && ra.dropped == rb.dropped
+                       && ra.trimmed == rb.trimmed && ra.held == rb.held,
+                       "an unusable grid reported something other than a sixteenth would");
+
+                for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+                {
+                    checkExact (a[i].start, b[i].start, "an unusable grid did not place a start like a sixteenth");
+                    checkExact (a[i].length, b[i].length, "an unusable grid did not place a length like a sixteenth");
+                }
+            }
+}
+
 // ---------------------------------------------------------------------------
 // Overlaps, and the export the pattern has to survive
 
@@ -2232,6 +2362,8 @@ int main()
     aFixedEndMeansTheLengthChanges();
     preserveLengthIsRefusedWhenBothEndsMove();
     bothEndsOnTheGridStillLeavesANoteToPlay();
+    bothEndsOnTheGridMeansBothEndsOnTheGrid();
+    anUnusableGridBehavesLikeASixteenth();
 
     aDrawnOverlapIsLeftAlone();
     anOverlapCostsTheEarlierNoteItsTail();
