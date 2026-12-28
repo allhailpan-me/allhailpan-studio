@@ -550,8 +550,22 @@ namespace TrackOffset
         // And the same reading of a bus's destination: zero means the
         // channel's own insert rather than the master, which is what keeps
         // splitting with the default routing from moving anything.
+        //
+        // CLAMPED INTO THE RACK FIRST AND AWAY FROM THE MASTER SECOND, in that
+        // order, which the first version of this had the other way round. The
+        // mixer's own `jlimit (1, kNumInserts - 1, routed)` cannot tell the
+        // difference because the studio ships seventeen inserts, and clamping
+        // up to one before clamping down to the top returns insert 1 of a rack
+        // that has only insert 0 in it. `TrackOffsetTest` sweeps rack sizes
+        // this studio does not ship for exactly that reason and found it on the
+        // first run: the figure was an index into a rack that did not have it.
         if (firstBusInsert > 0)
-            return std::max (1, std::min (numInserts - 1, firstBusInsert));
+        {
+            const int top = numInserts - 1;
+            const int wanted = std::min (top, firstBusInsert);
+
+            return wanted < 1 ? std::min (1, top) : wanted;
+        }
 
         return own;
     }
