@@ -7,6 +7,33 @@ Newest first.
 
 ---
 
+## 2026-12-28: quantise, which is the one edit that moves what was played
+
+### What is being looked at
+
+`Source/Quantise.h`, 847 lines, and `Tests/QuantiseTest.cpp`, 2259 of them.
+
+Why this target. The brief puts a header with no test at all first, and there
+is exactly one such header in `Source` that carries no JUCE: `Fx/Unit.h`, which
+seven previous nights have picked up and put back down for the same recorded
+reason, that nothing in the tree includes it yet. Re-picking it would be an
+eighth night re-deciding a decision seven nights have written down, so the
+brief's second heading applies instead: a test that may be weaker than it
+looks.
+
+`Quantise.h` is the pick under it. It has never been a target here: the only
+mentions of it anywhere in this log are two passing notes that other tests
+reach `MidiTimebase.h` through it. It is pure arithmetic with no JUCE, it is
+the destructive half of this studio's timing, and what it gets wrong is
+audible in the way this project keeps meeting: a note that is moved to the
+wrong place, or one that quietly disappears, in a part that still plays.
+
+### What is left to do
+
+Everything. Mutation batches, their results, and any fix.
+
+---
+
 ## 2026-12-27: duplicating an effect, merged the same morning
 
 ### What is being looked at
