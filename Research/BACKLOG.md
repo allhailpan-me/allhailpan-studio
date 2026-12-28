@@ -1,5 +1,33 @@
 # Research backlog
 
+## Standing note: the truncated release body is fixed, and v0.16.0 is the first one that is whole
+
+The reason the 12-26 and 12-27 notes below give for cutting no release is
+closed. The release body was the whole of `RELEASE_NOTES.md`, which passed
+GitHub's undocumented 125 000 character body limit a while ago, so v0.12.0
+through v0.15.0 were every one of them published with a body that stops mid
+sentence. v0.15.0's is exactly 124 999 characters and ends "which is why the lit
+button in the transport".
+
+It went unnoticed through four releases for the reason these faults always do.
+Nothing failed and nothing warned, the notes a reader actually wanted were the
+newest ones and those are at the top of the file, so what was lost was the
+oldest history, which nobody was reading anyway. Present, plausible and wrong,
+in the record rather than in the signal.
+
+**The body is now this version's notes rather than all of them**: the preamble,
+which is the downloads and the warnings and the known limitations, plus the
+newest `## Since` section, with the older sections linked rather than pasted.
+That is 25 464 characters for v0.16.0 and it grows by one version at a time
+instead of by all of them.
+
+**And the length is checked rather than hoped for.** The release step fails if
+the body is over the limit, and fails if the file has no `## Since` section at
+all, which would publish a release whose notes are only the preamble. Same
+reasoning as the ASIO configure line: a silent truncation is worse than a red
+build, because a red build tells somebody.
+
+
 ## Standing note: the duplicate is proved on all three platforms, no release is cut for it, and the merge commit's own title is wrong
 
 The tree merged as #134 finished **completed/success on all four jobs**:

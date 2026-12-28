@@ -220,6 +220,63 @@ jobs:
           name: ALLHAILPAN-Studio-${{ runner.os }}
           path: dist/*.zip
 
+      # THE BODY IS THIS VERSION'S NOTES, NOT THE WHOLE FILE, and that is a fix
+      # rather than a preference. GitHub truncates a release body at 125 000
+      # characters and says nothing about having done it. RELEASE_NOTES.md
+      # passed that length a while ago, so v0.12.0 through v0.15.0 were every
+      # one of them published with a body that stops mid sentence: v0.15.0's is
+      # exactly 124 999 characters and ends "which is why the lit button in the
+      # transport". Nothing failed, nothing warned, and the notes a reader
+      # wanted were the ones at the top, which survived, so it went unnoticed
+      # through four releases.
+      #
+      # The notes a release needs are the notes for that release. So the body is
+      # the preamble, which is the downloads and the warnings and the known
+      # limitations, plus the newest "Since" section, and the older sections are
+      # linked rather than pasted. That is about 25 000 characters today and it
+      # grows by one version's notes at a time rather than by all of them.
+      #
+      # The length is then CHECKED rather than hoped for, and the release fails
+      # if it is over. A silent truncation is exactly the shape of fault this
+      # project keeps meeting: present, plausible and wrong, with nothing on
+      # screen to say so. The same reasoning as the ASIO configure line, which
+      # fails a Windows build rather than shipping one that cannot reach a
+      # driver.
+      - name: Build the release body
+        if: >
+          needs.tests.result == 'success'
+          && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          # Everything up to the SECOND "## Since" heading: the preamble and the
+          # newest section. The newest section is first because the file is
+          # newest first.
+          awk '/^## Since / { if (++seen > 1) exit } { print }' \
+              RELEASE_NOTES.md > release-body.md
+
+          if ! grep -q '^## Since ' release-body.md; then
+              echo "::error::RELEASE_NOTES.md has no '## Since' section, so there are no notes for this release"
+              exit 1
+          fi
+
+          {
+              echo
+              echo "---"
+              echo
+              echo "Notes for earlier versions are in [RELEASE_NOTES.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/RELEASE_NOTES.md)."
+          } >> release-body.md
+
+          chars=$(wc -c < release-body.md)
+          echo "release body: $chars characters"
+          if [ "$chars" -ge 125000 ]; then
+              echo "::error::the release body is $chars characters and GitHub truncates at 125000 without saying so"
+              exit 1
+          fi
+
       # A release is published either by pushing a tag, or by running this
       # workflow from the Actions tab with a tag filled in. The notes come from
       # RELEASE_NOTES.md in the repository, so they are written and reviewed
@@ -231,7 +288,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
-          body_path: RELEASE_NOTES.md
+          body_path: release-body.md
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: ALLHAILPAN Studio ${{ inputs.release_tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
