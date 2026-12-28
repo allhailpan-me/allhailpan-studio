@@ -1,6 +1,30 @@
 # Research backlog
 
-## Standing note: the truncated release body is fixed, and v0.16.0 is the first one that is whole
+## Standing note: v0.16.0 is out, and it is the first release whose notes are whole
+
+Published from run **52211790609** on `a65bf6b`, with **completed/success on all
+four jobs**: `tests`, `ubuntu-latest`, `windows-latest` and `macos-latest`, the
+last on a real runner rather than cancelled in allocation. All three platform
+zips are attached, and the body is **25 464 characters**, which is what the dry
+run against the file predicted to the character, ending on the link to the
+history rather than mid sentence.
+
+Three user visible changes went in it: duplicating an effect (#134), the timing
+offset on each strip (#132) and the switch on each send (#130). A minor bump on
+the 12-24 precedent, where five features was one.
+
+One thing worth knowing for next time. The dispatch sat `pending` for twenty
+minutes behind the push run for the same commit, because both are non pull
+request events on `refs/heads/main` and the concurrency group only cancels in
+progress for pull requests. The push run had finished tests, Windows and Linux
+and was holding a queued macOS job, so it was a duplicate of work the release
+run would redo. Cancelling it let the release through at once. The rule the
+concurrency comment is protecting is about cancelling a RELEASE halfway, which
+would leave a tag with some of its platforms attached; cancelling a plain build
+of the same commit costs nothing. A release dispatched straight after a merge
+will always queue behind that merge's own build.
+
+## How it was fixed: the truncated release body
 
 The reason the 12-26 and 12-27 notes below give for cutting no release is
 closed. The release body was the whole of `RELEASE_NOTES.md`, which passed
