@@ -143,8 +143,8 @@ MUTATIONS = [
     ("a split channel's notes follow the channel's own insert",
      'the first bus naming a destination is ignored, so a split instrument never moves',
      'TrackOffset.h',
-     '        if (firstBusInsert > 0)\n        {\n            const int top = numInserts - 1;',
-     '        if (false)\n        {\n            const int top = numInserts - 1;'),
+     '        if (firstBusInsert > 0)\n            return std::min (numInserts - 1, firstBusInsert);',
+     '        if (false)\n            return std::min (numInserts - 1, firstBusInsert);'),
 
     ('a bus at its default destination is read as the master',
      'splitting a channel without routing it silently moves the channel to insert 0 time',
@@ -164,11 +164,12 @@ MUTATIONS = [
      '        if (! splitsBuses || outputBuses <= 1)',
      '        if (! splitsBuses)'),
 
-    ('the clamp is away from the master before it is into the rack',
-     'a rack smaller than the studio ships returns an insert it does not have',
+    ('the clamp is away from the master as well as into the rack',
+     'a rack smaller than the studio ships returns an insert it does not have, which is what '
+     'the mixer\'s own jlimit would do if it were handed one',
      'TrackOffset.h',
-     '            return wanted < 1 ? std::min (1, top) : wanted;',
-     '            return std::max (1, wanted);'),
+     '            return std::min (numInserts - 1, firstBusInsert);',
+     '            return std::max (1, std::min (numInserts - 1, firstBusInsert));'),
 
     ('an empty rack resolves to an index',
      'the governing insert is read out of a rack with nothing in it',
@@ -392,15 +393,25 @@ MUTATIONS = [
 
 EXPECTED_SURVIVORS = {
     'a read is held to have moved whenever it is asked':
-        'PREDICTED AND THEN MEASURED, and it is a cost rather than a wrong answer. Saying the '
-        'read has moved makes AudioEngine::scheduleMidi run releaseStaleClipNotes on every '
-        'block, and that function releases only what the part no longer holds at the read '
-        'position, so on a block where nothing moved every sounding note is still held and '
-        'nothing is released. The output is identical and the price is a scan of sixteen '
-        'channels by a hundred and twenty eight notes against the arrangement, on the audio '
-        'thread, for every block forever. Nothing in Tests/ can see a cost, which is why this '
-        'is written down here rather than left as a gap: the check that would catch it is a '
-        'profile, and the reason it matters is that this one runs under the graph lock',
+        'PREDICTED, THEN REPORTED CAUGHT, THEN MEASURED PROPERLY, and the middle step is the '
+        'part worth keeping. Saying the read has moved makes AudioEngine::scheduleMidi call '
+        'releaseStaleClipNotes on every block, and that function releases only what the part '
+        'no longer holds at the read position, so on a block where nothing moved every '
+        'sounding note is still held and nothing is released: the output is identical. The '
+        'first run of this harness after the mutation was added reported CAUGHT, and it was '
+        'not caught. TrackOffsetTest "did not finish": the extra scan is per block inside a '
+        'model that was stepping through four seconds of lead and eight of tail at a sixteen '
+        'sample block, so the mutation made the TEST slow enough to pass the 240 second '
+        'timeout. A verdict of CAUGHT that is really a timeout is a harness lying in the '
+        'direction that feels safe, which is the worse direction. The timelines in that '
+        'section are a second of lead and a second and a half of tail now, for that reason '
+        'as much as for the suite, and the mutation survives as predicted. '
+        'And the price it buys is smaller than the first version of this paragraph claimed: '
+        'the arrangement scan is behind HoldPedal::needsNoteOff, a single byte test, so the '
+        'cost is sixteen by a hundred and twenty eight byte tests per block plus a scan '
+        'proportional to the notes actually sounding, not to 2048 of them. An audit measured '
+        'that too. It is still a cost on the audio thread under the graph lock, nothing in '
+        'Tests/ can see a cost, and the check that would catch it is a profile',
 
     'the shared spelling of zero does nothing':
         'the replacement is the same two lines with a null statement after them, so it is '

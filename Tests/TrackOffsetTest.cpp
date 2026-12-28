@@ -7,7 +7,7 @@
 // search window being wide enough in a direction this studio has never looked
 // in before. So this file asserts the prose.
 //
-// Eleven properties, in descending order of what going wrong would cost. The
+// Twelve properties, in descending order of what going wrong would cost. The
 // last four arrived with the instrument half, where the part itself is read at
 // a shifted position, and the first of those four is the one with the largest
 // cost of anything in this file:
@@ -35,7 +35,9 @@
 //     authority behind it, so what is asserted is the properties the choice was
 //     made for rather than a second copy of the rule.
 //
-// And the seven the audio half came with:
+// And the eight the audio half came with. The count was "seven" over eight
+// bullets before this change and is corrected here, which is a small thing in a
+// file whose subject is figures beside arguments:
 //
 //   * THE SEARCH WINDOW IS SUFFICIENT, which is the only fault in here that
 //     would be silence rather than a wrong number. `renderAudioClips` decides
@@ -108,7 +110,11 @@
 // What is NOT asserted here, said plainly: that the engine actually reads
 // where this says it should, and that the latched shift reaches the automation
 // inside a clip as well as the notes in it, which is what keeps a bend from
-// drifting against the note it bends. These functions are what the engine calls, and a
+// drifting against the note it bends. Two more an audit named, both in the
+// release rather than in the read: that it only runs while the transport is
+// rolling, and that ONE channel's shift moving runs it over EVERY channel,
+// which is harmless because the release asks each channel at its own read beat
+// and is invisible to everything here. These functions are what the engine calls, and a
 // model of the loop is driven over them, but the loop itself needs JUCE and a
 // device. The two things that would make the model a lie are a second copy of
 // the arithmetic in the engine and the engine reading with its own sign, and
@@ -1061,6 +1067,18 @@ int main()
             check (TrackOffset::sampleFor (4.0, 1.0, -0.001, 0, 511) == 0,
                    "a negative tempo places events by dividing by it");
 
+            // THE SAME CASE WITH THE NUMERATOR THE OTHER WAY UP, because an
+            // audit mutated the tempo guard to `beatsPerSample == 0.0` and this
+            // file still passed: with the event after the span start a negative
+            // tempo gives a negative quotient, which the NaN guard next door
+            // refuses, so the check above was passing on the sign of
+            // `eventBeat - readStart` rather than on the guard it names. With
+            // the event BEFORE the span start the quotient comes out positive
+            // and only the tempo guard refuses it.
+            check (TrackOffset::sampleFor (1.0, 4.0, -0.001, 0, 511) == 0,
+                   "a negative tempo places an event before the span by dividing by it, which "
+                   "lands it at the far end of the block");
+
             check (TrackOffset::sampleFor (4.0, 4.0, 0.001, 40, 7) == 40,
                    "a segment whose end is before its start does not collapse onto its start");
         }
@@ -1141,7 +1159,6 @@ int main()
             std::vector<Emission> out;
             bool sounding[128] = {};
             int  prevShift = 0;
-            bool spliced = false;
 
             int soundingNow() const
             {
@@ -1164,8 +1181,6 @@ int main()
                 // then the block is read.
                 if (TrackOffset::readMoved (prevShift, shiftSamples))
                 {
-                    spliced = true;
-
                     if (releaseOnSplice)
                     {
                         const double readBeat = TrackOffset::beatRead (a, shiftInBeats);
@@ -1259,8 +1274,12 @@ int main()
                 // Clear of the start of the timeline by more than the travel,
                 // so that a part read early is not asking for beats before the
                 // transport can go, which is a real behaviour of this control
-                // and not what this check is about.
-                const long long firstSample = 4 * (long long) rate;
+                // and not what this check is about. One second clears 500 ms
+                // with room to spare, and the leads and tails in this section
+                // are kept to that rather than to a round four seconds because
+                // every one of them is blocks that have to be stepped through:
+                // the harness that mutates this header timed out on them.
+                const long long firstSample = (long long) rate;
 
                 ModelPart part;
                 part.start = (double) firstSample * bps;
@@ -1288,7 +1307,7 @@ int main()
 
                 const long long lastSample = firstSample
                                                + (long long) ((part.end - part.start) / bps)
-                                               + 4 * (long long) rate;
+                                               + 3 * (long long) rate / 2;
 
                 Sequencer plain { part, bps, block };
                 Sequencer moved { part, bps, block };
@@ -1341,7 +1360,7 @@ int main()
             const int    block  = 1 << uniformInt (4, 11);
             const int    shift  = TrackOffset::samplesFor (uniform (-TrackOffset::limitMs,
                                                                    TrackOffset::limitMs), rate);
-            const long long firstSample = 4 * (long long) rate;
+            const long long firstSample = (long long) rate;
 
             ModelPart part;
             part.start = (double) firstSample * bps;
@@ -1356,7 +1375,7 @@ int main()
 
             const long long lastSample = firstSample
                                            + (long long) ((part.end - part.start) / bps)
-                                           + 4 * (long long) rate;
+                                           + 3 * (long long) rate / 2;
 
             Sequencer plain { part, bps, block };
             Sequencer moved { part, bps, block };
@@ -1457,11 +1476,11 @@ int main()
                 const double bps   = uniform (40.0, 220.0) / 60.0 / rate;
                 const int    block = 1 << uniformInt (4, 11);
 
-                const long long firstSample = 4 * (long long) rate;
+                const long long firstSample = (long long) rate;
 
                 ModelPart part;
                 part.start = (double) firstSample * bps;
-                part.end   = part.start + uniform (2.0, 24.0);
+                part.end   = part.start + uniform (2.0, 12.0);
 
                 // Long notes and short ones together: a splice that steps over
                 // a short note skips both its ends, which hangs nothing, and
@@ -1476,7 +1495,7 @@ int main()
 
                 const long long lastSample = firstSample
                                                + (long long) ((part.end - part.start) / bps)
-                                               + 8 * (long long) rate;
+                                               + 3 * (long long) rate / 2;
 
                 // The offsets this run moves between, and the block each change
                 // lands on. Every change is in the first half, so the read is
@@ -1500,18 +1519,29 @@ int main()
                 Sequencer naked  { part, bps, block, false };
 
                 int shift = 0;
+                bool spliced = false;
 
                 for (long long s = 0; s < lastSample; s += block)
                 {
                     for (const auto& c : changes)
-                        if (c.at >= s && c.at < s + block)
+                        if (c.at >= s && c.at < s + block && c.shift != shift)
+                        {
                             shift = c.shift;
+                            spliced = true;
+                        }
 
                     kept.runBlock (s, shift);
                     naked.runBlock (s, shift);
                 }
 
-                if (! kept.spliced)
+                // WHETHER THIS TRIAL SPLICED AT ALL IS READ OFF THE SCHEDULE
+                // AND NOT OFF `readMoved`, which it was until an audit mutated
+                // `readMoved` to false and watched this whole section skip
+                // every trial and pass. A gate built from the function under
+                // test turns the check below into a check on nothing, and the
+                // message it would have printed describes exactly the breakage
+                // it could no longer see.
+                if (! spliced)
                     continue;
 
                 if (kept.soundingNow() != 0)

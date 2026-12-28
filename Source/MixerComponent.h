@@ -309,12 +309,13 @@ public:
             "for none. This is what lines a cabinet microphone up against a direct signal "
             "taken from the same guitar, and what sets a double a few milliseconds off the "
             "part it doubles.\n"
-            "It moves this strip and nothing else, it never delays what a player is "
-            "monitoring, and a bounce carries it. A software instrument heard here is moved "
-            "too, by playing its part early or late, so moving it while the transport is "
-            "rolling can retrigger a note that was already sounding. Where one instrument's "
-            "outputs are split across several strips, all of them follow the strip its "
-            "first output is heard on, because one part cannot be played at two speeds.");
+            "It never delays what a player is monitoring, and a bounce carries it.\n"
+            "A software instrument heard here is moved too, by playing its part early or "
+            "late, so moving this while the transport is rolling can retrigger a note that "
+            "was already sounding. One instrument has one part, so where its outputs are "
+            "split across several strips they all move together, following the strip its "
+            "first output is heard on: a figure on one of its other strips moves that "
+            "strip's audio clips and none of the instrument.");
 
         // WRITTEN WHEN THE GESTURE FINISHES, NOT ON EVERY PIXEL OF IT, which is
         // the one control in this rack that needs the distinction and the

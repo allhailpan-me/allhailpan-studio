@@ -3809,12 +3809,31 @@ void AudioEngine::scheduleMidi (int numSamples, TransportSilence::Event transpor
     {
         const auto& c = channelSlots[(size_t) slot];
 
-        // Resolved the way mixChannelOutput resolves where the first bus is
-        // heard, in TrackOffset.h rather than here, because it is a choice no
+        // THE FIRST BUS THAT IS HEARD, which is not always bus 0, and an audit
+        // is the reason this is a loop rather than a subscript. mixChannelOutput
+        // skips a bus with no channels in it and so does LatencyGraph::compute,
+        // so a plugin whose first bus is declared and disabled is heard on its
+        // second and third while bus 0 goes nowhere. Reading busInsert[0] there
+        // gave the destination of a bus that is not in circuit, and the strips
+        // the instrument actually came out of each showed a figure that moved
+        // nothing. The rule is the insert the first bus is HEARD on, and the
+        // rule had to be handed what it says it is about.
+        int firstHeardBus = 0;
+
+        for (int b = 0; b < juce::jmin (c.outputBuses, (int) kMaxOutBuses); ++b)
+            if (c.busChannelCount[(size_t) b] > 0)
+            {
+                firstHeardBus = b;
+                break;
+            }
+
+        // Resolved the way mixChannelOutput resolves where that bus is heard,
+        // in TrackOffset.h rather than here, because it is a choice no
         // manufacturer documents rather than a reading of the routing.
         const int insertForNotes
             = TrackOffset::notesInsert (c.splitBuses.load(), c.outputBuses,
-                                        c.insert.load(), c.busInsert[0].load(),
+                                        c.insert.load(),
+                                        c.busInsert[(size_t) firstHeardBus].load(),
                                         kNumInserts);
 
         const int offsetSamples
@@ -3878,14 +3897,25 @@ void AudioEngine::scheduleMidi (int numSamples, TransportSilence::Event transpor
     if (! isRunning || snapshot.midi.empty())
         return;
 
-    // THE SAME READING OF THE TEMPO THE SHIFT WAS CONVERTED WITH, not a second
-    // one. This was `bpm.load() / 60.0 / sampleRate` here, and with a shift
-    // above it that was two reads of one atomic inside one block: a tempo
-    // change landing between them would convert the shift at one tempo and
-    // place the events at another, so the part would be read at the wrong
-    // distance for exactly one block. That is the fault every latch in
-    // processInsert is written to refuse, and it costs one line to refuse it
-    // here.
+    // THE SAME READING OF THE TEMPO THE SHIFT WAS CONVERTED WITH, which is one
+    // fewer read of that atomic in this block and is NOT the whole of the
+    // problem. The claim first written here was that the fault every latch in
+    // processInsert refuses was refused, and an audit measured that it is not:
+    // the block's own beat grid is built from a third read, in the device
+    // callback, and renderAudioClips takes a fourth. A setBpm landing between
+    // the callback's read and this one gives one block whose beats are spaced
+    // at one tempo while the shift was converted at another, which is exactly
+    // "convert the shift at one tempo and place the events at another", and
+    // between this read and renderAudioClips' it puts the playlist audio and
+    // the instrument on one offset insert at different distances for a block.
+    //
+    // Left rather than fixed, deliberately and with the reason: the grid read
+    // and the clip read both pre-date this change, the cure is to pass one
+    // figure down from the callback into both, and doing that on the night the
+    // note read arrives would put a change to the shipped audio path in a
+    // feature that cannot be compiled here. Research/BACKLOG.md carries it as
+    // an open question rather than this comment carrying a claim that is not
+    // true.
     const double beatsPerSample = noteBeatsPerSample;
 
     // Split the block where the loop jumps back
@@ -3982,8 +4012,18 @@ void AudioEngine::applyAutomation (double beat)
         // not move, and the line between them is Apple's: the Delay parameter
         // is "applied to regions on the track", so what is inside a region
         // moves with it and what is drawn against the timeline stays where it
-        // was drawn. That is also what this engine already does with every
-        // mixer curve, none of which has ever followed an insert's offset.
+        // was drawn.
+        //
+        // TWO CONSEQUENCES AN AUDIT ASKED FOR BY NAME, because the first
+        // version of this said the unmoved ones were all mixer curves and they
+        // are not. A standalone curve can target a channel parameter, which is
+        // this same shifted instrument, so the rule is not "the mixer does not
+        // follow an offset" but "the arrangement does not". And those curves
+        // are applied after these and deliberately win where both aim at one
+        // parameter, so a standalone curve on a parameter a clip lane also
+        // drives is what is heard, unshifted, with the lane's shifted reading
+        // overwritten. That follows from the stated rule rather than breaking
+        // it, and somebody reading only the rule would not have expected it.
         const double clipBeat = TrackOffset::beatRead (beat, noteShiftBeats[(size_t) clip.channel]);
 
         if (! TrackOffset::spanHoldsBeat (clipBeat, clip.start, clip.end) || clip.lanes.empty())
