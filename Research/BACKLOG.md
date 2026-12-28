@@ -1,5 +1,39 @@
 # Research backlog
 
+## Standing note: the instrument half of the timing offset is proved on all three platforms, and no release is cut for it
+
+Pull request #137, squashed to `main` as `56798a1`, with the release note on
+`619e0a0` under a heading of its own, `Since v0.16.0`, because v0.16.0 shipped
+the audio half of this slider and this comes after that release rather than
+beside it in the file.
+
+**The evidence, on the shipping tree rather than on a cousin of it.** The tree
+that was squashed is `3465a58`, and run **52277036704** on that exact commit is
+`completed/success` on all four jobs: `tests`, `ubuntu-latest`,
+`windows-latest` and `macos-latest`, the last on a real runner rather than
+cancelled in allocation. It was merged on three of the four, which is what the
+rule allows, and macOS came in twenty five minutes later rather than never. The
+earlier commit `dba6400`, which carried the whole feature before the audit
+fixes, is `completed/success` on all four as well, so both the feature and the
+fixes compiled everywhere.
+
+**No release.** One user visible change, merged the same day v0.16.0 published
+three of them, and this project's own precedent is to let them accumulate: the
+12-24 entry calls five features one minor bump, and 12-27 merged without cutting
+anything. Nothing in here is a fix to something shipped and broken, so there is
+nobody waiting on it. The condition for the next release is the usual one, which
+is enough user visible work to be worth somebody downloading three zips for, and
+whoever cuts it should run the `release-manager` agent over the whole span
+rather than over this change.
+
+**What is worth a look before it ships to anybody.** The retrigger. Moving the
+slider while the transport rolls releases a note the part no longer holds at the
+new position, which is the right side to err on and is still a sound somebody
+will meet without expecting it. It cannot be measured here: nothing in `Tests/`
+hears anything, and the model of `scheduleMidi` that proves no note hangs proves
+nothing about how the retrigger sounds under a hand on the control. The release
+note says so plainly and says to set the figure with the transport stopped.
+
 ## Standing note: v0.16.0 is out, and it is the first release whose notes are whole
 
 Published from run **52211790609** on `a65bf6b`, with **completed/success on all
