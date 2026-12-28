@@ -7,6 +7,187 @@ Newest first.
 
 ---
 
+## 2026-12-28: quantise, which is the one edit that moves what was played
+
+### What is being looked at
+
+`Source/Quantise.h`, 847 lines, and `Tests/QuantiseTest.cpp`, 2259 of them.
+
+Why this target. The brief puts a header with no test at all first, and there
+is exactly one such header in `Source` that carries no JUCE: `Fx/Unit.h`, which
+seven previous nights have picked up and put back down for the same recorded
+reason, that nothing in the tree includes it yet. Re-picking it would be an
+eighth night re-deciding a decision seven nights have written down, so the
+brief's second heading applies instead: a test that may be weaker than it
+looks.
+
+`Quantise.h` is the pick under it. It has never been a target here: the only
+mentions of it anywhere in this log are two passing notes that other tests
+reach `MidiTimebase.h` through it. It is pure arithmetic with no JUCE, it is
+the destructive half of this studio's timing, and what it gets wrong is
+audible in the way this project keeps meeting: a note that is moved to the
+wrong place, or one that quietly disappears, in a part that still plays.
+
+### The method
+
+62 mutations in `Research/quantise-mutations.py`, each one a plausible
+mistake rather than a random edit: a sign, a bound, a tie broken the other
+way, a factor of two in what a swing percentage is a percentage OF, a guard
+removed. Every one of them leaves a quantiser that works. Compiled with the
+sanitizers and exactly the flags `Tests/run.sh` uses, and each run twice, once
+against the test as it stands and once with this audit's additions switched
+off, so the claim made for those additions is a measurement.
+
+**56 caught, 6 genuine no-ops, 0 unexplained survivors.** Seven of the 56 are
+caught only by what this audit added.
+
+### The fault
+
+**Quantise could leave two notes of one pitch on the same onset, and the
+bounce then lost one of them.** Found by a mutation that was aimed somewhere
+else entirely, at the tiebreak in the final sort: the check written for it
+reported two notes of one pitch coming back on the identical onset with the
+identical length, which is not an ordering fault at all.
+
+`resolveOverlaps` collapses two onsets the pass has brought inside one export
+tick of each other, because a MIDI channel has one note on and one note off
+per pitch and cannot describe two notes of a pitch starting together. It
+exempted a pair that was already inside a tick of each other before the pass,
+on the ground that the player struck them that way and nothing the pass did
+made them one note.
+
+That reasoning used the wrong window, and the difference is the whole of the
+fault. **Being inside one tick of another onset is not being on the same tick
+as it.** Two notes a fraction of a tick apart land on two export ticks, 2814
+and 2815, far more often than on one, so the file held both of them; the
+exemption then refused to resolve the pair; a full strength pass put both
+onsets on one grid point, which is one tick; and `midiResolveSamePitchOverlaps`
+threw the quieter one away on the way out. The pattern that bounced was not
+the pattern that was played.
+
+Measured over 1966 pairs of ordinary half beat notes of one pitch struck
+inside a tick of each other and exportable as two notes: **1963 left the
+export a note to throw away after a full strength pass to a sixteenth.**
+
+Two things about it are worth more than the fix.
+
+**The header's own exception paragraph named the fault and got every clause of
+it wrong.** It said the hole needed "a note under a tick long, which is 1/960
+of a beat, and nothing in the studio makes one", and that the pair "was also
+already one onset to the export before the pass, so this loses nothing a
+bounce had". No sub-tick note is needed; two ordinary notes reach it. And the
+pair was not one onset to the export, which is the only clause that mattered.
+Present, plausible and unchecked, in the argument rather than in the signal,
+which is the shape `CLAUDE.md` keeps a record of.
+
+**The test that should have caught it pinned the fault instead.**
+`aFlamPlayedInsideOneTickSurvives` generates two thousand flams of exactly
+this kind on every CI run, and asserted that both notes must survive, which
+is the behaviour that loses one in the bounce. It counted notes in a vector
+where the question was what the file ends up holding. It now asks the second
+question, of every flam in its sweep, and requires both outcomes to occur so
+that neither branch goes unexercised.
+
+The rule is now what it was meant to be: a pair the player struck together is
+left as it was drawn while the pass has not newly made it one onset to the
+file, and is resolved where it has, by the same keep the longer rule the
+export itself would have applied, so the edit and the bounce agree about
+which of the two is the note. A flam quantised at full strength has had both
+of its onsets put on one point, so it is one strike afterwards whatever this
+pass does; the only question is whether the note lost goes here, where it is
+counted and the audible one is kept, or silently in the bounce. Below full
+strength the two onsets stay apart in proportion and the flam survives, which
+is where a flam can survive a quantise at all.
+
+### The gaps, all of which passed the whole suite before this run
+
+- **`Target::both` was never asked to move the END.** Breaking `moveEnds` so
+  that a both-ends pass stops moving note offs altogether was invisible. The
+  two existing both-ends checks ask that a note comes out long enough to play
+  and that the gate is consulted per end; neither asks where the end lands.
+  What would have hidden there is a quantise of both ends that moves only the
+  starts, reports success, and leaves every note off exactly as ragged as it
+  was played.
+
+- **A note past what a file could hold was checked at positions that could not
+  fail.** `nearestGridBeat` carries two guards that are not the same guard:
+  one on the pair count, which stops signed overflow and only fires when the
+  grid is fine relative to the position, and one on `kMaxBeats`, which leaves
+  a position beyond anything a file could hold where it is. Every position the
+  existing check tried, 1e15, 1e19, -1e19 and 1e300, is an exact multiple of
+  every grid it tried them against, so the nearest grid point IS the position
+  and the check passed with the guard removed. `kMaxBeats` is about 280
+  thousand beats, which a coarse grid reaches with the pair count nowhere near
+  its own limit, so each guard has a range the other does not cover. Now
+  checked off the grid, which is what separates them.
+
+- **`stepBeats`'s fallback for an unusable grid was documented and never
+  called.** The one sweep that passes a grid of zero asserts only the
+  invariants, and a grid of zero satisfies every one of them by moving nothing
+  at all, so removing the fallback and dividing by zero passed. Now pinned
+  through the whole pass and not only through the accessor: a note has to come
+  out exactly where a sixteenth would have put it.
+
+- **`resolveOverlaps` documents an answer for an index its before picture does
+  not have, and nothing called it that way.** Removing either bounds test read
+  past the end of a vector, and the sanitized suite still passed, because
+  `apply` always hands it a picture exactly as long as the notes. Two
+  mutations, both now caught by the sanitizers on a direct call.
+
+- **The counts `resolveOverlaps` clears before recounting are for a caller
+  that reuses a `Result`, and nothing passed it one.**
+
+- **The floor on a note's length was only ever compared against the constant
+  that defines it.** Halving `kMinLengthBeats` halved what every check
+  demanded, so it passed; the name and the reason stopped being true together
+  and nothing said so. Now pinned to one export tick through the export's own
+  conversion.
+
+### The genuine no-ops, each measured rather than argued
+
+- **The pair index truncating toward zero rather than flooring.** Only two
+  pairs can hold the point nearest a beat, the pair it falls in and the one
+  after it, because the pair before it ends at a point the beat is further
+  from. Flooring searches that pair minus one to plus one and truncating
+  searches it to plus two, so on the left of the origin the window shifts by a
+  pair and still holds both pairs that matter, and both enumerate in ascending
+  position order so the tie lands the same way. 0 of 2940000 positions
+  differed across seven steps and seven swings, half of them negative.
+
+- **A strength of nothing still running the interpolation.** `strength *
+  (target - beat)` at zero is exactly zero for every finite target, and
+  `nearestGridBeat` returns a finite point for every finite beat it accepts,
+  including a grid of DBL_MAX where the pair starts either side overflow,
+  because the point at the origin is always among the six candidates. 0 of
+  4320000 cases differed over twelve grids, six swings and all three gates,
+  with a negative zero strength checked separately.
+
+- **A degenerate window counting as a window.** `hasWindow` is read in one
+  place, and the test there also needs the note to be inside the window, which
+  is an empty condition for any window whose end does not exceed its start. 0
+  notes held over 200000 passes with empty and reversed windows.
+
+- **The strength clamp.** An exact argument rather than a measurement: `place`
+  returns the beat at or below zero and the grid point at or above one, so
+  only a strength strictly between them reaches the interpolation and the
+  clamp is the identity there.
+
+- **The trim flag not being cleared when a note is replaced.** The header
+  already says so at the line itself, and the argument holds: nothing reaching
+  there has been trimmed.
+
+- **The tiebreak in the final sort.** The sort before it is pitch major and
+  the final one is stable, so two notes sharing an onset are already in
+  ascending order of pitch when the tiebreak is asked. Kept, and the property
+  is now asserted rather than left to that accident.
+
+### What this leaves for a later night
+
+`Fx/Unit.h` is still the only JUCE free header in `Source` with no test, and
+still has nothing including it. That is now eight nights.
+
+---
+
 ## 2026-12-27: duplicating an effect, merged the same morning
 
 ### What is being looked at

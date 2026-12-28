@@ -471,6 +471,24 @@ inline bool struckTogetherBefore (const std::vector<TimebaseNote>& before,
     return std::abs (before[a].start - before[b].start) < kMinLengthBeats;
 }
 
+/** Whether two onsets are one onset to a MIDI file, which is the same export
+    tick.
+
+    This is not what `struckTogetherBefore` asks and the difference is the
+    whole of a fault that shipped. Two positions can be inside one tick of each
+    other and still round to two ticks, 2814 and 2815, which the export holds
+    as two notes; two positions on one tick are one note to it and it throws
+    the quieter away. So "within a tick of each other" and "one onset to the
+    file" are different questions, and only the second one says whether leaving
+    a pair alone costs a bounce a note.
+
+    Rounded the way `midiNoteToTicks` rounds, through the same function, so the
+    two cannot answer differently about the same pair. */
+inline bool onOneExportTick (double a, double b) noexcept
+{
+    return midiTicksFromBeats (a, kMidiExportPpq) == midiTicksFromBeats (b, kMidiExportPpq);
+}
+
 /** Puts a quantised set of notes into a shape the studio and a MIDI file can
     both hold, following the rule `MidiTimebase.h` already established for the
     file round trip, and counts what that cost.
@@ -531,19 +549,35 @@ inline bool struckTogetherBefore (const std::vector<TimebaseNote>& before,
     with and asks `midiNotesToTicks` how many notes it had to throw away
     afterwards, and the answer has to be none.
 
-    There is one exception, and it is stated rather than implied away. A pair
-    struck within a tick of each other before the pass is deliberately left
-    alone, so if one of the two is itself shorter than a tick the pair can be
-    within a tick without overlapping, nothing here resolves it, and the two
-    can finish on the same onset for the export to throw one away from. It
-    needs a note under a tick long, which is 1/960 of a beat, and nothing in
-    the studio makes one: drawing and MIDI recording floor a length at a
-    sixty-fourth of a beat, which is fifteen ticks, MIDI import at one tick,
-    and the project file at a two hundred and fifty sixth, just under four.
-    That pair was also already one onset to the export before the pass, so
-    this loses nothing a bounce had. It is a hole in the contract this comment
-    states and not a hole in the studio, which is the honest way round to put
-    it. */
+    This paragraph used to claim there was one exception, that it needed a note
+    shorter than a tick, that nothing in the studio makes one, and that the
+    pair was "already one onset to the export before the pass, so this loses
+    nothing a bounce had". Every clause of that was wrong, and the shape of it
+    is the one `CLAUDE.md` keeps a record of: present, plausible and unchecked.
+
+    What it missed is that being inside one tick of another onset is not being
+    on the same tick as it. Two ordinary notes of one pitch struck a fraction
+    of a tick apart land on two ticks far more often than on one, so the file
+    held both of them; `struckTogetherBefore` then refused to resolve the pair,
+    a full strength pass put both onsets on one grid point and therefore on one
+    tick, and the export threw one away. No sub-tick note is needed and nothing
+    about it is exotic: a double triggered pad and a tight flam are what
+    produce it, and `aFlamPlayedInsideOneTickSurvives` generated two thousand
+    of them on every CI run while asserting that both notes must survive, which
+    is the behaviour that loses one in the bounce. Measured over 1966 such
+    pairs that the export held as two notes: 1963 left it a note to throw away
+    afterwards.
+
+    So the exception is now what it was always meant to be. A pair the player
+    struck together is left as it was drawn while the pass has not newly made
+    it one onset to the file, and is resolved where it has, by the same keep
+    the longer rule the export would have applied: a flam quantised at full
+    strength has had both of its onsets put on one point, so it is one strike
+    afterwards whatever this pass does, and the only question is whether the
+    note that is lost goes here, where it is counted and the audible one is
+    kept, or silently in the bounce. Below full strength the two onsets stay
+    apart in proportion and the flam survives, which is where a flam can
+    survive a quantise at all. */
 inline void resolveOverlaps (std::vector<TimebaseNote>& notes,
                              const std::vector<TimebaseNote>& before,
                              Result& result)
@@ -593,8 +627,28 @@ inline void resolveOverlaps (std::vector<TimebaseNote>& notes,
             // point are the same note, and leaving both would hand the export
             // a pair it has to throw one away from, which is a bounce that is
             // not the pattern that was played.
+            //
+            // A pair the player struck together is the exception, and it is
+            // an exception only while leaving it costs the export nothing. The
+            // rule used to stop at `struckTogetherBefore`, and that was wrong
+            // for the reason `onOneExportTick` gives: two notes inside one
+            // tick of each other sit on two ticks more often than on one, so
+            // the file held both, and a pass that put them on one grid point
+            // put them on one tick and the bounce then lost one. Measured
+            // before the fix: of 1966 pairs of ordinary half beat notes struck
+            // inside a tick of each other and exportable as two, 1963 left the
+            // export a note to throw away after a full strength pass. So the
+            // pair is left alone where the pass has not newly made it one
+            // onset to the file, and resolved where it has, by the same keep
+            // the longer rule the export itself would apply.
+            const bool drawnTogether = struckTogetherBefore (before, it->index, e.index);
+
+            const bool oneOnsetNow = onOneExportTick (it->note.start, e.note.start);
+            const bool wasOneOnset = it->index < before.size() && e.index < before.size()
+                                  && onOneExportTick (before[it->index].start, before[e.index].start);
+
             if (e.note.start - it->note.start < kMinLengthBeats
-                && ! struckTogetherBefore (before, it->index, e.index))
+                && (! drawnTogether || (oneOnsetNow && ! wasOneOnset)))
             {
                 // Which of the two is lost is decided by length and not by
                 // which was sorted later, because the one worth keeping is the
