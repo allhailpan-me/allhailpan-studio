@@ -1387,6 +1387,147 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2026-12-28: the instrument half of the time offset, and a splice that can hang a note
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **The instrument half of the per insert time offset** | **Chosen.** It is not a new feature so much as the unfinished half of last night but one, and `Source/TrackOffset.h` names it in its own words: "A strip carrying a VST instrument therefore shows a control that does nothing to it." A control that is drawn, accepts a figure, saves it to the project and moves nothing is the exact shape of fault this project keeps writing entries about. The 12-27 entry parked it in the 12-26 entry's "still to do" for the next night to find, which is tonight. Every file it needs is clear of the nine open hardening pull requests, and the one mechanism it needs, a shifted read of the arrangement, is already the mechanism the audio half uses. |
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the fifth night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. |
+| More than two sends per insert | **Rejected on the file hold for the sixth night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Routing a strip's output to another insert, which is what a real bus is | **Rejected on the file hold.** Needs `LatencyGraph.h`, held by #72. |
+| Clip gain, a tempo map, timeline markers, per step probability, automation write modes | **Rejected on the file hold, unchanged since 12-20.** Each needs `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`. Clip gain is still the one worth naming: for somebody who records vocals it is the most used edit in mixing. |
+| Exporting a time range, and extending a render's end by the forward window | **Rejected on the file hold, and the second one is this feature's own leftover.** The dialog is in `MainComponent.cpp`, held by #77. |
+| Checked in the code before being believed | `grep -n "timeOffset\|TrackOffset" Source/AudioEngine.cpp` reaches `renderAudioClips` and `renderOffline` and nothing else. `scheduleMidi`, the one function that turns arrangement notes into events, does not mention it. The gap is real and is where the header says it is. |
+
+### What is being built
+
+The offset on a mixer strip applied to the notes of the instrument channels
+heard on that strip, by reading the part at a shifted position, which is the
+same mechanism `renderAudioClips` already uses for playlist audio and is what
+Apple documents for software instrument tracks. Plus the thing no manufacturer
+documents and this studio has to decide: what happens to a note that is already
+sounding when the offset moves.
+
+### Where the behaviour came from
+
+Researched before anything was written, from the manufacturers' own manuals,
+with the full report in tonight's pull request. `TrackOffset.h` already carries
+the research behind the audio half and none of it was redone. The new ground:
+
+- **A shifted read of the part is the established mechanism, and Apple is the
+  one who says so.** Logic Pro User Guide for Mac, "Work with plug-in
+  latencies": "Logic Pro automatically shifts the regions on the individual
+  tracks in real time", for the mode to choose "If only audio or software
+  instrument channel strips contain latency-causing plug-ins". Against the other
+  mode, for auxes and outputs, which have no regions to move: "Logic Pro delays
+  the audio streams of each channel strip individually to keep them all
+  synchronized." The Logic Pro 9.1.6 manual puts it plainer: "Logic Pro
+  automatically shifts these tracks forward in time" against "Logic Pro delays
+  all other audio streams by an appropriate amount." So the manufacturer groups
+  software instrument tracks with audio tracks as the ones whose material is
+  moved, and names delaying everything else as the fallback where there is
+  nothing to move. That is the choice `TrackOffset.h` already framed as "shift
+  the MIDI read" against "pad every other path, which is the Pro Tools model",
+  and Apple documents the first.
+
+- **The control exists on instrument and MIDI tracks in three of the four hosts
+  that have it at all.** Logic lists Delay under software instrument track
+  parameters and not under audio track parameters, and says it is "applied to
+  regions on the track". Cubase Pro 13 and Cubase Pro 15 carry the same one
+  sentence on the MIDI track and the instrument track that they carry on the
+  audio track, "Allows you to adjust the playback timing of the track", with no
+  unit, no sign and no range, exactly as `TrackOffset.h` already records.
+  REAPER's User Guide 7.26 gives a VST instrument as the reason the feature
+  exists: "Playback time offset: This can be used to enable REAPER to compensate
+  for any latency that might be created (for example) by a third party VST
+  instrument."
+
+- **Negative is earlier, in Avid's own words, for the MIDI case.** Pro Tools
+  Reference Guide, chapter 22 "MIDI Editing", "Offsetting MIDI Tracks": "A
+  negative value causes the MIDI tracks to play back earlier than the audio
+  tracks." No source gives a different sign convention for the instrument case
+  than for the audio case, so the one this studio already uses, positive for
+  later, stands unchanged for both halves.
+
+- **Pro Tools has three overlapping timing offsets and they do not share a
+  unit, which is a trap worth writing down.** Delay Compensation with its User
+  Offset, in samples or milliseconds by preference, which is the one
+  `TrackOffset.h` was modelled on; the Global and per track MIDI Playback
+  Offsets in the MIDI Track Offsets window, in samples, signed; and MIDI
+  Real-Time Properties Delay, which is not signed at all but a magnitude with a
+  direction selector, "Select '+' from the Delay pop-up menu to delay MIDI data,
+  or select '-' to advance MIDI data", in ticks or milliseconds and "limited to
+  a maximum of value of 2000 ms or 999 ticks". So "Pro Tools' MIDI offset is in
+  samples" is true of one of the three and false of another, and citing it
+  without saying which would be the kind of sentence this file keeps correcting.
+
+- **A live stream cannot be shifted, and Apple says that too.** Logic Pro 9.1.6:
+  a live stream "cannot be shifted forward in time", and "Delaying a live
+  stream, in order to synchronize it with other delayed audio channels is not
+  possible". That is the published justification for the rule this studio
+  already has, that a live input is never shifted, and it now covers live MIDI
+  for the same reason and by the same author.
+
+- **Nobody documents what happens to a sounding note when the offset moves.**
+  Checked in Apple, Avid, Steinberg and Cockos. Named as a vacuum rather than
+  filled in, and it is the one that matters most here, because a shifted read of
+  note data can orphan a note off in a way a shifted read of audio cannot.
+
+- **Nobody documents a multi output instrument split across strips with
+  different offsets either.** In Logic the question cannot even be asked: a
+  multi output instrument's extra buses land on aux channel strips, and an aux
+  has no Delay parameter and is compensated by delaying everything else. In
+  REAPER the offset is a track property, so one instrument has one of them. So
+  this is this project's own choice, declared below and asserted in a test,
+  because nothing outside can tell a reader it is right.
+
+### The decisions that are this project's own, stated as decisions
+
+- **Only the user's offset shifts the note read, never the compensation.** The
+  audio half reads back by compensation plus offset, because playlist audio has
+  no delay line in front of it. An instrument channel has one, `ChannelSlot::align`,
+  and it is what the compensation graph already uses to hold that instrument
+  back. Folding the compensation into the note read as well would delay the
+  channel twice, which is why `TrackOffset::readShift` is deliberately not the
+  function this path calls.
+- **The offset that governs a channel's notes is the one on the insert its
+  first output bus is heard on**, resolved exactly the way `mixChannelOutput`
+  resolves it, which means the channel's own insert unless a split bus names
+  another. One note stream cannot be read at two positions at once: that would
+  be two instruments. The consequence is stated rather than hidden, because it
+  is surprising: offsetting the strip a split drum machine's kick lands on moves
+  the whole kit, and offsetting one of its other strips moves nothing of that
+  instrument, though it still moves any playlist audio on that strip. The rule
+  is picked so that splitting a channel's buses with the default routing cannot
+  silently change its timing, which the alternative rules all could.
+- **A change to a live note read is a splice, and a splice releases what is
+  sounding.** The existing paragraph says a change is a splice and nothing can
+  ramp it, which for audio is a click. For notes it is worse: move the read and
+  the note off that would have ended a sounding note is in a stretch of the part
+  nothing will visit again, so the note hangs until the next stop. The notes
+  sounding on an affected channel are therefore released when its shift moves,
+  through the mechanism an edit already uses, so the cost of moving the control
+  during playback is a retrigger rather than a drone.
+- **A recorded take is not un-shifted.** Recording is unaffected and playback of
+  what was recorded carries the offset, which is both what the audio half
+  already does and what Avid says of its own: "The offset affects playback only".
+
+### Still to do
+
+- Extending a render's end by the forward window, which is this feature's
+  leftover in the export rather than in the mixer, and now matters for a
+  generated part in a second way: an instrument is stateful, so a note whose
+  release falls past the end of the render has a tail that an audio clip does
+  not.
+- REAPER User Guide section 10.9, "Playback Time Offset with Routing", page
+  193, which is an honest unknown rather than an absence: every Cockos host is
+  refused from this sandbox and the fetch tool's text extraction stops short of
+  that page in all three editions tried.
+
 ## 2026-12-27: duplicating an effect, and whether its automation is a fork or a relocation
 
 ### Status: decided, research done, building
