@@ -29,6 +29,54 @@ Not code-signed, so every operating system will complain. Nothing is wrong with 
 
 Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
+## Since v0.16.0
+
+**The timing slider on a mixer strip moves a software instrument now, not just
+audio clips.**
+
+The slider arrived in v0.16.0 and only ever moved recorded audio. If the strip
+was carrying PAN One or a plugin instrument, you could type a figure into it,
+the figure stayed there, it saved with the project, and not one note moved. That
+is worse than the control not being there, because there was nothing on screen
+to tell you it was doing nothing, and a slider that looks like it works is a
+slider you will sit and argue with.
+
+It works on an instrument now, and it works by playing the part early or late
+rather than by delaying the sound afterwards, which is how Logic does it and is
+the only way a part can go earlier as well as later. So a programmed bassline
+can sit a few milliseconds behind the kick where it sounds heavier, a part
+played stiff can be pushed back until it leans, and a soft synth whose attack is
+slow can be pulled forward until it lands with everything else instead of just
+after it. Same slider, same numbers, same tooltip: positive is later, negative
+is earlier, up to half a second either way, and double click sets it back to
+nothing.
+
+Four things worth knowing, because none of them announces itself.
+
+Moving the slider while the track is playing can retrigger a note that was
+already sounding. That is deliberate and it is the better of the two options: if
+you move the read position while a long note is held, the note off that would
+have ended it is in a stretch of the part nothing is going to visit again, so
+the note would ring until you pressed stop. It lets go of it instead. Set the
+figure with the transport stopped and you will never see it.
+
+Bends and sweeps drawn inside a part move with the part, so a bend does not
+drift against its own note. Automation drawn on the playlist, against the song,
+stays where you drew it, which is the same line Logic draws and the same thing
+every mixer curve in here has always done.
+
+Where one instrument's outputs are split across several strips, the whole
+instrument follows the strip its first output comes out of. One instrument plays
+one part, so there is no arrangement of delays that could move the snare of a
+drum machine without moving its kick. A figure on one of its other strips still
+moves that strip's audio clips and none of the instrument.
+
+A bounce carries it, from the same line that plays it, so what you export is what
+you heard. And anything you print from a strip that has an offset on it gets
+written down where the transport is, not where you heard it, so if you print an
+instrument and drop the print back on a track routed to that same strip it will
+move twice. Print to a strip with no offset on it.
+
 ## Since v0.15.0
 
 **You can duplicate an effect now, with its settings, into another slot or onto
