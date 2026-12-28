@@ -1185,6 +1185,177 @@ static void anUnusableGridBehavesLikeASixteenth()
             }
 }
 
+static void aNotePastTheFileLimitIsLeftWhereItIsEvenOffTheGrid()
+{
+    // `aNotePastWhatAFileCouldHoldIsLeftWhereItIs` above could not fail.
+    // Every position it tries, 1e15, 1e19, -1e19 and 1e300, is an exact
+    // multiple of every grid it tries them against, so the grid point nearest
+    // each of them IS the position, and the check that the guard left it alone
+    // passes identically whether the guard is there or not. Removing the
+    // `kMaxBeats` test from `nearestGridBeat` altogether passed the whole
+    // suite because of it.
+    //
+    // The two guards in that function are not the same guard. The second one,
+    // on the pair count, exists to stop the signed arithmetic overflowing and
+    // only fires when the grid is fine enough relative to the position; this
+    // one exists because a position past what a file could hold is a fault
+    // upstream and should be left where it is to be seen. `kMaxBeats` is about
+    // 280 thousand beats, which a coarse grid reaches with the pair count
+    // nowhere near its own limit, so each guard has a range the other does not
+    // cover and the off-grid positions here are what separates them.
+    for (double multiple : { 1.5, 4.0, 1000.0 })
+        for (double grid : { 1.0, 2.0, 8.0, 64.0 })
+            for (double sign : { 1.0, -1.0 })
+            {
+                // Deliberately not a multiple of any grid under test.
+                const double beat = sign * (Quantise::kMaxBeats * multiple + 0.4583333333);
+
+                auto o = straight (grid);
+                o.swing = 0.62;
+
+                check (std::abs (beat) > Quantise::kMaxBeats,
+                       "the position this check is about is inside the limit, so it proves nothing");
+                check (std::abs (beat / (grid * 2.0)) < Quantise::kMaxPairIndex,
+                       "the pair guard fires here too, so this would not isolate the file limit");
+
+                checkExact (Quantise::place (beat, o), beat,
+                            "a note past what a file could hold was moved onto the grid");
+            }
+}
+
+static void theOverlapPassAnswersForAnIndexItsBeforePictureLacks()
+{
+    // The header states this as a contract: an index the before picture does
+    // not have answers no, "which means a caller that passes a shorter picture
+    // than it has notes gets everything resolved. That is the useful answer for
+    // a caller resolving a set it has just built." Nothing checked it, so
+    // removing either bounds test read past the end of the vector and the
+    // whole sanitized suite still passed, because `apply` always passes a
+    // picture exactly as long as the notes.
+    {
+        // Two notes of one pitch on the same onset, with no before picture at
+        // all: both are new, so the pair is this pass's to resolve and the
+        // audible one has to survive.
+        std::vector<TimebaseNote> notes { note (4.0, 0.25, 60), note (4.0, 2.0, 60) };
+        const std::vector<TimebaseNote> before;
+        Quantise::Result result;
+        Quantise::resolveOverlaps (notes, before, result);
+
+        check (notes.size() == 1, "an onset with no before picture was not resolved");
+        if (notes.size() == 1)
+            checkExact (notes[0].length, 2.0, "the audible note was not the one kept");
+        check (result.dropped == 1, "the dropped note was not reported");
+    }
+
+    {
+        // A picture shorter than the notes: the notes it covers keep their
+        // inherited overlap, and the ones past its end are all resolved.
+        const std::vector<TimebaseNote> before { note (0.0, 2.0, 60), note (1.0, 2.0, 60) };
+        std::vector<TimebaseNote> notes { note (0.0, 2.0, 60), note (1.0, 2.0, 60),
+                                          note (3.0, 2.0, 70), note (3.5, 2.0, 70) };
+        Quantise::Result result;
+        Quantise::resolveOverlaps (notes, before, result);
+
+        check (notes.size() == 4, "a note was dropped where only a trim was due");
+        for (const auto& n : notes)
+            if (n.note == 60 && n.start == 0.0)
+                checkExact (n.length, 2.0, "an inherited overlap inside the picture was shortened");
+            else if (n.note == 70 && n.start == 3.0)
+                checkExact (n.length, 0.5, "an overlap past the end of the picture was not resolved");
+    }
+
+    {
+        // And the counts are this pass's own. `resolveOverlaps` is public and
+        // takes the Result by reference, so it clears the two counts it owns
+        // before recounting; without that a caller reusing a Result is told
+        // about work twice.
+        const std::vector<TimebaseNote> before { note (0.0, 0.5, 60), note (1.0, 2.0, 60) };
+        std::vector<TimebaseNote> notes { note (0.0, 2.0, 60), note (1.0, 2.0, 60) };
+
+        Quantise::Result result;
+        result.moved = 7;
+        result.trimmed = 3;
+        Quantise::resolveOverlaps (notes, before, result);
+
+        check (result.moved == 1, "the overlap pass added its count to one it was handed");
+        check (result.trimmed == 1, "the overlap pass added its trim count to one it was handed");
+    }
+}
+
+static void everyPassComesBackInPlayingOrderIncludingItsTies()
+{
+    // The sweep below asserts the notes come back in ascending order of start
+    // and stops there, so the tiebreak in the final sort was never checked:
+    // dropping it entirely passed. It happens to be a no-op today, because the
+    // sort before it is pitch major and the final one is stable, but that is an
+    // accident of the two sorts rather than a property anybody wrote down, and
+    // a pattern sorted by start alone comes back with simultaneous notes in
+    // whatever order the overlap pass happened to leave them.
+    //
+    // Quantise is the operation that creates ties: a chord played loosely has
+    // every note of it on one grid point afterwards, so this is the ordinary
+    // case rather than a corner.
+    std::mt19937 rng (6402);
+    std::uniform_real_distribution<double> lean (-0.09, 0.09);
+    std::uniform_int_distribution<int> pitch (0, 127);
+
+    for (double grid : { 1.0, 0.5, 0.25 })
+        for (int round = 0; round < 200; ++round)
+        {
+            std::vector<TimebaseNote> notes;
+
+            // Four loose chords, so the pass lands several pitches on each of
+            // several grid points.
+            for (int chord = 0; chord < 4; ++chord)
+                for (int voice = 0; voice < 5; ++voice)
+                    notes.push_back (note (chord * grid * 2.0 + lean (rng), grid * 0.5,
+                                           pitch (rng)));
+
+            auto o = straight (grid);
+            const auto result = Quantise::apply (notes, o);
+            check (result.moved > 0, "nothing moved, so the order this checks was not produced here");
+
+            int ties = 0;
+            for (size_t i = 1; i < notes.size(); ++i)
+            {
+                check (notes[i - 1].start <= notes[i].start, "the notes came back out of order");
+
+                if (notes[i - 1].start == notes[i].start)
+                {
+                    // Not strictly ascending: two notes of ONE pitch can share
+                    // an onset, where the player struck them inside a tick of
+                    // each other and the file already held them as one note.
+                    // `aFlamPlayedInsideOneTickSurvives` is where that case is
+                    // checked; here it is only allowed for.
+                    if (notes[i - 1].note != notes[i].note)
+                        ++ties;
+
+                    check (notes[i - 1].note <= notes[i].note,
+                           "two notes on one onset came back out of order by pitch");
+                }
+            }
+
+            check (ties > 0, "no two notes shared an onset, so the tie was not exercised");
+        }
+}
+
+static void theFloorIsExactlyOneExportTick()
+{
+    // The shortest note quantise will leave is one export tick, and the reason
+    // is `MidiTimebase.h`'s, that "a note on and a note off at the same tick is
+    // a note that some studios draw and none of them play". Every check on the
+    // floor compares against the constant itself, so halving the constant
+    // halves what they demand and passes: the name and the reason stop being
+    // true together and nothing says so.
+    checkExact (Quantise::kMinLengthBeats * (double) kMidiExportPpq, 1.0,
+                "the shortest allowed note is not one export tick");
+
+    // Stated the other way round as well, through the conversion the export
+    // itself uses, so the two cannot drift apart by a change to either.
+    check (midiTicksFromBeats (Quantise::kMinLengthBeats, kMidiExportPpq) == 1,
+                "one shortest note is not one tick to the export");
+}
+
 // ---------------------------------------------------------------------------
 // Overlaps, and the export the pattern has to survive
 
@@ -1361,13 +1532,90 @@ static void aFlamPlayedInsideOneTickSurvives()
 {
     // A double triggered drum, or a flam, is two onsets a few microseconds
     // apart. Played that way they overlap, so they are a drawn overlap and the
-    // pass has no business touching them, whatever it does to the rest of the
-    // pattern. This is the case the old rule destroyed.
+    // pass has no business touching them: that was the case the old rule
+    // destroyed, and it is still the rule.
+    //
+    // But "no business touching them" has a limit, and this check used to
+    // assert past it. Two onsets inside one tick of each other usually sit on
+    // two export ticks, 2814 and 2815, which a file holds as two notes. A full
+    // strength pass puts both of them on one grid point, so both on one tick,
+    // and a file cannot hold that: the export throws the quieter one away and
+    // the bounce is not the pattern that was played. This check generated two
+    // thousand such flams on every CI run and asserted that both notes had to
+    // survive, which is the behaviour that loses one in the bounce. Measured
+    // across 1966 exportable pairs: 1963 of them.
+    //
+    // So the question each flam is asked here is the one that matters, which
+    // is what the file ends up holding, and not how many notes are in the
+    // vector.
+    const double tick = Quantise::kMinLengthBeats;
+
+    {
+        // Left alone: the two onsets are not moved at all, because only the
+        // ends are being quantised. Whatever the file made of this pair before
+        // the pass it makes of it afterwards.
+        std::vector<TimebaseNote> notes { note (3.37, 0.5, 60), note (3.37 + 0.4 * tick, 0.5, 60) };
+        const auto before = notes;
+
+        auto o = straight (0.25);
+        o.target = Quantise::Target::ends;
+
+        const auto result = Quantise::apply (notes, o);
+
+        check (notes.size() == 2, "an ends only pass lost a strike of a flam it never moved");
+        check (result.dropped == 0, "an ends only pass reported a strike of a flam as lost");
+        checkExact (notes[0].start, before[0].start, "an ends only pass moved an onset");
+    }
+
+    {
+        // Left alone: the two onsets were already one onset to the file, so
+        // nothing this pass does makes them one and the pair is the player's
+        // to keep. 2880 ticks is beat 3 exactly, and three tenths of a tick
+        // either side of it rounds to the same tick.
+        const double onTheTick = 2880.0 / (double) kMidiExportPpq;
+        std::vector<TimebaseNote> notes { note (onTheTick, 0.5, 60),
+                                          note (onTheTick + 0.3 * tick, 0.5, 60) };
+
+        check (midiTicksFromBeats (notes[0].start, kMidiExportPpq)
+               == midiTicksFromBeats (notes[1].start, kMidiExportPpq),
+               "this pair is not on one tick, so it does not check what it says it does");
+
+        auto o = straight (0.25, 0.8);
+        const auto result = Quantise::apply (notes, o);
+
+        check (notes.size() == 2, "a flam the file already held as one onset lost a strike");
+        check (result.dropped == 0, "a flam the file already held as one onset was reported as a loss");
+    }
+
+    {
+        // Resolved: two onsets the file held as two, put on one grid point and
+        // therefore on one tick by this pass. One of them is going whatever
+        // happens; the only question is whether it goes here, counted, with
+        // the audible one kept, or silently in the bounce.
+        std::vector<TimebaseNote> notes { note (2.9318723608438506, 0.25, 105),
+                                          note (2.9315667326547650, 2.0, 105) };
+
+        int droppedByInput = 0;
+        midiNotesToTicks (notes, kMidiExportPpq, &droppedByInput);
+        check (droppedByInput == 0, "this pair was not exportable to begin with");
+
+        auto o = straight (0.5);
+        const auto result = Quantise::apply (notes, o);
+
+        check (notes.size() == 1, "two onsets this pass put on one tick were both left for the export");
+        check (result.dropped == 1, "the strike this pass lost was not reported");
+        if (notes.size() == 1)
+            checkExact (notes[0].length, 2.0, "the strike kept was not the audible one");
+    }
+
+    // And the sweep, asking the only question that matters of every flam: a
+    // pass must never leave the file a note to throw away that it did not have
+    // to throw away before.
     std::mt19937 rng (2048);
     std::uniform_real_distribution<double> fraction (0.01, 0.98);
     std::uniform_real_distribution<double> position (0.0, 24.0);
 
-    const double tick = Quantise::kMinLengthBeats;
+    int survived = 0, resolved = 0;
 
     for (int round = 0; round < 2000; ++round)
     {
@@ -1377,14 +1625,32 @@ static void aFlamPlayedInsideOneTickSurvives()
         std::vector<TimebaseNote> notes { note (first, 0.5, 60),
                                           note (first + gap, 0.5, 60) };
 
+        int droppedByInput = 0;
+        midiNotesToTicks (notes, kMidiExportPpq, &droppedByInput);
+
         auto o = straight (0.25);
         o.target = (round % 2 == 0) ? Quantise::Target::ends : Quantise::Target::starts;
 
         const auto result = Quantise::apply (notes, o);
 
-        check (notes.size() == 2, "a flam played inside one tick lost one of its two strikes");
-        check (result.dropped == 0, "a flam played inside one tick was reported as a note lost");
+        check (notes.size() + (size_t) result.dropped == 2,
+               "the dropped count does not account for the strike that went missing");
+
+        int droppedByExport = 0;
+        midiNotesToTicks (notes, kMidiExportPpq, &droppedByExport);
+
+        check (droppedByExport <= droppedByInput,
+               "a quantised flam left the export a note to throw away that it did not have before");
+
+        if (notes.size() == 2)
+            ++survived;
+        else
+            ++resolved;
     }
+
+    // Both outcomes have to occur, or the sweep is only checking one of them.
+    check (survived > 0, "no flam survived the sweep at all");
+    check (resolved > 0, "no flam was resolved in the sweep, so the new rule was never reached");
 }
 
 static void twoOnsetsBroughtInsideOneTickBecomeOneNote()
@@ -2362,8 +2628,6 @@ int main()
     aFixedEndMeansTheLengthChanges();
     preserveLengthIsRefusedWhenBothEndsMove();
     bothEndsOnTheGridStillLeavesANoteToPlay();
-    bothEndsOnTheGridMeansBothEndsOnTheGrid();
-    anUnusableGridBehavesLikeASixteenth();
 
     aDrawnOverlapIsLeftAlone();
     anOverlapCostsTheEarlierNoteItsTail();
@@ -2379,6 +2643,16 @@ int main()
     anImpossiblyFineGridIsNotUndefinedBehaviour();
     aQuantisedPatternExportsAsItself();
     everythingSurvivesAnythingAskedOfIt();
+
+    // What the audit of 2026-12-28 added, kept together so the harness in
+    // Research/quantise-mutations.py can switch all of it off and measure
+    // which breakages only these catch.
+    bothEndsOnTheGridMeansBothEndsOnTheGrid();
+    anUnusableGridBehavesLikeASixteenth();
+    aNotePastTheFileLimitIsLeftWhereItIsEvenOffTheGrid();
+    theOverlapPassAnswersForAnIndexItsBeforePictureLacks();
+    everyPassComesBackInPlayingOrderIncludingItsTies();
+    theFloorIsExactlyOneExportTick();
 
     if (failures != 0)
     {

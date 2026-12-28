@@ -146,6 +146,58 @@ DIFFERS = """        const bool differs = e.index >= before.size()
                           || e.note.start != before[e.index].start
                           || e.note.length != before[e.index].length;"""
 
+
+# ---- batch two: what batch one did not reach -------------------------------
+
+AVID_CONVERSION = "    return 0.5 + percent / 600.0;"
+
+PRESERVE_APPLIES = "    return o.target == Target::starts;"
+
+RANGE_NAN = """    if (! std::isfinite (o.range))
+        return 0.0;"""
+
+STRENGTH_CLAMP = "    return std::clamp (o.strength, 0.0, 1.0);"
+
+MIN_LENGTH_CONSTANT = "inline constexpr double kMinLengthBeats = 1.0 / (double) kMidiExportPpq;"
+
+OVERLAP_BOUNDS = """    if (a >= before.size() || b >= before.size())
+        return false;
+
+    const auto& first = before[a];"""
+
+TOGETHER_BOUNDS = """    if (a >= before.size() || b >= before.size())
+        return false;
+
+    return std::abs (before[a].start - before[b].start) < kMinLengthBeats;"""
+
+TAKE_THE_PLACE = """                    it->note = e.note;
+                    it->index = e.index;
+                    it->trimmed = false;"""
+
+PLAYING_ORDER = """    std::stable_sort (kept.begin(), kept.end(), [] (const Entry& a, const Entry& b)
+    {
+        if (a.note.start != b.note.start) return a.note.start < b.note.start;
+        return a.note.note < b.note.note;
+    });"""
+
+COUNT_RESET = """    result.moved = 0;
+    result.trimmed = 0;"""
+
+BEFORE_PICTURE = "    const std::vector<TimebaseNote> before = notes;"
+
+NOTHING_CHANGED = """    if (! anyChanged)
+        return result;"""
+
+LENGTH_REPAIR = """        if (! std::isfinite (n.length) || n.length <= 0.0)"""
+
+MAX_BEATS_GUARD = """    if (! std::isfinite (beat) || std::abs (beat) > kMaxBeats)
+        return beat;"""
+
+GATE_ASKED_ABOUT = "    if (! passesGate (beat, target, o))"
+
+HELD_COUNT = """            newStart = oldStart;
+            ++result.held;"""
+
 # (name, what it breaks for a player, header, old, new)
 MUTATIONS = [
     # ---- the grid itself -------------------------------------------------
@@ -345,6 +397,92 @@ MUTATIONS = [
      'Quantise.h', DIFFERS,
      """        const bool differs = e.index >= before.size()
                           || e.note.start != before[e.index].start;"""),
+
+    # ---- batch two -------------------------------------------------------
+    ('the Avid swing conversion is off by the factor it exists to get right',
+     "a swing number read off a Pro Tools dialog comes across four times too strong",
+     'Quantise.h', AVID_CONVERSION, "    return 0.5 + percent / 150.0;"),
+
+    ('the Avid swing conversion forgets that straight is a half',
+     'nought per cent on the published scale converts to the bottom of the clamp rather than to straight',
+     'Quantise.h', AVID_CONVERSION, "    return percent / 600.0;"),
+
+    ('preserve length is offered for an ends only quantise as well',
+     "a control the dialog should grey out is live, and Avid's rule is only half followed",
+     'Quantise.h', PRESERVE_APPLIES, "    return o.target != Target::both;"),
+
+    ('a gate range that is not a number opens the window fully',
+     'a corrupt range turns Exclude Within into a pass that moves nothing',
+     'Quantise.h', RANGE_NAN, """    if (! std::isfinite (o.range))
+        return 1.0;"""),
+
+    ('the strength clamp lets a setting past one through',
+     'a strength above full overshoots the grid, which is not a quantiser',
+     'Quantise.h', STRENGTH_CLAMP, "    return o.strength;"),
+
+    ('the shortest allowed note is half an export tick',
+     'a note the export cannot describe, so a bounce loses it',
+     'Quantise.h', MIN_LENGTH_CONSTANT,
+     "inline constexpr double kMinLengthBeats = 0.5 / (double) kMidiExportPpq;"),
+
+    ('the overlap test reads the before picture out of range',
+     'a caller passing a shorter before picture reads past the end of a vector',
+     'Quantise.h', OVERLAP_BOUNDS, """    const auto& first = before[a];"""),
+
+    ('the struck together test reads the before picture out of range',
+     'the same read, on the path that decides whether a flam is left alone',
+     'Quantise.h', TOGETHER_BOUNDS,
+     "    return std::abs (before[a].start - before[b].start) < kMinLengthBeats;"),
+
+    ('the note that takes the place of a dropped one keeps the dropped one index',
+     'the counts are compared against the wrong note, so a move is reported as a stay',
+     'Quantise.h', TAKE_THE_PLACE, """                    it->note = e.note;
+                    it->trimmed = false;"""),
+
+    ('the trim flag is not cleared when a note is replaced',
+     'nothing, by the argument in the comment above it: a no-op kept for symmetry',
+     'Quantise.h', TAKE_THE_PLACE, """                    it->note = e.note;
+                    it->index = e.index;"""),
+
+    ('the notes are not put back into playing order',
+     'the roll and the file get a pattern sorted by pitch, so everything after the edit reads it wrongly',
+     'Quantise.h', PLAYING_ORDER, "    (void) 0;"),
+
+    ('playing order breaks its ties by nothing',
+     'two notes struck together come back in an order that depends on the pitch sort before it',
+     'Quantise.h', PLAYING_ORDER, """    std::stable_sort (kept.begin(), kept.end(), [] (const Entry& a, const Entry& b)
+    {
+        return a.note.start < b.note.start;
+    });"""),
+
+    ('the counts are not reset before they are recounted',
+     'a move is counted twice, so the roll reports more work than it did',
+     'Quantise.h', COUNT_RESET, "    (void) 0;"),
+
+    ('the before picture is taken after the notes have been moved',
+     'the pass compares the pattern against itself, so it resolves nothing and reports nothing',
+     'Quantise.h', BEFORE_PICTURE, "    const std::vector<TimebaseNote> before;"),
+
+    ('a pass that changed nothing still runs the overlap pass',
+     'a quantise that moved no note still reorders the pattern and can trim it',
+     'Quantise.h', NOTHING_CHANGED, "    if (false)\n        return result;"),
+
+    ('a note of no length is left at no length',
+     'a note on and a note off at the same tick goes into the pass and out of it',
+     'Quantise.h', LENGTH_REPAIR, "        if (! std::isfinite (n.length) || n.length < 0.0)"),
+
+    ('the cap on how far out a note may be is dropped',
+     'a note past what a file could hold overflows the pair counter, which is undefined',
+     'Quantise.h', MAX_BEATS_GUARD, """    if (! std::isfinite (beat))
+        return beat;"""),
+
+    ('the gate is asked about the grid point rather than about the note',
+     'every note passes Include Within and none passes Exclude Within, so the gate does nothing',
+     'Quantise.h', GATE_ASKED_ABOUT, "    if (! passesGate (target, target, o))"),
+
+    ('a note held inside its clip is not counted as held',
+     'the roll reports nothing where it should say a note was kept off the grid to stay audible',
+     'Quantise.h', HELD_COUNT, "            newStart = oldStart;"),
 ]
 
 EXPECTED_SURVIVORS = {
