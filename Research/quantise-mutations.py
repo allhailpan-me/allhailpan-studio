@@ -56,9 +56,17 @@ TEST = "QuantiseTest.cpp"
 # file with these properties unasserted.
 NEW_CHECKS = """    bothEndsOnTheGridMeansBothEndsOnTheGrid();
     anUnusableGridBehavesLikeASixteenth();
+    aNotePastTheFileLimitIsLeftWhereItIsEvenOffTheGrid();
+    theOverlapPassAnswersForAnIndexItsBeforePictureLacks();
+    everyPassComesBackInPlayingOrderIncludingItsTies();
+    theFloorIsExactlyOneExportTick();
 """
 NEW_CHECKS_OFF = """    (void) bothEndsOnTheGridMeansBothEndsOnTheGrid;
     (void) anUnusableGridBehavesLikeASixteenth;
+    (void) aNotePastTheFileLimitIsLeftWhereItIsEvenOffTheGrid;
+    (void) theOverlapPassAnswersForAnIndexItsBeforePictureLacks;
+    (void) everyPassComesBackInPlayingOrderIncludingItsTies;
+    (void) theFloorIsExactlyOneExportTick;
 """
 
 # ---------------------------------------------------------------------------
@@ -128,9 +136,6 @@ SORT_LONGEST = "        return a.note.length > b.note.length;"
 
 SCAN_RUN = "        for (auto it = kept.rbegin(); it != kept.rend() && it->note.note == e.note.note; ++it)"
 
-ONSET_COLLAPSE = """            if (e.note.start - it->note.start < kMinLengthBeats
-                && ! struckTogetherBefore (before, it->index, e.index))"""
-
 KEEP_AUDIBLE = "                if (e.note.length > it->note.length)"
 
 TRIM = """            if (! overlappedBefore (before, it->index, e.index)
@@ -197,6 +202,12 @@ GATE_ASKED_ABOUT = "    if (! passesGate (beat, target, o))"
 
 HELD_COUNT = """            newStart = oldStart;
             ++result.held;"""
+
+THE_EXCEPTION = """            if (e.note.start - it->note.start < kMinLengthBeats
+                && (! drawnTogether || (oneOnsetNow && ! wasOneOnset)))"""
+
+ONE_TICK = """    return midiTicksFromBeats (a, kMidiExportPpq) == midiTicksFromBeats (b, kMidiExportPpq);"""
+
 
 # (name, what it breaks for a player, header, old, new)
 MUTATIONS = [
@@ -364,9 +375,9 @@ MUTATIONS = [
      'Quantise.h', SCAN_RUN,
      "        for (auto it = kept.rbegin(); it != kept.rend() && it == kept.rbegin(); ++it)"),
 
-    ('a pair that was already struck together is resolved too',
+    ('the exception for a pair the player struck together is dropped',
      "a flam somebody drew loses one of its two notes to a pass that did not move it",
-     'Quantise.h', ONSET_COLLAPSE,
+     'Quantise.h', THE_EXCEPTION,
      "            if (e.note.start - it->note.start < kMinLengthBeats)"),
 
     ('an overlap the pass did not create is trimmed anyway',
@@ -483,9 +494,60 @@ MUTATIONS = [
     ('a note held inside its clip is not counted as held',
      'the roll reports nothing where it should say a note was kept off the grid to stay audible',
      'Quantise.h', HELD_COUNT, "            newStart = oldStart;"),
+
+    # ---- batch three: the fault this audit found, re-broken on purpose ----
+    ('the exception for a drawn pair is restored as it shipped',
+     'a flam the pass puts on one tick keeps both strikes, and the bounce loses one of them',
+     'Quantise.h', THE_EXCEPTION,
+     """            if (e.note.start - it->note.start < kMinLengthBeats
+                && ! drawnTogether)"""),
+
+    ('a pair the pass has newly put on one tick is resolved only if it also overlaps now',
+     'the same loss, on the pair that lands on one tick without overlapping',
+     'Quantise.h', THE_EXCEPTION,
+     """            if (e.note.start - it->note.start < kMinLengthBeats
+                && (! drawnTogether || (oneOnsetNow && ! wasOneOnset
+                                        && ! overlappedBefore (before, it->index, e.index))))"""),
+
+    ('one onset to the file is measured in beats rather than in ticks',
+     'the window that was wrong before is wrong again, under a new name',
+     'Quantise.h', ONE_TICK, "    return std::abs (a - b) < kMinLengthBeats;"),
+
+    ('the before picture is not asked whether the pair was already one onset',
+     'a flam the file already held as one note loses a strike to a pass that did not move it',
+     'Quantise.h', THE_EXCEPTION,
+     """            if (e.note.start - it->note.start < kMinLengthBeats
+                && (! drawnTogether || oneOnsetNow))"""),
 ]
 
 EXPECTED_SURVIVORS = {
+    'the strength clamp lets a setting past one through':
+        "a genuine no-op, and an exact argument rather than a measurement. "
+        "`place` returns the beat for any strength at or below zero and the "
+        "grid point for any strength at or above one, so only a strength "
+        "strictly between the two ever reaches the interpolation, and the "
+        "clamp is the identity there. A strength that is not a number is "
+        "answered before it. The clamp is kept because it states the range the "
+        "published definitions give, 0 to 100 per cent, at the point the value "
+        "is read.",
+
+    'the trim flag is not cleared when a note is replaced':
+        "a genuine no-op, and the header says so at the line itself: a trim of "
+        "the note being replaced would need another note at least a tick after "
+        "it and processed before this one, and the entries are in ascending "
+        "order of start, so nothing reaching here has been trimmed. Kept "
+        "because it would be true of the note being put in hand if it ever "
+        "could.",
+
+    'playing order breaks its ties by nothing':
+        "a genuine no-op, resting on the sort before it. The entries are "
+        "sorted by pitch, then start, then length, and the final sort by start "
+        "is stable, so two notes sharing an onset are already in ascending "
+        "order of pitch when the tiebreak is asked. The tiebreak is kept "
+        "because the property is now asserted by "
+        "everyPassComesBackInPlayingOrderIncludingItsTies rather than left to "
+        "that accident, and a change to either sort would need it.",
+
     'the pair index truncates toward zero rather than flooring':
         "a genuine no-op, measured rather than argued. Only two pairs can hold "
         "the point nearest a beat: the pair the beat falls in and the one after "
