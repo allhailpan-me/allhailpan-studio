@@ -173,15 +173,99 @@
     nothing else. There is no asymmetry to protect against, so refusing it
     would be a special case with no reason behind it.
 
-    THE HALF THAT IS NOT BUILT, NAMED RATHER THAN QUIETLY MISSING. An
-    instrument channel is generated rather than read, so it cannot be pre read,
-    and its notes are scheduled per channel while this control is per insert.
-    A strip carrying a VST instrument therefore shows a control that does
-    nothing to it. Reaper's own name for the feature, a media playback offset,
-    is the precedent for media only, which makes this defensible and does not
-    make it finished. The two ways to finish it are to shift the MIDI read for
-    the channels that fold into that insert, or to pad every other path, which
-    is the Pro Tools model and needs the compensation graph.
+    THE INSTRUMENT HALF, WHICH IS BUILT NOW AND WAS NOT WHEN THE PARAGRAPHS
+    ABOVE WERE WRITTEN. An instrument channel is generated rather than read, so
+    it cannot be pre read the way a clip can, and its notes are scheduled per
+    channel while this control is per insert. For two releases a strip carrying
+    a VST instrument showed a control that did nothing to it.
+
+    It is the first of the two ways out that shipped: the part is read at a
+    shifted position, in `AudioEngine::scheduleMidi`, exactly as
+    `renderAudioClips` reads a clip at one. The other way, padding every other
+    path, is the Pro Tools model and needs the compensation graph.
+
+    **APPLE MOVES A SOFTWARE INSTRUMENT'S MATERIAL RATHER THAN DELAYING ITS
+    OUTPUT, and that is what is sourced here. The particular control is not.**
+    The distinction was drawn by an audit and it matters, because the first
+    version of this paragraph said the choice was Apple's and leaned on a
+    quotation that is about Logic's AUTOMATIC plug-in latency compensation
+    rather than about its Delay parameter. Those are two mechanisms and only the
+    second is the control this header is about.
+
+    What the two quotations together do establish is the thing the choice rests
+    on: that in Logic a track carrying a software instrument is one whose
+    material gets moved. The Logic Pro User Guide for Mac, "Work with plug-in
+    latencies", documents two mechanisms and says which applies where:
+    "Logic Pro automatically shifts the regions on the individual tracks in real
+    time", chosen "If only audio or software instrument channel strips contain
+    latency-causing plug-ins", against "Logic Pro delays the audio streams of
+    each channel strip individually to keep them all synchronized" for auxes and
+    outputs, which have no regions to move. The Logic Pro 9.1.6 manual says the
+    same in plainer words. So the manufacturer groups software instrument tracks
+    with audio tracks as the ones whose material is moved, and names delaying
+    everything else as the fallback for a path with nothing to move. And the
+    Delay parameter itself, which IS this control, is documented as "applied to
+    regions on the track" rather than to the track's output, with one of the
+    reasons the guide gives for wanting a negative one being that "The sound
+    generator is reacting too slowly to the incoming note on messages", which
+    nothing but moving the note on messages can fix. That second quotation is
+    the one carrying the claim; the first says only that Apple moves material on
+    a software instrument track, in the one place Apple explains a mechanism at
+    all.
+
+    **Only the user's offset reaches the note read, and the compensation
+    deliberately does not.** The audio half reads back by compensation plus
+    offset together, through `readShift`, because playlist audio has no delay
+    line in front of it and reading further back is the only delay it has. An
+    instrument channel does have one: `ChannelSlot::align` is what the
+    compensation graph already uses to hold that instrument back to match the
+    longest one. Folding the compensation into the note read as well would
+    delay that channel twice, by its own compensation in notes and again in
+    samples, and the symptom would be an instrument that drifts further out the
+    more latency anything else in the mixer has. So `scheduleMidi` calls
+    `samplesFor` and never `readShift`, and that is why this header has two
+    composition points and not one.
+
+    **THREE THINGS A SHIFTED PART DOES THAT A SHIFTED CLIP DOES NOT**, found by
+    an audit asking what somebody will meet and find nothing about. None is a
+    fault under the design above and each is a real consequence of it.
+
+    - **A tempo synced generator inside the instrument stays on the transport's
+      grid.** The play head handed to a plugin carries the block's own beat, not
+      the shifted one, so an arpeggiator, an internal sequencer or a synced LFO
+      inside a shifted instrument runs where the song is while its notes arrive
+      early or late. Shifting the play head instead would be a different claim
+      about what the control is: Reaper names a VST instrument's latency as the
+      reason the feature exists, and a plugin told it is somewhere the transport
+      is not would report that position to a host sync or a recorded take. The
+      same is already true of a tempo synced effect on an offset strip.
+    - **A late part loses its last material at a loop wrap, and a note it is
+      still holding is cut there.** `renderAudioClips` has the same loss and the
+      paragraph below says so; for a part there is a second half to it, because
+      a wrap asks for clip note offs and those arrive at the top of the block
+      whatever the shift. So a late channel's note is released up to the shift
+      early, rather than ringing, which is the right way round and is not the
+      length the part draws.
+    - **An instrument's output recorded on an offset strip is written down
+      unshifted and then played back shifted.** The recorders tap the arrangement
+      at the transport's own position, which is `RecordAlign.h`'s question and
+      not this one. Printing a shifted instrument and dropping the print on a
+      track routed back to the same strip therefore moves it twice. Avid says
+      only that its own offset "affects playback only"; the compounding is this
+      studio's to state, and this is the statement.
+
+    **Which insert governs a channel's notes, what a change of shift does to a
+    sounding note, and the live and recording cases** are each a decision this
+    project had to make for itself, and each is written down at the function
+    that makes it: `notesInsert` and `readMoved` below. Live MIDI is untouched
+    for the same reason a live input is, and that reason is this project's own
+    rather than anybody's specification: Apple's "cannot be shifted forward in
+    time" is said of a live audio stream under latency compensation, and
+    extending it to a live note is an argument by analogy. It is a good one, and
+    an audit was right that calling it the same authority overstated it. The
+    engine had to be careful about it either way: live notes arrive through
+    `liveMidi` rather than through the part, so the shape of the engine already
+    gave it.
 */
 namespace TrackOffset
 {
@@ -436,5 +520,210 @@ namespace TrackOffset
     inline bool spanHoldsBeat (double beat, double clipStart, double clipEnd) noexcept
     {
         return beat >= clipStart && beat < clipEnd;
+    }
+
+    //==========================================================================
+    /** WHICH INSERT'S OFFSET GOVERNS THE NOTES OF ONE CHANNEL.
+
+        An instrument channel is generated rather than read, so the only way to
+        move it is to read its part at a shifted position, which is what
+        `AudioEngine::scheduleMidi` now does. That raises a question the audio
+        half never had to answer: the notes are scheduled per channel and this
+        control is per insert, so a channel whose output buses are split across
+        several strips has several offsets and one note stream.
+
+        **No host documents the case, and in Logic it cannot even be asked.** A
+        multi output instrument there sends its extra buses to aux channel
+        strips, and an aux has no Delay parameter at all and is compensated by
+        delaying everything else rather than by moving anything. In REAPER the
+        offset is a property of a track, so one instrument has one of them.
+        Nothing in Avid's or Steinberg's documentation of their own offsets
+        mentions multiple outputs. So this is a choice, and it is declared here
+        rather than left to be inferred from the engine.
+
+        **The rule is the insert the channel's first output bus is heard on**,
+        resolved exactly the way `AudioEngine::mixChannelOutput` resolves where
+        that bus goes, which is the channel's own insert unless a split bus
+        names another. One note stream cannot be read at two positions at once:
+        that would be two instruments, and the second one would cost a second
+        plugin instance that nobody asked for.
+
+        Two consequences, both surprising enough to be worth saying out loud
+        rather than leaving somebody to find:
+
+        - Offsetting the strip that a split drum machine's first bus lands on
+          moves the whole kit, because every bus of it comes from one note
+          stream. It is the honest answer rather than a compromise: there is no
+          arrangement of delay lines that can move one bus early.
+        - Offsetting one of that instrument's other strips moves none of that
+          instrument. It still moves any playlist audio on that strip, so the
+          control is not dead there, and it is the same control doing the same
+          thing to the only material on that strip it can reach.
+
+        **Why the first bus rather than any other rule.** A rule has to survive
+        somebody turning splitting on and off, which is a menu item two clicks
+        away from the offset. `setChannelSplitsBuses` does not touch
+        `busInsert`, and an untouched `busInsert` is zero, which
+        `mixChannelOutput` reads as "this bus goes to the channel's own insert".
+        So resolving the first bus the way the mixer resolves it means that
+        splitting a channel with the default routing cannot change its timing.
+        Taking the largest offset of the buses, or the smallest, or refusing to
+        shift a split channel at all, each changes the timing of a channel that
+        was working the moment somebody splits it, with nothing on screen to say
+        why.
+
+        `numInserts` is passed rather than taken from the engine's constant
+        because this header carries no JUCE and no project dimensions, which is
+        what lets `TrackOffsetTest` sweep rack sizes the studio does not ship.
+
+        A rack of nothing answers zero, and that is a defined answer rather than
+        a usable one: there is no index into an empty rack, so what this buys is
+        that the caller gets the same number every time instead of arithmetic on
+        a negative size. An audit corrected the sentence that used to be here,
+        which argued the opposite way round and called zero the master, as
+        though an empty rack had one. Nothing reaches it: `kNumInserts` is
+        seventeen. */
+    inline int notesInsert (bool splitsBuses, int outputBuses, int channelInsert,
+                            int firstBusInsert, int numInserts) noexcept
+    {
+        if (numInserts <= 0)
+            return 0;
+
+        const int own = std::max (0, std::min (numInserts - 1, channelInsert));
+
+        // The same two conditions `mixChannelOutput` takes the split path on.
+        // A channel with one output bus is not split however the flag is set,
+        // because there is nothing to split it into.
+        if (! splitsBuses || outputBuses <= 1)
+            return own;
+
+        // And the same reading of a bus's destination: zero means the
+        // channel's own insert rather than the master, which is what keeps
+        // splitting with the default routing from moving anything.
+        //
+        // CLAMPED DOWNWARD ONLY, which is where the mixer's own
+        // `jlimit (1, kNumInserts - 1, routed)` has a lower bound and this does
+        // not. The branch has already established that the destination is at
+        // least one, so there is nothing for a lower clamp to do, and writing
+        // one anyway is how the first version of this returned insert 1 of a
+        // rack holding only insert 0: it clamped up to one and then had nothing
+        // left to clamp down. `TrackOffsetTest` sweeps rack sizes this studio
+        // does not ship and found it on the first run.
+        //
+        // Said this way round after an audit, which mutated the lower clamp out
+        // of the version that replaced it and watched the suite pass. It was a
+        // no-op, in every configuration, and the paragraph here was crediting it
+        // with the fix. The fix is the absence of it.
+        if (firstBusInsert > 0)
+            return std::min (numInserts - 1, firstBusInsert);
+
+        return own;
+    }
+
+    //==========================================================================
+    /** WHICH SAMPLE OF THE BLOCK AN EVENT AT A GIVEN BEAT LANDS ON.
+
+        The note read works in spans: a block, or a segment of one where the
+        loop wraps inside it, covers a half open span of beats, and shifting the
+        read moves that span through the part. `beatRead` moves the span and
+        `spanHoldsBeat` says which events fall in it; this says where in the
+        block each one goes.
+
+        It is a function rather than a lambda in the render loop, which is what
+        it was before the shift existed, because the shift makes it a pair with
+        the span and a pair that can disagree. `readStart` has to be the start
+        of the **shifted** span: left as the block's own first beat while the
+        span moved, every event would be placed at a sample offset equal to the
+        shift and the part would be heard at the right time only by accident,
+        at a shift of nothing. That is a fault with no sound of its own, which
+        is the kind this file exists for: the notes are all there, the spacing
+        inside a block is right, and the part sits a block's length away from
+        where it should be, drifting in and out as the shift changes.
+
+        **Clamped into the segment rather than trusted.** The caller has already
+        asked `spanHoldsBeat`, so an event is inside the span by the time it
+        gets here, but the span's own end is one sample past its last sample and
+        rounding at the top of it would write past the end of the buffer. The
+        clamp is what the engine's lambda already did, kept rather than removed,
+        because the thing it guards against is a MIDI buffer index.
+
+        **A tempo of nothing places everything at the first sample.** A rate or
+        a tempo of zero or less, or a NaN, makes `beatsPerSample` useless, and
+        dividing by it gives an infinity or a NaN that casts to an int as
+        undefined behaviour. `TrackOffset::clampMs` carries the measurement of
+        where that goes on the audio thread: the sanitized build halts on it.
+        The first sample is the honest answer, because a block in which no time
+        passes has only one place to put anything. */
+    inline int sampleFor (double eventBeat, double readStart, double beatsPerSample,
+                          int firstSample, int lastSample) noexcept
+    {
+        if (lastSample < firstSample)
+            return firstSample;
+
+        if (! (beatsPerSample > 0.0))
+            return firstSample;
+
+        const double into = (eventBeat - readStart) / beatsPerSample;
+
+        // Refused rather than cast, for the reason above: the cast is what is
+        // undefined, and a NaN beat reaches here only from a hand edited
+        // project file, which is exactly where the width attribute's own
+        // guard came from.
+        if (! (into >= 0.0))
+            return firstSample;
+
+        const double limited = std::min (into, (double) (lastSample - firstSample));
+
+        return firstSample + (int) limited;
+    }
+
+    //==========================================================================
+    /** WHETHER A CHANGE OF SHIFT HAS TO RELEASE WHAT IS SOUNDING.
+
+        The header says above that a change to the offset is a splice and that
+        nothing can ramp it. For audio a splice is a click. For a part it is
+        worse, and no manufacturer documents the case: Apple, Avid, Steinberg
+        and Cockos are all silent on what happens to a note that is already
+        sounding when a track's delay moves.
+
+        Move the read and the stretch of the part the read has just left is
+        never visited again, so the note off that would have ended a sounding
+        note is in it. The note hangs: not a click, not a wrong number, a drone
+        that lasts until the next stop, and `AudioEngine::stopTrackedNotes` is
+        the only thing that would end it.
+
+        So a shift that moves releases the notes the part no longer holds at the
+        new read position, through `AudioEngine::releaseStaleClipNotes`, which
+        is the mechanism an edit to a clip already uses for the same reason. The
+        cost is that moving the control during playback can retrigger a note
+        rather than only moving the ones that start afterwards, and that is the
+        right side to err on: a retrigger is audible and finishes, and a hung
+        note is audible and does not.
+
+        **A note the part still holds at the new position is deliberately left
+        alone.** A small change inside a long note moves the read within that
+        note, which keeps holding it, so the note plays on and takes its note
+        off from the part whenever the read reaches it. Releasing it as well
+        would make every nudge of the control a retrigger of whatever was
+        sounding, which is a worse studio for the one use this control has while
+        the transport is rolling, which is nudging a part until it sits right.
+
+        **What is not fixed by any of this**, and is written down rather than
+        implied: a shift that moves the read backwards over a note that is
+        already sounding visits that note's on a second time, so the part
+        delivers a second note on for a note the receiver already has down. Most
+        instruments retrigger, which is the same audible cost as the release
+        above, and both ends still arrive. Suppressing it would mean refusing a
+        note on for any pitch already sounding on that channel, which the
+        arrangement is allowed to ask for honestly with two overlapping notes of
+        one pitch, so the cure is worse.
+
+        It is a comparison and not arithmetic, and it is here for the reason the
+        span tests next door are here: it is a decision, it cannot announce a
+        mistake, and the thing it decides is reached from one line in a six
+        thousand line file. */
+    inline bool readMoved (int previousShiftSamples, int shiftSamples) noexcept
+    {
+        return previousShiftSamples != shiftSamples;
     }
 }

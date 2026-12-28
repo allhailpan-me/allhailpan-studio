@@ -134,6 +134,123 @@ MUTATIONS = [
      '        return std::max (-limitMs, std::min (limitMs, ms));',
      '        return std::max (0.0, std::min (limitMs, ms));'),
 
+
+    # ---- the instrument half: which insert governs a channel's notes -------
+    # No manufacturer documents this case, so a mutation here cannot be caught
+    # by disagreeing with a reference. What catches them is the properties the
+    # choice was made for, which is the whole reason TrackOffsetTest asserts
+    # those rather than a second copy of the rule.
+    ("a split channel's notes follow the channel's own insert",
+     'the first bus naming a destination is ignored, so a split instrument never moves',
+     'TrackOffset.h',
+     '        if (firstBusInsert > 0)\n            return std::min (numInserts - 1, firstBusInsert);',
+     '        if (false)\n            return std::min (numInserts - 1, firstBusInsert);'),
+
+    ('a bus at its default destination is read as the master',
+     'splitting a channel without routing it silently moves the channel to insert 0 time',
+     'TrackOffset.h',
+     '        if (firstBusInsert > 0)',
+     '        if (firstBusInsert >= 0)'),
+
+    ('an unsplit channel is governed by its first bus',
+     'a routing that is not in circuit decides the timing of one that is',
+     'TrackOffset.h',
+     '        if (! splitsBuses || outputBuses <= 1)\n            return own;',
+     '        if (false)\n            return own;'),
+
+    ('one output bus counts as a split',
+     'a channel with nothing to split is read through a bus destination it never uses',
+     'TrackOffset.h',
+     '        if (! splitsBuses || outputBuses <= 1)',
+     '        if (! splitsBuses)'),
+
+    ('the clamp is away from the master as well as into the rack',
+     'a rack smaller than the studio ships returns an insert it does not have, which is what '
+     'the mixer\'s own jlimit would do if it were handed one',
+     'TrackOffset.h',
+     '            return std::min (numInserts - 1, firstBusInsert);',
+     '            return std::max (1, std::min (numInserts - 1, firstBusInsert));'),
+
+    ('an empty rack resolves to an index',
+     'the governing insert is read out of a rack with nothing in it',
+     'TrackOffset.h',
+     '        if (numInserts <= 0)\n            return 0;',
+     '        if (false)\n            return 0;'),
+
+    # ---- the instrument half: where an event lands in the block ------------
+    ('an event is placed against the block rather than the shifted span',
+     'the whole part sits a block away from where it should be, right only at no offset',
+     'TrackOffset.h',
+     '        const double into = (eventBeat - readStart) / beatsPerSample;',
+     '        const double into = eventBeat / beatsPerSample;'),
+
+    ('the placement is rounded rather than truncated',
+     'every event moves by up to half a sample, including in a project with no offset',
+     'TrackOffset.h',
+     '        return firstSample + (int) limited;',
+     '        return firstSample + (int) (limited + 0.5);'),
+
+    ('the placement is one sample late',
+     'every note in every part is a sample late, which no listener can hear and no check '
+     'that compares a part against itself can see',
+     'TrackOffset.h',
+     '        return firstSample + (int) limited;',
+     '        return firstSample + (int) limited + 1;'),
+
+    ('the segment start is not added back',
+     'a part is placed as though every segment began at the top of the block, so a loop '
+     'wrap inside a block puts the second half of it on top of the first',
+     'TrackOffset.h',
+     '        return firstSample + (int) limited;',
+     '        return (int) limited;'),
+
+    ('the top of the segment is one past its last sample',
+     'an event at the very end of a block is written one sample past the end of the buffer',
+     'TrackOffset.h',
+     '        const double limited = std::min (into, (double) (lastSample - firstSample));',
+     '        const double limited = std::min (into, (double) (lastSample - firstSample + 1));'),
+
+    ('the placement is not bounded above at all',
+     'an event beyond the segment indexes past the end of the MIDI buffer',
+     'TrackOffset.h',
+     '        const double limited = std::min (into, (double) (lastSample - firstSample));',
+     '        const double limited = into;'),
+
+    ('a figure that is not a figure is cast',
+     'a NaN beat from a hand edited project file is cast to an int, which is undefined, and '
+     'TrackOffsetProbe.cpp carries where that goes on the audio thread',
+     'TrackOffset.h',
+     '        if (! (into >= 0.0))\n            return firstSample;',
+     '        if (false)\n            return firstSample;'),
+
+    ('a block in which no time passes divides by it',
+     'a device that has not opened yet, or a tempo of nothing, divides by zero and casts '
+     'the infinity that comes out',
+     'TrackOffset.h',
+     '        if (! (beatsPerSample > 0.0))\n            return firstSample;',
+     '        if (false)\n            return firstSample;'),
+
+    ('a segment whose end is before its start is trusted',
+     'the clamp runs against a negative width and places the event before the segment',
+     'TrackOffset.h',
+     '        if (lastSample < firstSample)\n            return firstSample;',
+     '        if (false)\n            return firstSample;'),
+
+    # ---- the instrument half: the splice -----------------------------------
+    ('a moved read releases nothing',
+     'THE ONE NO MANUFACTURER DOCUMENTS. Nothing revisits the stretch of the part the read '
+     'has just left, so a note off waiting in it never arrives and the note rings until the '
+     'transport is next stopped',
+     'TrackOffset.h',
+     '        return previousShiftSamples != shiftSamples;',
+     '        return false;'),
+
+    ('a read is held to have moved whenever it is asked',
+     'the release scan runs on every block of every project, whether or not anything moved',
+     'TrackOffset.h',
+     '        return previousShiftSamples != shiftSamples;',
+     '        return true;'),
+
     ('the travel is not applied at all',
      'a figure from a file reaches the audio thread whatever it says',
      'TrackOffset.h',
@@ -275,6 +392,27 @@ MUTATIONS = [
 ]
 
 EXPECTED_SURVIVORS = {
+    'a read is held to have moved whenever it is asked':
+        'PREDICTED, THEN REPORTED CAUGHT, THEN MEASURED PROPERLY, and the middle step is the '
+        'part worth keeping. Saying the read has moved makes AudioEngine::scheduleMidi call '
+        'releaseStaleClipNotes on every block, and that function releases only what the part '
+        'no longer holds at the read position, so on a block where nothing moved every '
+        'sounding note is still held and nothing is released: the output is identical. The '
+        'first run of this harness after the mutation was added reported CAUGHT, and it was '
+        'not caught. TrackOffsetTest "did not finish": the extra scan is per block inside a '
+        'model that was stepping through four seconds of lead and eight of tail at a sixteen '
+        'sample block, so the mutation made the TEST slow enough to pass the 240 second '
+        'timeout. A verdict of CAUGHT that is really a timeout is a harness lying in the '
+        'direction that feels safe, which is the worse direction. The timelines in that '
+        'section are a second of lead and a second and a half of tail now, for that reason '
+        'as much as for the suite, and the mutation survives as predicted. '
+        'And the price it buys is smaller than the first version of this paragraph claimed: '
+        'the arrangement scan is behind HoldPedal::needsNoteOff, a single byte test, so the '
+        'cost is sixteen by a hundred and twenty eight byte tests per block plus a scan '
+        'proportional to the notes actually sounding, not to 2048 of them. An audit measured '
+        'that too. It is still a cost on the audio thread under the graph lock, nothing in '
+        'Tests/ can see a cost, and the check that would catch it is a profile',
+
     'the shared spelling of zero does nothing':
         'the replacement is the same two lines with a null statement after them, so it is '
         'a deliberate no-op kept as a control on the harness: a run that reports it caught '

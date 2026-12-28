@@ -1888,6 +1888,41 @@ private:
     // already fallen quiet and the graph lock held. An atomic here would claim
     // a race that cannot happen and would hide that this is a latch.
     std::array<int, kNumInserts> renderOffsetSamples {};
+
+    /** EVERY CHANNEL'S NOTE READ SHIFT, LATCHED ONCE PER BLOCK, in samples and
+        in beats, because the two are wanted in different places and converting
+        twice is two copies of one decision.
+
+        An instrument channel is generated rather than read, so the only way the
+        time offset can reach it is for `scheduleMidi` to read its part at a
+        shifted position. Which insert's offset governs which channel is
+        `TrackOffset::notesInsert`, and it is resolved here once per block
+        rather than once per clip because several clips land on one channel and
+        the conversion from milliseconds to samples involves a rounding.
+
+        Latched rather than read where it is used, and that is not only tidiness:
+        `releaseStaleClipNotes` and `applyAutomation` both have to ask the same
+        question about the same block, and a second read of the atomic between
+        them is the two opinions about one control inside one block that every
+        latch in `processInsert` is written to refuse. Here it would be worse
+        than a gain glitch: the release decides whether a note hangs, so the two
+        reads disagreeing is a drone.
+
+        Plain arrays rather than atomics, like `renderOffsetSamples` beside
+        them. They are written and read on whichever thread is inside
+        `scheduleMidi`, which is the audio thread under the graph lock during
+        playback and the render thread under the same lock during a bounce,
+        with the device callback returning early while that runs. An atomic
+        here would claim a race that cannot happen.
+
+        The previous block's figure is what these hold when `scheduleMidi` next
+        runs, which is how `TrackOffset::readMoved` can tell that the read has
+        been spliced and that whatever the part no longer holds has to be let
+        go of. Value initialised, which is no shift at all, so the first block
+        of a project that has an offset reports a move and releases nothing,
+        because nothing is sounding yet. */
+    std::array<int, (size_t) kNumChannels>    noteShiftSamples {};
+    std::array<double, (size_t) kNumChannels> noteShiftBeats {};
     std::atomic<int> totalLatency { 0 };
 
     // Reused by updateLatency rather than built each time. That function runs

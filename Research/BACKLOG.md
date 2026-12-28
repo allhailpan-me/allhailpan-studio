@@ -1387,6 +1387,274 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2026-12-28: the instrument half of the time offset, and a splice that can hang a note
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **The instrument half of the per insert time offset** | **Chosen.** It is not a new feature so much as the unfinished half of last night but one, and `Source/TrackOffset.h` names it in its own words: "A strip carrying a VST instrument therefore shows a control that does nothing to it." A control that is drawn, accepts a figure, saves it to the project and moves nothing is the exact shape of fault this project keeps writing entries about. The 12-27 entry parked it in the 12-26 entry's "still to do" for the next night to find, which is tonight. Every file it needs is clear of the nine open hardening pull requests, and the one mechanism it needs, a shifted read of the arrangement, is already the mechanism the audio half uses. |
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the fifth night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. |
+| More than two sends per insert | **Rejected on the file hold for the sixth night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Routing a strip's output to another insert, which is what a real bus is | **Rejected on the file hold.** Needs `LatencyGraph.h`, held by #72. |
+| Clip gain, a tempo map, timeline markers, per step probability, automation write modes | **Rejected on the file hold, unchanged since 12-20.** Each needs `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`. Clip gain is still the one worth naming: for somebody who records vocals it is the most used edit in mixing. |
+| Exporting a time range, and extending a render's end by the forward window | **Rejected on the file hold, and the second one is this feature's own leftover.** The dialog is in `MainComponent.cpp`, held by #77. |
+| Checked in the code before being believed | `grep -n "timeOffset\|TrackOffset" Source/AudioEngine.cpp` reaches `renderAudioClips` and `renderOffline` and nothing else. `scheduleMidi`, the one function that turns arrangement notes into events, does not mention it. The gap is real and is where the header says it is. |
+
+### What is being built
+
+The offset on a mixer strip applied to the notes of the instrument channels
+heard on that strip, by reading the part at a shifted position, which is the
+same mechanism `renderAudioClips` already uses for playlist audio and is what
+Apple documents for software instrument tracks. Plus the thing no manufacturer
+documents and this studio has to decide: what happens to a note that is already
+sounding when the offset moves.
+
+### Where the behaviour came from
+
+Researched before anything was written, from the manufacturers' own manuals,
+with the full report in tonight's pull request. `TrackOffset.h` already carries
+the research behind the audio half and none of it was redone. The new ground:
+
+- **A shifted read of the part is the established mechanism, and Apple is the
+  one who says so.** Logic Pro User Guide for Mac, "Work with plug-in
+  latencies": "Logic Pro automatically shifts the regions on the individual
+  tracks in real time", for the mode to choose "If only audio or software
+  instrument channel strips contain latency-causing plug-ins". Against the other
+  mode, for auxes and outputs, which have no regions to move: "Logic Pro delays
+  the audio streams of each channel strip individually to keep them all
+  synchronized." The Logic Pro 9.1.6 manual puts it plainer: "Logic Pro
+  automatically shifts these tracks forward in time" against "Logic Pro delays
+  all other audio streams by an appropriate amount." So the manufacturer groups
+  software instrument tracks with audio tracks as the ones whose material is
+  moved, and names delaying everything else as the fallback where there is
+  nothing to move. That is the choice `TrackOffset.h` already framed as "shift
+  the MIDI read" against "pad every other path, which is the Pro Tools model",
+  and Apple documents the first.
+
+- **The control exists on instrument and MIDI tracks in three of the four hosts
+  that have it at all.** Logic lists Delay under software instrument track
+  parameters and not under audio track parameters, and says it is "applied to
+  regions on the track". Cubase Pro 13 and Cubase Pro 15 carry the same one
+  sentence on the MIDI track and the instrument track that they carry on the
+  audio track, "Allows you to adjust the playback timing of the track", with no
+  unit, no sign and no range, exactly as `TrackOffset.h` already records.
+  REAPER's User Guide 7.26 gives a VST instrument as the reason the feature
+  exists: "Playback time offset: This can be used to enable REAPER to compensate
+  for any latency that might be created (for example) by a third party VST
+  instrument."
+
+- **Negative is earlier, in Avid's own words, for the MIDI case.** Pro Tools
+  Reference Guide, chapter 22 "MIDI Editing", "Offsetting MIDI Tracks": "A
+  negative value causes the MIDI tracks to play back earlier than the audio
+  tracks." No source gives a different sign convention for the instrument case
+  than for the audio case, so the one this studio already uses, positive for
+  later, stands unchanged for both halves.
+
+- **Pro Tools has three overlapping timing offsets and they do not share a
+  unit, which is a trap worth writing down.** Delay Compensation with its User
+  Offset, in samples or milliseconds by preference, which is the one
+  `TrackOffset.h` was modelled on; the Global and per track MIDI Playback
+  Offsets in the MIDI Track Offsets window, in samples, signed; and MIDI
+  Real-Time Properties Delay, which is not signed at all but a magnitude with a
+  direction selector, "Select '+' from the Delay pop-up menu to delay MIDI data,
+  or select '-' to advance MIDI data", in ticks or milliseconds and "limited to
+  a maximum of value of 2000 ms or 999 ticks". So "Pro Tools' MIDI offset is in
+  samples" is true of one of the three and false of another, and citing it
+  without saying which would be the kind of sentence this file keeps correcting.
+
+- **A live stream cannot be shifted, and Apple says that too.** Logic Pro 9.1.6:
+  a live stream "cannot be shifted forward in time", and "Delaying a live
+  stream, in order to synchronize it with other delayed audio channels is not
+  possible". That is the published justification for the rule this studio
+  already has, that a live input is never shifted, and it now covers live MIDI
+  for the same reason and by the same author.
+
+- **Nobody documents what happens to a sounding note when the offset moves.**
+  Checked in Apple, Avid, Steinberg and Cockos. Named as a vacuum rather than
+  filled in, and it is the one that matters most here, because a shifted read of
+  note data can orphan a note off in a way a shifted read of audio cannot.
+
+- **Nobody documents a multi output instrument split across strips with
+  different offsets either.** In Logic the question cannot even be asked: a
+  multi output instrument's extra buses land on aux channel strips, and an aux
+  has no Delay parameter and is compensated by delaying everything else. In
+  REAPER the offset is a track property, so one instrument has one of them. So
+  this is this project's own choice, declared below and asserted in a test,
+  because nothing outside can tell a reader it is right.
+
+### The decisions that are this project's own, stated as decisions
+
+- **Only the user's offset shifts the note read, never the compensation.** The
+  audio half reads back by compensation plus offset, because playlist audio has
+  no delay line in front of it. An instrument channel has one, `ChannelSlot::align`,
+  and it is what the compensation graph already uses to hold that instrument
+  back. Folding the compensation into the note read as well would delay the
+  channel twice, which is why `TrackOffset::readShift` is deliberately not the
+  function this path calls.
+- **The offset that governs a channel's notes is the one on the insert its
+  first output bus is heard on**, resolved exactly the way `mixChannelOutput`
+  resolves it, which means the channel's own insert unless a split bus names
+  another. One note stream cannot be read at two positions at once: that would
+  be two instruments. The consequence is stated rather than hidden, because it
+  is surprising: offsetting the strip a split drum machine's kick lands on moves
+  the whole kit, and offsetting one of its other strips moves nothing of that
+  instrument, though it still moves any playlist audio on that strip. The rule
+  is picked so that splitting a channel's buses with the default routing cannot
+  silently change its timing, which the alternative rules all could.
+- **A change to a live note read is a splice, and a splice releases what is
+  sounding.** The existing paragraph says a change is a splice and nothing can
+  ramp it, which for audio is a click. For notes it is worse: move the read and
+  the note off that would have ended a sounding note is in a stretch of the part
+  nothing will visit again, so the note hangs until the next stop. The notes
+  sounding on an affected channel are therefore released when its shift moves,
+  through the mechanism an edit already uses, so the cost of moving the control
+  during playback is a retrigger rather than a drone.
+- **A recorded take is not un-shifted.** Recording is unaffected and playback of
+  what was recorded carries the offset, which is both what the audio half
+  already does and what Avid says of its own: "The offset affects playback only".
+  **And it compounds**, which this bullet did not say until an audit asked: an
+  instrument's output printed from an offset strip is written down at the
+  transport's own position and then played back shifted again, so a print
+  dropped on a track routed back to the same strip is moved twice.
+- **A LANE INSIDE A CLIP MOVES WITH THE CLIP'S NOTES AND A CURVE DRAWN AGAINST
+  THE TIMELINE DOES NOT.** This entry did not record this decision at all until
+  an audit named the omission, and the omission is the 12-27 failure one step
+  earlier: that night's entry recorded the opposite automation decision from the
+  one the code implemented, and the finding called it the worst of the five
+  because a record that disagrees with the code sends the next person to fix the
+  code. A record that is silent leaves one comment in a six thousand line file as
+  the only statement of a decision, and nothing in `Tests/` reaches it.
+
+  The decision: `applyAutomation` reads a lane held inside a MIDI clip at the
+  same shifted position `scheduleMidi` reads that clip's notes at, latched by
+  the same line, because a part moved ten milliseconds late with its bend left
+  where it was is a bend that drifts against its own note and sounds like an
+  instrument out of tune rather than like a timing control. The standalone
+  curves in `snapshot.automation` are not shifted. The line between them is
+  Apple's, whose Delay is "applied to regions on the track", so what is inside a
+  region moves with it and what is drawn against the timeline stays where it was
+  drawn.
+
+  Two consequences of that line, both found by the audit and neither obvious:
+  a standalone curve may target a channel parameter, so the unshifted set is not
+  only mixer curves but everything drawn against the arrangement; and the
+  standalone curves are applied after the in-clip lanes and deliberately win
+  where both aim at one parameter, so a standalone curve on a parameter a clip
+  lane also drives is heard unshifted and the lane's shifted reading is
+  overwritten. Both follow from the rule rather than breaking it.
+
+### What the audit found
+
+The arithmetic and the signal flow survived it, and the four claims with the
+largest blast radius were each checked against the engine rather than against the
+comments that assert them. That the note read takes only the user's offset and
+never the compensation was verified out of `LatencyGraph.h` itself: an instrument
+arrives `inLat[main]` late through its own latency plus `align`, playlist audio
+on the same insert arrives `inLat[i]` late through `clipDelay`, the two already
+match, and folding the compensation into the note read would have doubled it.
+`notesInsert` was brute forced against a transcription of `mixChannelOutput`'s
+own bus resolution over every input in range, with no disagreement. A bounce
+carries exactly what was heard, including that the panic bracketing a render
+makes the splice release across each transition a no-op. And no offset is bit
+identical to no feature, including that the new cheap span test is strictly more
+permissive than the comparison it replaced and so cannot refuse a clip the per
+event test would have read.
+
+What it found was nine things, seven of them in prose, which is the category this
+project keeps being bitten by. All nine are fixed:
+
+1. **The slider's tooltip contradicted itself inside one paragraph.** It opened
+   with "It moves this strip and nothing else", which was true before this change
+   and which the same tooltip then denied four lines later by saying a split
+   instrument's other strips move with it. It also gave the wrong reason, that a
+   part "cannot be played at two speeds", where a shift is a position and not a
+   speed. Rewritten, and it now says what a figure on one of a split
+   instrument's other strips does, which is move that strip's audio clips and
+   none of the instrument.
+2. **A comment claimed to have closed a race it has not closed.** Collapsing the
+   two tempo reads in `scheduleMidi` into one is a real improvement and is not
+   the whole of it: the block's beat grid is built from a third read in the
+   device callback and `renderAudioClips` takes a fourth, so a tempo change at
+   the wrong microsecond still spaces one block's beats at one tempo while the
+   shift was converted at another. Both older reads pre-date this change. The
+   comment now says "one fewer read" and points here; the open question below
+   carries the fix.
+3. **This entry recorded no automation decision**, above.
+4. **`notesInsert` could not see whether the first bus is heard at all.**
+   `mixChannelOutput` and `LatencyGraph::compute` both skip a bus with no
+   channels in it, and this did not, so a plugin whose first bus is declared and
+   disabled was read at the offset of a bus that goes nowhere while every strip
+   it is actually heard on showed a figure that moved nothing. The engine now
+   passes the first bus that is heard, and the rule is handed what it says it is
+   about.
+5. **A guard was presented as load bearing and was a proven no-op.** The second
+   clamp in `notesInsert` was mutated out and the suite passed: inside that
+   branch the destination is already at least one, so clamping up to one does
+   nothing. The paragraph above it credited that clamp with the rack-of-one fix,
+   and the fix is the absence of it. Simplified to one clamp, with the
+   measurement written down.
+6. **Two attributions were choices wearing a source.** Apple's "cannot be shifted
+   forward in time" is said of a live audio stream under latency compensation, so
+   extending it to a live note is an argument by analogy and not the same
+   authority. And the headline quotation about shifting regions is from Logic's
+   automatic plug-in latency compensation rather than from its Delay parameter,
+   which is the control this is: the quotation that carries the claim is the
+   second one, that Delay is "applied to regions on the track". Both corrected in
+   the header and above.
+7. **The release sweep's own gate was built from the function under test.**
+   Whether a trial had spliced at all was read from `readMoved`, so mutating
+   `readMoved` to false made the section skip every trial and pass, and the
+   check that would have caught it printed nothing. The gate is read off the
+   offset schedule now, and the mutation is caught by the assertion whose message
+   describes it: "a note was left sounding after the offset moved".
+8. **A guard was passing for the wrong reason.** The negative tempo case was
+   satisfied by the sign of `eventBeat - readStart` rather than by the tempo
+   guard it names, which an audit established by weakening the guard and watching
+   the file pass. There is now a case with the event before the span start, where
+   the quotient comes out positive and only the tempo guard refuses it.
+9. **A harness verdict of CAUGHT was really a timeout**, which is the worse
+   direction for a harness to lie in. Mutating `readMoved` to always true adds a
+   per block scan to a model that was stepping through twelve seconds of timeline
+   at a sixteen sample block, and the test ran past the harness's 240 second
+   limit. With the timelines cut to what the travel actually needs the mutation
+   survives, as predicted, and the harness records why.
+
+### Mutation testing
+
+Fifty mutations of `Source/TrackOffset.h` and the text layer under it, compiled
+with the sanitizers and exactly the flags `Tests/run.sh` uses. Seventeen of them
+are new tonight and cover the three new functions. Forty seven caught, three
+expected survivors, each recorded in
+`Research/track-offset-mutations.py` with the reason, which the harness checks
+against its own verdicts so that a survivor becoming catchable is reported as
+loudly as a catch becoming a survivor. The auditor ran eighteen more of its own
+and reached the same place.
+
+### Still to do
+
+- **One tempo reading per block, passed down rather than loaded again.** Finding
+  2 above. `audioDeviceIOCallbackWithContext` reads `bpm` to build the beat grid,
+  `scheduleMidi` reads it again to convert the shift and place the events, and
+  `renderAudioClips` reads it a third time to convert its own. Any two of those
+  disagreeing is one block read at the wrong distance, and between the last two
+  it is the playlist audio and the instrument on one offset insert disagreeing
+  with each other, which is the one thing `TrackOffset.h` exists to prevent. The
+  cure is one figure computed where the grid is built and handed to both. Not
+  done tonight because two of the three reads pre-date this change and the cure
+  touches the shipped audio path on a night when CI is the only compiler.
+- Extending a render's end by the forward window, which is this feature's
+  leftover in the export rather than in the mixer, and now matters for a
+  generated part in a second way: an instrument is stateful, so a note whose
+  release falls past the end of the render has a tail that an audio clip does
+  not.
+- REAPER User Guide section 10.9, "Playback Time Offset with Routing", page
+  193, which is an honest unknown rather than an absence: every Cockos host is
+  refused from this sandbox and the fetch tool's text extraction stops short of
+  that page in all three editions tried.
+
 ## 2026-12-27: duplicating an effect, and whether its automation is a fork or a relocation
 
 ### Status: decided, research done, building

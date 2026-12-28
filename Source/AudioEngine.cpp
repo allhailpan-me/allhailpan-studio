@@ -3610,6 +3610,15 @@ void AudioEngine::releaseStaleClipNotes (double beat)
         auto* row = clipNotes.data() + (size_t) slot * 128;
         const bool pedalDown = pedalChannel (slot, 1).pedalDown();
 
+        // EACH CHANNEL IS ASKED AT ITS OWN READ POSITION, not at the block's.
+        // A shifted channel is hearing a different part of the arrangement
+        // from the one the transport is on, so asking what the part holds at
+        // the transport's beat would release every note of a late channel the
+        // moment anything called this, and hold on to notes a channel being
+        // read early has already finished with. The shift is latched once per
+        // block by scheduleMidi, which is the only caller's caller.
+        const double readBeat = TrackOffset::beatRead (beat, noteShiftBeats[(size_t) slot]);
+
         for (int note = 0; note < 128; ++note)
         {
             // `false`, because an edit to a clip somewhere in the arrangement
@@ -3622,10 +3631,11 @@ void AudioEngine::releaseStaleClipNotes (double beat)
             bool stillHeld = false;
             for (const auto& clip : snapshot.midi)
             {
-                if (clip.channel != slot || beat < clip.start || beat >= clip.end)
+                if (clip.channel != slot
+                    || ! TrackOffset::spanHoldsBeat (readBeat, clip.start, clip.end))
                     continue;
                 for (const auto& n : clip.notes)
-                    if (n.note == note && n.on <= beat && n.off > beat)
+                    if (n.note == note && n.on <= readBeat && n.off > readBeat)
                     {
                         stillHeld = true;
                         break;
@@ -3771,9 +3781,85 @@ void AudioEngine::scheduleMidi (int numSamples, TransportSilence::Event transpor
             }
     }
 
+    // EVERY CHANNEL'S NOTE READ SHIFT, LATCHED ONCE PER BLOCK.
+    //
+    // This is where the time offset reaches an instrument. A channel is
+    // generated rather than read, so the control cannot delay it the way a
+    // clip is delayed, by reading further back; what it does instead is read
+    // the part itself at a shifted position, which is Apple's answer for a
+    // software instrument track and is written up in TrackOffset.h.
+    //
+    // ONLY THE USER'S OFFSET, NEVER THE COMPENSATION, which is the one place
+    // this path deliberately differs from renderAudioClips. Playlist audio has
+    // no delay line in front of it, so reading further back is the only delay
+    // it has and TrackOffset::readShift adds the two together. An instrument
+    // has ChannelSlot::align, which is what the compensation graph already uses
+    // to hold it back, so adding the compensation here as well would delay that
+    // channel twice and the drift would grow with whatever latency anything
+    // else in the mixer had.
+    //
+    // Latched during a render, read live otherwise, for the reason renderOffline
+    // latches the pan law: a control moved halfway through a bounce would splice
+    // the read in the middle of the file.
+    const bool renderingNow = offlineActive.load();
+    const double noteBeatsPerSample = sampleRate > 0.0 ? bpm.load() / 60.0 / sampleRate : 0.0;
+    bool anyNoteReadMoved = false;
+
+    for (int slot = 0; slot < kNumChannels; ++slot)
+    {
+        const auto& c = channelSlots[(size_t) slot];
+
+        // THE FIRST BUS THAT IS HEARD, which is not always bus 0, and an audit
+        // is the reason this is a loop rather than a subscript. mixChannelOutput
+        // skips a bus with no channels in it and so does LatencyGraph::compute,
+        // so a plugin whose first bus is declared and disabled is heard on its
+        // second and third while bus 0 goes nowhere. Reading busInsert[0] there
+        // gave the destination of a bus that is not in circuit, and the strips
+        // the instrument actually came out of each showed a figure that moved
+        // nothing. The rule is the insert the first bus is HEARD on, and the
+        // rule had to be handed what it says it is about.
+        int firstHeardBus = 0;
+
+        for (int b = 0; b < juce::jmin (c.outputBuses, (int) kMaxOutBuses); ++b)
+            if (c.busChannelCount[(size_t) b] > 0)
+            {
+                firstHeardBus = b;
+                break;
+            }
+
+        // Resolved the way mixChannelOutput resolves where that bus is heard,
+        // in TrackOffset.h rather than here, because it is a choice no
+        // manufacturer documents rather than a reading of the routing.
+        const int insertForNotes
+            = TrackOffset::notesInsert (c.splitBuses.load(), c.outputBuses,
+                                        c.insert.load(),
+                                        c.busInsert[(size_t) firstHeardBus].load(),
+                                        kNumInserts);
+
+        const int offsetSamples
+            = renderingNow ? renderOffsetSamples[(size_t) insertForNotes]
+                           : TrackOffset::samplesFor ((double) controls[(size_t) insertForNotes]
+                                                          .timeOffsetMs.load(),
+                                                      sampleRate);
+
+        if (TrackOffset::readMoved (noteShiftSamples[(size_t) slot], offsetSamples))
+            anyNoteReadMoved = true;
+
+        noteShiftSamples[(size_t) slot] = offsetSamples;
+        noteShiftBeats[(size_t) slot]   = TrackOffset::shiftBeats (offsetSamples, noteBeatsPerSample);
+    }
+
     // An edit can delete or shorten a clip whose note is sounding: release
     // anything the new arrangement no longer holds down.
-    if (editedWhilePlaying && numSamples > 0)
+    //
+    // A MOVED READ IS THE SAME SITUATION ARRIVING BY A DIFFERENT ROUTE, and it
+    // is the half of the instrument offset that no manufacturer documents.
+    // Nothing visits the stretch of the part the read has just left, so a note
+    // off waiting in it is never delivered and the note hangs until the next
+    // stop. Releasing what the part no longer holds at the new position is the
+    // same question releaseStaleClipNotes already answers, asked at each
+    // channel's own read beat, which is why the latch above comes first.
+    if ((editedWhilePlaying || (anyNoteReadMoved && isRunning)) && numSamples > 0)
         releaseStaleClipNotes (blockBeats[0]);
 
     // Live playing follows the selected channel. If it changes while a note is
@@ -3811,7 +3897,26 @@ void AudioEngine::scheduleMidi (int numSamples, TransportSilence::Event transpor
     if (! isRunning || snapshot.midi.empty())
         return;
 
-    const double beatsPerSample = bpm.load() / 60.0 / sampleRate;
+    // THE SAME READING OF THE TEMPO THE SHIFT WAS CONVERTED WITH, which is one
+    // fewer read of that atomic in this block and is NOT the whole of the
+    // problem. The claim first written here was that the fault every latch in
+    // processInsert refuses was refused, and an audit measured that it is not:
+    // the block's own beat grid is built from a third read, in the device
+    // callback, and renderAudioClips takes a fourth. A setBpm landing between
+    // the callback's read and this one gives one block whose beats are spaced
+    // at one tempo while the shift was converted at another, which is exactly
+    // "convert the shift at one tempo and place the events at another", and
+    // between this read and renderAudioClips' it puts the playlist audio and
+    // the instrument on one offset insert at different distances for a block.
+    //
+    // Left rather than fixed, deliberately and with the reason: the grid read
+    // and the clip read both pre-date this change, the cure is to pass one
+    // figure down from the callback into both, and doing that on the night the
+    // note read arrives would put a change to the shipped audio path in a
+    // feature that cannot be compiled here. Research/BACKLOG.md carries it as
+    // an open question rather than this comment carrying a claim that is not
+    // true.
+    const double beatsPerSample = noteBeatsPerSample;
 
     // Split the block where the loop jumps back
     int segStart = 0;
@@ -3827,15 +3932,37 @@ void AudioEngine::scheduleMidi (int numSamples, TransportSilence::Event transpor
 
         for (const auto& clip : snapshot.midi)
         {
-            if (clip.end <= a || clip.start >= b)
-                continue;
             auto& slot = channelSlots[(size_t) clip.channel];
             if (slot.plugin == nullptr)
                 continue;
 
+            // THE PART IS READ AT A SHIFTED POSITION, which is the whole of the
+            // instrument half of the time offset. The segment's own span of
+            // beats is moved by this channel's shift and everything below asks
+            // about the moved span: which clips are worth looking at, which
+            // events fall inside it, and where in the block each one goes.
+            //
+            // All three have to move together or the fault has no sound of its
+            // own. Move the span and place the events against the block's own
+            // first beat and the part is heard a block away from where it
+            // should be, right only at a shift of nothing. Move the placement
+            // and not the span and the part is right except at its edges, where
+            // notes go missing. The three are one decision and they are in
+            // TrackOffset.h for that reason.
+            const double noteShift = noteShiftBeats[(size_t) clip.channel];
+            const double aRead = TrackOffset::beatRead (a, noteShift);
+            const double bRead = TrackOffset::beatRead (b, noteShift);
+
+            // The same pair of span tests the audio read uses, with the same
+            // contract between them: this one may never refuse a clip the per
+            // event test below would have read, and both refuse a NaN rather
+            // than accepting it by failing to refuse it.
+            if (! TrackOffset::spanCouldBeRead (clip.start, clip.end, aRead, bRead))
+                continue;
+
             auto sampleFor = [&] (double beat)
             {
-                return juce::jlimit (s0, s1 - 1, s0 + (int) ((beat - a) / beatsPerSample));
+                return TrackOffset::sampleFor (beat, aRead, beatsPerSample, s0, s1 - 1);
             };
             auto* active = clipNotes.data() + (size_t) clip.channel * 128;
 
@@ -3846,12 +3973,12 @@ void AudioEngine::scheduleMidi (int numSamples, TransportSilence::Event transpor
 
             for (const auto& note : clip.notes)
             {
-                if (note.on >= a && note.on < b)
+                if (TrackOffset::spanHoldsBeat (note.on, aRead, bRead))
                 {
                     slot.midi.addEvent (juce::MidiMessage::noteOn (1, note.note, note.velocity), sampleFor (note.on));
                     HoldPedal::noteOn (active, note.note);
                 }
-                if (note.off >= a && note.off < b)
+                if (TrackOffset::spanHoldsBeat (note.off, aRead, bRead))
                 {
                     slot.midi.addEvent (juce::MidiMessage::noteOff (1, note.note), sampleFor (note.off));
 
@@ -3874,7 +4001,32 @@ void AudioEngine::applyAutomation (double beat)
 
     for (const auto& clip : snapshot.midi)
     {
-        if (beat < clip.start || beat >= clip.end || clip.lanes.empty())
+        // A LANE INSIDE A CLIP MOVES WITH THE CLIP'S NOTES, read at the same
+        // shifted position scheduleMidi reads them at and latched by the same
+        // line of it. A lane in here is a bend or a sweep drawn against the
+        // part, so a part moved ten milliseconds late with its bend left where
+        // it was is a bend that drifts against its own note, which sounds like
+        // the instrument being out of tune rather than like a timing control.
+        //
+        // The standalone curves at the bottom of this function deliberately do
+        // not move, and the line between them is Apple's: the Delay parameter
+        // is "applied to regions on the track", so what is inside a region
+        // moves with it and what is drawn against the timeline stays where it
+        // was drawn.
+        //
+        // TWO CONSEQUENCES AN AUDIT ASKED FOR BY NAME, because the first
+        // version of this said the unmoved ones were all mixer curves and they
+        // are not. A standalone curve can target a channel parameter, which is
+        // this same shifted instrument, so the rule is not "the mixer does not
+        // follow an offset" but "the arrangement does not". And those curves
+        // are applied after these and deliberately win where both aim at one
+        // parameter, so a standalone curve on a parameter a clip lane also
+        // drives is what is heard, unshifted, with the lane's shifted reading
+        // overwritten. That follows from the stated rule rather than breaking
+        // it, and somebody reading only the rule would not have expected it.
+        const double clipBeat = TrackOffset::beatRead (beat, noteShiftBeats[(size_t) clip.channel]);
+
+        if (! TrackOffset::spanHoldsBeat (clipBeat, clip.start, clip.end) || clip.lanes.empty())
             continue;
         if (recordingMidi && clip.channel == recordChannel)
             continue;   // don't fight the user while they record
@@ -3897,7 +4049,7 @@ void AudioEngine::applyAutomation (double beat)
                 continue;
             if (! params[lane.paramIndex]->isAutomatable())
                 continue;
-            const float v = juce::jlimit (0.0f, 1.0f, lane.lane.valueAt (beat));
+            const float v = juce::jlimit (0.0f, 1.0f, lane.lane.valueAt (clipBeat));
             auto& last = slot.lastAuto[(size_t) lane.paramIndex];
             if (std::abs (v - last) < 1.0e-4f)
                 continue;

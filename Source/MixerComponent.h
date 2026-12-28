@@ -304,14 +304,18 @@ public:
         // figure somebody cannot see. The text box takes focus when clicked.
         offset.setWantsKeyboardFocus (false);
         offset.setTooltip (
-            "How far this strip's arrangement audio is shifted in time, in milliseconds.\n"
+            "How far this strip's arrangement is shifted in time, in milliseconds.\n"
             "Positive is later, negative is earlier. Type a figure or drag, and double click "
             "for none. This is what lines a cabinet microphone up against a direct signal "
             "taken from the same guitar, and what sets a double a few milliseconds off the "
             "part it doubles.\n"
-            "It moves this strip and nothing else, it never delays what a player is "
-            "monitoring, and a bounce carries it. A strip playing a software instrument is "
-            "not shifted: that half is not built yet.");
+            "It never delays what a player is monitoring, and a bounce carries it.\n"
+            "A software instrument heard here is moved too, by playing its part early or "
+            "late, so moving this while the transport is rolling can retrigger a note that "
+            "was already sounding. One instrument has one part, so where its outputs are "
+            "split across several strips they all move together, following the strip its "
+            "first output is heard on: a figure on one of its other strips moves that "
+            "strip's audio clips and none of the instrument.");
 
         // WRITTEN WHEN THE GESTURE FINISHES, NOT ON EVERY PIXEL OF IT, which is
         // the one control in this rack that needs the distinction and the

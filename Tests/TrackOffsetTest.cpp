@@ -7,7 +7,37 @@
 // search window being wide enough in a direction this studio has never looked
 // in before. So this file asserts the prose.
 //
-// Seven properties, in descending order of what going wrong would cost:
+// Twelve properties, in descending order of what going wrong would cost. The
+// last four arrived with the instrument half, where the part itself is read at
+// a shifted position, and the first of those four is the one with the largest
+// cost of anything in this file:
+//
+//   * A MOVED READ LEAVES NOTHING SOUNDING. No manufacturer documents what
+//     happens to a note that is already sounding when a track's delay moves,
+//     and this is the half of the feature that needed deciding rather than
+//     looking up. Nothing revisits the stretch of the part the read has just
+//     left, so a note off waiting in it is never delivered and the note rings
+//     until the transport is next stopped. Checked over randomised parts under
+//     randomised offset changes, and checked a second time with the release
+//     taken out, counting the cases that then hang: a property that holds
+//     whether or not the code is there is not being measured at all.
+//
+//   * A PART MOVES BY EXACTLY ITS OFFSET, in both directions. The same part is
+//     read twice, once with no offset and once with one, and every event has to
+//     come out moved by the offset in samples and by nothing else.
+//
+//   * AN EVENT LANDS WHERE THE SHIFTED SPAN SAYS, not where the block does.
+//     Move the span and place against the block and the whole part sits a block
+//     away from where it should be, correct only at an offset of nothing, with
+//     every note present and every spacing inside a block right.
+//
+//   * WHICH INSERT GOVERNS A CHANNEL'S NOTES, which is a choice with no
+//     authority behind it, so what is asserted is the properties the choice was
+//     made for rather than a second copy of the rule.
+//
+// And the eight the audio half came with. The count was "seven" over eight
+// bullets before this change and is corrected here, which is a small thing in a
+// file whose subject is figures beside arguments:
 //
 //   * THE SEARCH WINDOW IS SUFFICIENT, which is the only fault in here that
 //     would be silence rather than a wrong number. `renderAudioClips` decides
@@ -78,7 +108,13 @@
 //     recorded in Research/BACKLOG.md for the session that owns the graph.
 //
 // What is NOT asserted here, said plainly: that the engine actually reads
-// where this says it should. These functions are what the engine calls, and a
+// where this says it should, and that the latched shift reaches the automation
+// inside a clip as well as the notes in it, which is what keeps a bend from
+// drifting against the note it bends. Two more an audit named, both in the
+// release rather than in the read: that it only runs while the transport is
+// rolling, and that ONE channel's shift moving runs it over EVERY channel,
+// which is harmless because the release asks each channel at its own read beat
+// and is invisible to everything here. These functions are what the engine calls, and a
 // model of the loop is driven over them, but the loop itself needs JUCE and a
 // device. The two things that would make the model a lie are a second copy of
 // the arithmetic in the engine and the engine reading with its own sign, and
@@ -90,6 +126,7 @@
 #include "TrackOffset.h"
 #include "LatencyGraph.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -844,6 +881,684 @@ int main()
         check (fresh.back == 0 && fresh.forward == 0,
                "a window nothing has been folded into already asks the clip search to look "
                "outside its own block");
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. WHICH INSERT'S OFFSET GOVERNS A CHANNEL'S NOTES.
+    //
+    // A choice, not a specification: no host documents a multi output
+    // instrument split across strips with different offsets, and in Logic the
+    // question cannot be asked at all because the extra buses land on auxes and
+    // an aux has no Delay parameter. So what is asserted here is the PROPERTIES
+    // the choice was made for, not a second copy of the rule, which would agree
+    // with itself whatever either of them said.
+    //
+    // The property the rule exists for is the second one: splitting a channel's
+    // buses is a menu item two clicks from the offset, and `setChannelSplitsBuses`
+    // does not touch `busInsert`, so an untouched `busInsert` is zero and the
+    // mixer reads zero as "this bus goes to the channel's own insert". Any rule
+    // that did not read it the same way would stop a working offset the moment
+    // somebody split the channel, with nothing on screen to say why.
+    // -----------------------------------------------------------------------
+    {
+        int splitChangedTheAnswer = 0;
+
+        for (int trial = 0; trial < 20000; ++trial)
+        {
+            const int racks      = uniformInt (1, numInserts);
+            const int own        = uniformInt (-4, racks + 4);
+            const int firstBus   = uniformInt (-4, racks + 4);
+            const int buses      = uniformInt (1, 8);
+            const bool split     = (nextBits() & 1) != 0;
+
+            const int got = TrackOffset::notesInsert (split, buses, own, firstBus, racks);
+
+            // (d) Always an insert this rack has. Everything else here is about
+            // which one; this is about it being an index that can be used at
+            // all, and it is the one whose failure is not a wrong figure.
+            if (got < 0 || got >= racks)
+                fail ("the insert governing a channel's notes is not an insert this rack has");
+
+            const int clampedOwn = own < 0 ? 0 : (own > racks - 1 ? racks - 1 : own);
+
+            // (a) A channel that is not split is governed by its own insert,
+            // and (e) one output bus is not a split however the flag reads.
+            if (! split || buses <= 1)
+            {
+                if (got != clampedOwn)
+                    fail ("a channel that is not split is not governed by the insert it folds into");
+            }
+            else if (firstBus > 0)
+            {
+                // (c) A named destination for the first bus governs, clamped
+                // away from the master, as the mixer clamps it.
+                const int wanted = firstBus > racks - 1 ? racks - 1 : firstBus;
+
+                if (got != (wanted < 1 ? (racks > 1 ? 1 : 0) : wanted))
+                    fail ("a split channel is not governed by the insert its first output is "
+                          "heard on");
+            }
+            else if (got != clampedOwn)
+            {
+                // (b) THE ONE THE RULE EXISTS FOR.
+                fail ("splitting a channel's buses without routing them changed which insert "
+                      "governs its notes, so splitting a channel silently moves it in time");
+            }
+
+            // How often the split flag is the deciding input at all, so that
+            // the sweep is known to be exercising the branch rather than
+            // agreeing with itself on a pile of unsplit channels.
+            if (TrackOffset::notesInsert (true, buses, own, firstBus, racks)
+                  != TrackOffset::notesInsert (false, buses, own, firstBus, racks))
+                ++splitChangedTheAnswer;
+        }
+
+        check (splitChangedTheAnswer > 2000,
+               "the sweep hardly ever reaches the split branch, so it is not measuring the rule "
+               "it claims to be measuring");
+
+        // And the two the engine itself depends on, pinned rather than left to
+        // the sweep to happen to generate: a rack of nothing cannot be indexed,
+        // and the default routing of every bus is zero.
+        check (TrackOffset::notesInsert (true, 8, 5, 3, 0) == 0,
+               "a rack with no inserts in it does not resolve to an index that can be used");
+
+        check (TrackOffset::notesInsert (true, 8, 7, 0, numInserts) == 7
+                 && TrackOffset::notesInsert (false, 8, 7, 0, numInserts) == 7,
+               "a channel whose buses are all at their default destination is not governed by "
+               "the insert it folds into");
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. WHERE AN EVENT LANDS IN THE BLOCK, which is half of reading a part at
+    //     a shifted position and the half with no sound of its own.
+    //
+    // Move the span of beats a block reads and place the events against the
+    // block's own first beat and every event is out by the shift, so the part
+    // is heard a block away from where it should be and is right only at a
+    // shift of nothing. Nothing about that is audible as a fault: the notes are
+    // all there and the spacing inside a block is right.
+    //
+    // Four properties, and the last of them is why this is a function at all.
+    // -----------------------------------------------------------------------
+    {
+        for (int trial = 0; trial < 20000; ++trial)
+        {
+            const double bps   = uniform (1.0e-5, 1.0e-2);
+            const int    first = uniformInt (0, 400);
+            const int    last  = first + uniformInt (0, 2047);
+            const double start = uniform (-1000.0, 1000.0);
+            const double beat  = start + uniform (-2.0, (double) (last - first + 64) * bps);
+
+            const int got = TrackOffset::sampleFor (beat, start, bps, first, last);
+
+            // (a) INSIDE THE SEGMENT, ALWAYS. The caller has already asked
+            // spanHoldsBeat, so this is a guard rather than a decision, and
+            // what it guards is a MIDI buffer index.
+            if (got < first || got > last)
+                fail ("an event was placed outside the segment it belongs to, which is an index "
+                      "into a buffer");
+
+            // (b) MONOTONIC. A later event never lands earlier, which is the
+            // property that makes a part come out in its own order.
+            const double later = beat + uniform (0.0, 8.0 * bps);
+
+            if (TrackOffset::sampleFor (later, start, bps, first, last) < got)
+                fail ("a later event was placed earlier in the block than an earlier one");
+        }
+
+        // (c) THE RESOLUTION IT CLAIMS. One sample of beats into the span is
+        // one sample into the block, and the start of the span is the first
+        // sample of it. Without this a placement could satisfy everything above
+        // by collapsing every event onto one sample.
+        //
+        // Measured half a sample off the grid, for the reason 13a gives at
+        // length: an event sitting exactly on a sample boundary is decided by
+        // the last bit of a quotient, and `4.0 + bps` does not survive having
+        // `4.0` taken off it. What the control quantises to is half a sample,
+        // which the header publishes, so the claim this makes is the one the
+        // control makes.
+        {
+            const double bps = 120.0 / 60.0 / 48000.0;
+
+            check (TrackOffset::sampleFor (0.5 * bps, 0.0, bps, 0, 511) == 0,
+                   "an event half a sample into the span is not the first sample of the block");
+
+            check (TrackOffset::sampleFor (1.5 * bps, 0.0, bps, 0, 511) == 1,
+                   "an event one sample into the span is not one sample into the block");
+
+            check (TrackOffset::sampleFor (300.5 * bps, 0.0, bps, 0, 511) == 300,
+                   "an event three hundred samples into the span is not three hundred samples "
+                   "into the block");
+
+            check (TrackOffset::sampleFor (300.5 * bps, 0.0, bps, 64, 511) == 364,
+                   "a segment that does not start at the top of the block places its events as "
+                   "though it did");
+
+            check (TrackOffset::sampleFor (-0.5 * bps, 0.0, bps, 64, 511) == 64,
+                   "an event just before the span is not held at the first sample of the "
+                   "segment");
+        }
+
+        // (d) A FIGURE THAT IS NOT A FIGURE, and a block in which no time
+        // passes. The cast in here is what is undefined for both, and
+        // TrackOffsetProbe.cpp carries where that goes on the audio thread:
+        // the sanitized build halts on it.
+        {
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const double inf = std::numeric_limits<double>::infinity();
+
+            check (TrackOffset::sampleFor (nan, 4.0, 0.001, 0, 511) == 0,
+                   "a NaN event beat is not placed on the first sample, so it was cast");
+
+            check (TrackOffset::sampleFor (4.0, nan, 0.001, 0, 511) == 0,
+                   "a NaN span start does not place on the first sample, so it was cast");
+
+            check (TrackOffset::sampleFor (4.0, 1.0, nan, 0, 511) == 0,
+                   "a NaN tempo does not place on the first sample, so it was cast");
+
+            check (TrackOffset::sampleFor (inf, 4.0, 0.001, 0, 511) <= 511,
+                   "an infinite event beat was placed past the end of the block");
+
+            check (TrackOffset::sampleFor (4.0, 1.0, 0.0, 0, 511) == 0,
+                   "a block in which no time passes does not place everything at its first "
+                   "sample, and the division it did instead was by zero");
+
+            check (TrackOffset::sampleFor (4.0, 1.0, -0.001, 0, 511) == 0,
+                   "a negative tempo places events by dividing by it");
+
+            // THE SAME CASE WITH THE NUMERATOR THE OTHER WAY UP, because an
+            // audit mutated the tempo guard to `beatsPerSample == 0.0` and this
+            // file still passed: with the event after the span start a negative
+            // tempo gives a negative quotient, which the NaN guard next door
+            // refuses, so the check above was passing on the sign of
+            // `eventBeat - readStart` rather than on the guard it names. With
+            // the event BEFORE the span start the quotient comes out positive
+            // and only the tempo guard refuses it.
+            check (TrackOffset::sampleFor (1.0, 4.0, -0.001, 0, 511) == 0,
+                   "a negative tempo places an event before the span by dividing by it, which "
+                   "lands it at the far end of the block");
+
+            check (TrackOffset::sampleFor (4.0, 4.0, 0.001, 40, 7) == 40,
+                   "a segment whose end is before its start does not collapse onto its start");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 13. READING A PART AT A SHIFTED POSITION, over a model of the real loop.
+    //
+    // THE MODEL IS A MODEL, and what it shares with the engine is named rather
+    // than hoped for. `AudioEngine::scheduleMidi` calls `shiftBeats`,
+    // `beatRead`, `spanCouldBeRead`, `spanHoldsBeat`, `sampleFor` and
+    // `readMoved`, and writes none of their arithmetic out, so a model built
+    // from the same six functions is reading through the same decisions. What
+    // it cannot see is the engine's own structure around them: the segment
+    // split at a loop wrap, the MIDI buffer, and that the latched shift reaches
+    // the automation as well as the notes. Those need JUCE and a device and are
+    // the auditor's to read rather than this file's to assert.
+    //
+    // Three properties here, and the first of them is the one the whole feature
+    // is for.
+    // -----------------------------------------------------------------------
+    {
+        // A note and a part, as the engine's snapshot has them.
+        struct ModelNote { double on, off; int pitch; };
+
+        struct ModelPart
+        {
+            double start = 0.0, end = 0.0;
+            std::vector<ModelNote> notes;
+        };
+
+        struct Emission { long long sample; int pitch; bool isOn; };
+
+        // WHAT TWO RUNS OF THE SAME PART ARE COMPARED BY, and it is deliberately
+        // not the order the events came out in.
+        //
+        // The loop emits per note, both ends of one note before it looks at the
+        // next, and a MIDI buffer sorts by sample. So where a block boundary
+        // falls between two notes, moving the part reorders the sequence
+        // without changing a single event or its position, and comparing the
+        // sequences would call that a fault. The first version of this did, in
+        // five hundred cases out of three thousand.
+        //
+        // What is compared instead is the two things the claim is actually
+        // about: the sorted list of sample positions, which is what "moved by
+        // exactly the offset" means, and a count of every note end by pitch,
+        // which is what "and nothing was added or lost" means.
+        auto sortedSamples = [] (const std::vector<Emission>& events)
+        {
+            std::vector<long long> samples;
+            samples.reserve (events.size());
+
+            for (const auto& e : events)
+                samples.push_back (e.sample);
+
+            std::sort (samples.begin(), samples.end());
+            return samples;
+        };
+
+        auto endsByPitch = [] (const std::vector<Emission>& events)
+        {
+            std::vector<int> counts ((std::size_t) 256, 0);
+
+            for (const auto& e : events)
+                ++counts[(std::size_t) (e.pitch * 2 + (e.isOn ? 1 : 0))];
+
+            return counts;
+        };
+
+        // One channel's worth of AudioEngine::scheduleMidi, block by block.
+        struct Sequencer
+        {
+            const ModelPart& part;
+            double bps = 0.0;
+            int    blockSamples = 0;
+            bool   releaseOnSplice = true;
+
+            std::vector<Emission> out;
+            bool sounding[128] = {};
+            int  prevShift = 0;
+
+            int soundingNow() const
+            {
+                int n = 0;
+                for (int p = 0; p < 128; ++p)
+                    if (sounding[p])
+                        ++n;
+                return n;
+            }
+
+            void runBlock (long long blockStartSample, int shiftSamples)
+            {
+                const double a = (double) blockStartSample * bps;
+                const double b = (double) (blockStartSample + blockSamples - 1) * bps + bps;
+                const double shiftInBeats = TrackOffset::shiftBeats (shiftSamples, bps);
+
+                // The splice. releaseStaleClipNotes, asked at this channel's
+                // own read beat, which is the engine's own order: the shift is
+                // latched, then what the part no longer holds is let go of,
+                // then the block is read.
+                if (TrackOffset::readMoved (prevShift, shiftSamples))
+                {
+                    if (releaseOnSplice)
+                    {
+                        const double readBeat = TrackOffset::beatRead (a, shiftInBeats);
+
+                        for (int p = 0; p < 128; ++p)
+                        {
+                            if (! sounding[p])
+                                continue;
+
+                            bool stillHeld = false;
+
+                            if (TrackOffset::spanHoldsBeat (readBeat, part.start, part.end))
+                                for (const auto& n : part.notes)
+                                    if (n.pitch == p && n.on <= readBeat && n.off > readBeat)
+                                    {
+                                        stillHeld = true;
+                                        break;
+                                    }
+
+                            if (! stillHeld)
+                            {
+                                out.push_back ({ blockStartSample, p, false });
+                                sounding[p] = false;
+                            }
+                        }
+                    }
+                }
+
+                prevShift = shiftSamples;
+
+                const double aRead = TrackOffset::beatRead (a, shiftInBeats);
+                const double bRead = TrackOffset::beatRead (b, shiftInBeats);
+
+                if (! TrackOffset::spanCouldBeRead (part.start, part.end, aRead, bRead))
+                    return;
+
+                for (const auto& n : part.notes)
+                {
+                    if (TrackOffset::spanHoldsBeat (n.on, aRead, bRead))
+                    {
+                        out.push_back ({ blockStartSample
+                                           + TrackOffset::sampleFor (n.on, aRead, bps,
+                                                                     0, blockSamples - 1),
+                                         n.pitch, true });
+                        sounding[n.pitch] = true;
+                    }
+
+                    if (TrackOffset::spanHoldsBeat (n.off, aRead, bRead))
+                    {
+                        out.push_back ({ blockStartSample
+                                           + TrackOffset::sampleFor (n.off, aRead, bps,
+                                                                     0, blockSamples - 1),
+                                         n.pitch, false });
+                        sounding[n.pitch] = false;
+                    }
+                }
+            }
+        };
+
+        // ------------------------------------------------------------------
+        // 13a. A POSITIVE OFFSET PLAYS THE PART LATER, BY EXACTLY ITS OWN
+        //      AMOUNT, and a negative one plays it earlier.
+        //
+        // The same part is run twice, once with no offset and once with one,
+        // and every event has to come out moved by the offset in samples and by
+        // nothing else. Both directions move the music, so this is the only
+        // check in the file that can tell the control from its own inverse, and
+        // CLAUDE.md records a modulation direction that was inverted
+        // deliberately and survived everything else.
+        //
+        // The note positions are half a sample off the grid. That is not a
+        // convenience: an event sitting exactly on a sample boundary is decided
+        // by the last bit of a quotient taken from two different starting
+        // points, so the exact claim belongs where the arithmetic is not
+        // deciding a tie. The general case, at arbitrary positions, is the
+        // sweep below it and is allowed the one sample the header already says
+        // this control quantises to.
+        // ------------------------------------------------------------------
+        {
+            int exactTrials = 0;
+
+            for (int trial = 0; trial < 3000; ++trial)
+            {
+                const double rate   = rates[uniformInt (0, numRates - 1)];
+                const double bpm    = uniform (40.0, 220.0);
+                const double bps    = bpm / 60.0 / rate;
+                const int    block  = 1 << uniformInt (4, 11);
+                const double offset = uniform (-TrackOffset::limitMs, TrackOffset::limitMs);
+                const int    shift  = TrackOffset::samplesFor (offset, rate);
+
+                // Clear of the start of the timeline by more than the travel,
+                // so that a part read early is not asking for beats before the
+                // transport can go, which is a real behaviour of this control
+                // and not what this check is about. One second clears 500 ms
+                // with room to spare, and the leads and tails in this section
+                // are kept to that rather than to a round four seconds because
+                // every one of them is blocks that have to be stepped through:
+                // the harness that mutates this header timed out on them.
+                const long long firstSample = (long long) rate;
+
+                ModelPart part;
+                part.start = (double) firstSample * bps;
+                part.end   = part.start + uniform (1.0, 16.0);
+
+                const int howMany = uniformInt (1, 12);
+
+                for (int i = 0; i < howMany; ++i)
+                {
+                    const long long onSample = firstSample
+                                                 + (long long) uniformInt (0, (int) ((part.end - part.start) / bps) - 2);
+                    const double on  = ((double) onSample + 0.5) * bps;
+                    const double len = (double) uniformInt (1, 4096) * bps;
+
+                    if (on + len >= part.end)
+                        continue;
+
+                    part.notes.push_back ({ on, on + len, uniformInt (0, 127) });
+                }
+
+                if (part.notes.empty())
+                    continue;
+
+                ++exactTrials;
+
+                const long long lastSample = firstSample
+                                               + (long long) ((part.end - part.start) / bps)
+                                               + 3 * (long long) rate / 2;
+
+                Sequencer plain { part, bps, block };
+                Sequencer moved { part, bps, block };
+
+                for (long long s = 0; s < lastSample; s += block)
+                {
+                    plain.runBlock (s, 0);
+                    moved.runBlock (s, shift);
+                }
+
+                if (endsByPitch (plain.out) != endsByPitch (moved.out))
+                {
+                    fail ("an offset changed which note events a part produces, so a note is "
+                          "missing or doubled rather than moved");
+                    continue;
+                }
+
+                const auto was = sortedSamples (plain.out);
+                const auto now = sortedSamples (moved.out);
+
+                for (std::size_t i = 0; i < was.size(); ++i)
+                    if (now[i] - was[i] != shift)
+                    {
+                        fail ("a part was not moved by the offset's own amount: a positive "
+                              "offset must play it exactly that much later and a negative one "
+                              "exactly that much earlier");
+                        break;
+                    }
+            }
+
+            check (exactTrials > 2500,
+                   "most of the direction sweep generated no notes at all, so it is not "
+                   "measuring the direction of anything");
+        }
+
+        // ------------------------------------------------------------------
+        // 13b. AT ARBITRARY POSITIONS, within the half sample the control
+        //      quantises to.
+        //
+        // The same claim where the note positions are not arranged to be clear
+        // of a tie. What this adds is that the error stays inside the
+        // quantisation the header publishes rather than growing with the block
+        // size or the tempo, which is what a placement that used the wrong span
+        // start would do.
+        // ------------------------------------------------------------------
+        for (int trial = 0; trial < 3000; ++trial)
+        {
+            const double rate   = rates[uniformInt (0, numRates - 1)];
+            const double bps    = uniform (40.0, 220.0) / 60.0 / rate;
+            const int    block  = 1 << uniformInt (4, 11);
+            const int    shift  = TrackOffset::samplesFor (uniform (-TrackOffset::limitMs,
+                                                                   TrackOffset::limitMs), rate);
+            const long long firstSample = (long long) rate;
+
+            ModelPart part;
+            part.start = (double) firstSample * bps;
+            part.end   = part.start + uniform (1.0, 16.0);
+
+            for (int i = 0; i < 8; ++i)
+            {
+                const double on  = part.start + uniform (0.0, (part.end - part.start) * 0.5);
+                const double len = uniform (bps, (part.end - part.start) * 0.4);
+                part.notes.push_back ({ on, on + len, uniformInt (0, 127) });
+            }
+
+            const long long lastSample = firstSample
+                                           + (long long) ((part.end - part.start) / bps)
+                                           + 3 * (long long) rate / 2;
+
+            Sequencer plain { part, bps, block };
+            Sequencer moved { part, bps, block };
+
+            for (long long s = 0; s < lastSample; s += block)
+            {
+                plain.runBlock (s, 0);
+                moved.runBlock (s, shift);
+            }
+
+            if (endsByPitch (plain.out) != endsByPitch (moved.out))
+            {
+                fail ("an offset changed which note events a part produces at an arbitrary "
+                      "position");
+                continue;
+            }
+
+            const auto was = sortedSamples (plain.out);
+            const auto now = sortedSamples (moved.out);
+
+            for (std::size_t i = 0; i < was.size(); ++i)
+            {
+                const long long moveD = now[i] - was[i];
+
+                if (moveD - shift > 1 || moveD - shift < -1)
+                {
+                    fail ("a part moved by something other than its offset, by more than the "
+                          "half sample this control quantises to");
+                    break;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 13c. NO OFFSET IS BIT IDENTICAL TO NO FEATURE, through the loop
+        //      rather than through the arithmetic alone.
+        //
+        // Every project ever saved has no offset in it, so a part with none has
+        // to be read at the identical positions and placed on the identical
+        // samples this studio produced before any of this existed. The two
+        // expressions the engine used to carry are written out here and
+        // compared, which is the only place in the suite that still has them.
+        // ------------------------------------------------------------------
+        for (int trial = 0; trial < 20000; ++trial)
+        {
+            const double bps  = uniform (40.0, 220.0) / 60.0 / rates[uniformInt (0, numRates - 1)];
+            const int    s0   = uniformInt (0, 1024);
+            const int    s1   = s0 + uniformInt (1, 1024);
+            const double a    = uniform (0.0, 4000.0);
+            const double b    = a + (double) (s1 - s0) * bps;
+            const double beat = a + uniform (-2.0 * bps, (double) (s1 - s0 + 2) * bps);
+
+            const double shiftInBeats = TrackOffset::shiftBeats (0, bps);
+
+            if (! sameBits (TrackOffset::beatRead (a, shiftInBeats), a))
+                fail ("a part with no offset is not read at the beat the block is on");
+
+            // The old per event test, written out: `beat >= a && beat < b`.
+            if (TrackOffset::spanHoldsBeat (beat, a, b) != (beat >= a && beat < b))
+                fail ("a part with no offset does not emit exactly the events it used to");
+
+            // And the old placement, including its clamp.
+            const int wasPlacedAt = [&]
+            {
+                const int raw = s0 + (int) ((beat - a) / bps);
+                return raw < s0 ? s0 : (raw > s1 - 1 ? s1 - 1 : raw);
+            }();
+
+            if (TrackOffset::spanHoldsBeat (beat, a, b)
+                && TrackOffset::sampleFor (beat, a, bps, s0, s1 - 1) != wasPlacedAt)
+                fail ("a part with no offset is not placed on the sample it used to be placed "
+                      "on");
+        }
+
+        // ------------------------------------------------------------------
+        // 13d. A MOVED READ LEAVES NOTHING SOUNDING, which is the half of this
+        //      no manufacturer documents.
+        //
+        // Nothing revisits the stretch of the part the read has just left, so a
+        // note off waiting in it is never delivered. What that sounds like is
+        // not a click and not a wrong figure: it is a note that rings until the
+        // next stop, and stopTrackedNotes is the only thing that would end it.
+        //
+        // The sweep runs randomised parts under randomised offset changes and
+        // requires that nothing is left sounding at the end. And it runs each
+        // case a second time with the release taken out, and counts the cases
+        // that then hang, because a property that holds whether or not the code
+        // is there is not being measured by this at all. That counter is the
+        // check this section rests on.
+        // ------------------------------------------------------------------
+        {
+            int hangsWithoutTheRelease = 0;
+            int soundingWithIt = 0;
+
+            for (int trial = 0; trial < 4000; ++trial)
+            {
+                const double rate  = rates[uniformInt (0, numRates - 1)];
+                const double bps   = uniform (40.0, 220.0) / 60.0 / rate;
+                const int    block = 1 << uniformInt (4, 11);
+
+                const long long firstSample = (long long) rate;
+
+                ModelPart part;
+                part.start = (double) firstSample * bps;
+                part.end   = part.start + uniform (2.0, 12.0);
+
+                // Long notes and short ones together: a splice that steps over
+                // a short note skips both its ends, which hangs nothing, and
+                // one that steps over the end of a long note is what this is
+                // about.
+                for (int i = 0; i < 10; ++i)
+                {
+                    const double on  = part.start + uniform (0.0, (part.end - part.start) * 0.7);
+                    const double len = uniform (0.05, 4.0);
+                    part.notes.push_back ({ on, std::min (on + len, part.end), uniformInt (0, 127) });
+                }
+
+                const long long lastSample = firstSample
+                                               + (long long) ((part.end - part.start) / bps)
+                                               + 3 * (long long) rate / 2;
+
+                // The offsets this run moves between, and the block each change
+                // lands on. Every change is in the first half, so the read is
+                // settled long before the timeline ends and every note off the
+                // part still holds has time to arrive. A change at the very end
+                // would leave notes sounding for a reason that is not a fault.
+                const int howManyChanges = uniformInt (1, 6);
+                const long long settleBy = firstSample
+                                             + (long long) ((part.end - part.start) / bps * 0.6);
+
+                struct Change { long long at; int shift; };
+                std::vector<Change> changes;
+
+                for (int i = 0; i < howManyChanges; ++i)
+                    changes.push_back ({ (long long) uniformInt ((int) firstSample, (int) settleBy),
+                                         TrackOffset::samplesFor (uniform (-TrackOffset::limitMs,
+                                                                           TrackOffset::limitMs),
+                                                                  rate) });
+
+                Sequencer kept   { part, bps, block, true };
+                Sequencer naked  { part, bps, block, false };
+
+                int shift = 0;
+                bool spliced = false;
+
+                for (long long s = 0; s < lastSample; s += block)
+                {
+                    for (const auto& c : changes)
+                        if (c.at >= s && c.at < s + block && c.shift != shift)
+                        {
+                            shift = c.shift;
+                            spliced = true;
+                        }
+
+                    kept.runBlock (s, shift);
+                    naked.runBlock (s, shift);
+                }
+
+                // WHETHER THIS TRIAL SPLICED AT ALL IS READ OFF THE SCHEDULE
+                // AND NOT OFF `readMoved`, which it was until an audit mutated
+                // `readMoved` to false and watched this whole section skip
+                // every trial and pass. A gate built from the function under
+                // test turns the check below into a check on nothing, and the
+                // message it would have printed describes exactly the breakage
+                // it could no longer see.
+                if (! spliced)
+                    continue;
+
+                if (kept.soundingNow() != 0)
+                    ++soundingWithIt;
+
+                if (naked.soundingNow() != 0)
+                    ++hangsWithoutTheRelease;
+            }
+
+            check (soundingWithIt == 0,
+                   "a note was left sounding after the offset moved, which is a note that rings "
+                   "until the transport is next stopped");
+
+            check (hangsWithoutTheRelease > 100,
+                   "taking the release out of the model hangs almost nothing, so this sweep is "
+                   "not measuring whether the release is there");
+        }
     }
 
     if (failures != 0)
