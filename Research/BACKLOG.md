@@ -1421,6 +1421,90 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2026-12-29: the recompute that empties every delay line in the mixer
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **The unconditional reset in `LatencyDelay::prepare`** | **Chosen.** It is the "Open question: a graph recompute clears every delay line in the mixer" this file has carried since 12-23, and it is the only candidate tonight that is both audible on every mix and entirely in free files. Clicking a bypass on one strip empties every compensated path in the whole mixer: each then restarts from silence over its own delay, which behind a 4096 sample lookahead plugin is 85 ms at 48 kHz. The studio has already measured the damage in `SlotMixDryLegTest` and worked around one caller of it in `setSend`, which is the shape of a defect being paid for rather than fixed. |
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the sixth night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. |
+| More than two sends per insert | **Rejected on the file hold for the seventh night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Routing a strip's output to another insert, which is what a real bus is | **Rejected on the file hold.** Needs `LatencyGraph.h`, held by #72. |
+| Clip gain, a tempo map, timeline markers, per step probability, automation write modes | **Rejected on the file hold, unchanged since 12-20.** Each needs `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`. |
+| A MIDI loopback probe, the unlock for `RecordAlign::Figures::midiInputLatency` | **Rejected on merit for tonight, and it is still the honest remaining gap in the alignment.** It is a night of its own, as the 11-19 entry says. It loses to the flush on who it reaches: the flush is on every bypass click of every mix, and a MIDI loopback calibration needs a DIN cable looped on an interface, for a player whose daily work is a guitar and a vocal. |
+| Loudness normalisation on export, and a time range to render | **Rejected on the file hold.** `ExportJob` is constructed in `MainComponent.cpp:3204`, held by #77, so neither can be reached from a free file. |
+| Checked in the code before being believed | `prepare` calls `reset()` outside every guard (`LatencyDelay.h:29`). Every align in `updateLatency` is prepared on every recompute (`AudioEngine.cpp:582,676,686,695,702`), and `updateLatency` has fifteen callers. The engine already clears these lines explicitly where it must, at a locate (`AudioEngine.cpp:3334`), at an export start (`6638`) and on a send destination change (`6044`), so the reset inside `prepare` is redundant exactly where the clearing is wanted and harmful everywhere else. |
+
+### What is being built
+
+`prepare` stops being a reset. It becomes what its own documentation always
+said it was, which is "makes room": it does nothing at all when the room it is
+asked for is room it already has, and when the ring really does have to grow it
+carries the audio in flight across to the new allocation rather than throwing it
+away. The two callers for which the clearing was load bearing get an explicit
+clear of their own, because a device opening at a new sample rate and the end of
+an offline render both genuinely do hold audio that must not be played on.
+
+### Where the behaviour came from
+
+Researched before anything was written, by the `dsp-researcher` agent, from
+reference implementations and specifications rather than from memory. The full
+report is in tonight's pull request. The short version:
+
+- **No manufacturer documents the case this defect is in**, and that is stated
+  plainly here rather than dressed in an authority that does not exist. Apple,
+  Steinberg, Cockos, PreSonus and Ableton all document their delay compensation
+  and none of them says anything about what happens to audio in flight when the
+  compensation is recomputed without changing. From outside, correct behaviour
+  there is indistinguishable from nothing happening, so there is nothing for a
+  manual to describe. Avid could not be reached from this sandbox on an Avid
+  hosted URL and is recorded as unverified rather than guessed at.
+- **Every implementation that can be read refuses to touch a line whose figure
+  did not move, and there is no counter-example.** Ardour returns `false` out of
+  `DelayLine::set_delay` on a no change call before it clears, reallocates or
+  even stores anything (`libs/ardour/delayline.cc:306-311`), and runs a whole dry
+  pass over the graph first so that a recompute changing nothing never takes the
+  process lock at all (`session.cc:7678-7679`, `route.cc:4907-4916`). JUCE
+  compares a `RenderSequenceSignature` and does not rebuild when it matches
+  (`juce_AudioProcessorGraph.cpp:1985-1992`). `juce::dsp::DelayLine::setDelay`
+  does not reset even when the delay does change.
+- **Ardour preserves ring contents across a resize, and the method is worth
+  copying** (`delayline.cc:363-399`). The write pointer does not move and the
+  whole of the growth is inserted into the dead region between the write pointer
+  and the read pointer, so the distance between them, which is the delay, is the
+  same at the new size. Ardour asserts that distance on every processed block
+  (`delayline.cc:188`) and that invariant is what this change is built on.
+  Dropping the contents instead was Ardour's own bug, fixed in 2019 by commit
+  `cd5f70e69` ("Previously buffers were dropped, and data was not copied to
+  newly allocated buffers"), with a follow up `ec2628f2c` for getting the read
+  pointer adjustment wrong. Both are kept as named mutations in tonight's
+  testing rather than as invented ones.
+- **An audible event on the path whose latency actually changed is documented
+  and expected.** VST 3 says so in the interface header itself: a plugin raising
+  its latency "could lead to audio playback interruption because the host has to
+  recompute its internal mixer delay compensation"
+  (`vst/ivstaudioprocessor.h:317-326`), and the specified host response is to
+  deactivate and reactivate that plugin (`ivsteditcontroller.h:136-141`). CLAP
+  goes further and forbids the latency changing while active at all. What neither
+  licenses, and what nothing in any source licenses, is an audible event on the
+  paths whose latency did not change.
+
+### The decision that is this project's own, stated as a decision
+
+A delay that really does change still clears, as it always has. Ardour does
+better than that: it fades out over at most 128 samples, inserts exactly the
+difference as silence and fades the incoming block back in, and crossfades the
+other way when the delay shrinks. That is a second change, to `setDelay` rather
+than to `prepare`, with its own measurement of the step it bounds, and bundling
+it in here would mean shipping two behaviours under one test run. It is named in
+"still to do" rather than quietly skipped. What is fixed tonight is the clearing
+that nothing asked for.
+
+---
+
 ## 2026-12-28: the instrument half of the time offset, and a splice that can hang a note
 
 ### Status: decided, research done, building
