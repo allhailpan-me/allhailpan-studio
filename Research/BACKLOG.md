@@ -1,5 +1,104 @@
 # Research backlog
 
+## Standing note: v0.17.0 is out and whole, after the macOS runner had to be asked for three times
+
+Published from run **52518443726** on `3fddab0`, dispatched at 12:15:22Z with
+`inputs[release_tag]=v0.17.0`. All three archives are attached, the body is this
+version's notes and nothing else, and `releases/latest` resolves to the new tag.
+Verified rather than assumed, item by item, below.
+
+**Why this was a cut and not a fourth deferral.** `git rev-list --count
+v0.16.0..HEAD` gave **7**, of which **two are things the owner would notice**:
+`56798a1` (#137), the timing slider reaching a software instrument, and
+`f7ca517` (#139), the recompute that emptied every delay line in the mixer. The
+three entries below this one all deferred on the same arithmetic, that one
+feature is not a release and the body was truncated, and neither reason survives
+tonight. The truncation is fixed and proved by v0.16.0. And **both of these are
+faults in builds people are running rather than features waiting their turn**:
+#139 drops up to 85 ms of audio out of any track sitting behind a lookahead
+plugin every time a bypass, an arm, a send reroute or a plugin load happens
+anywhere in the mixer, and v0.15.0's slot Mix made it fire once a pixel on a
+send fader drag; #137 makes a control that shipped in v0.16.0 stop silently
+doing nothing on an instrument strip. Accumulating features is this project's
+precedent. Accumulating fixes to shipped faults is not, and nobody is served by
+holding them.
+
+**The platform evidence, and what main's own run did and did not say.** The tree
+merged as f7ca517 is byte identical to the branch head `8c0c25e`: both are tree
+`68abd21`, checked with `git rev-parse`, so the branch run 52510221865, green on
+all four jobs with macOS on a real runner at 12:03Z, is evidence about the code
+on main rather than about a cousin of it. Main's own push run 52514854562 then
+went green on `tests`, `ubuntu-latest` and `windows-latest` and was holding a
+queued macOS job, and **that run was cancelled deliberately**, on the v0.16.0
+note's reasoning below: it was a duplicate of work the release run would redo on
+the same code, and a dispatch sitting behind it waits for the whole thing
+including the macOS job. Cancelled by hand immediately before the dispatch, so
+the release run went straight to `in_progress` rather than spending twenty
+minutes `pending`. The local suite was
+run as well: 74 of 74 test programs passed with the sanitizers on.
+
+**The release was partial for 50 minutes, and the remedy took three goes rather
+than the one the 12-18 entry promised.** Windows attached at 12:37:42Z and Linux
+at 12:38:25Z, which is what creates the release, so the page looked finished
+from 12:37 with two archives on it. The macOS job was **cancelled in allocation
+twice**, both times with an empty `runner_name` and zero steps, which is the
+signature that tells an allocation timeout from a build failure: attempt 1
+queued from 12:30:36Z and was cancelled at 12:45:38Z, attempt 2 from 12:51:25Z
+to 13:06:27Z. Attempt 3 got runner `GitHub Actions 1000002980` within seconds
+and finished green at 13:28:42Z, attaching the archive at 13:28:21Z. Measured
+through the redirect rather than inferred: the macOS download returned **404 at
+12:51Z** and **200 at 13:36Z**. The remedy is still a re-run of that one job and
+not a second dispatch of the tag, which would race the existing release, but
+**one re-run is not the figure: keep re-running until a runner arrives**. Two
+of the three attempts on this release run timed out in allocation, and the one
+on main's push run was cancelled by hand while still queued, so of the five
+macOS jobs started on this code today only two ever reached a runner.
+
+**What verification actually found, each check run rather than taken on trust.**
+
+- **Three archives, fetched through `releases/latest` rather than counted on the
+  page.** 302 to `v0.17.0` and 200 at the end of it for all three: Windows
+  6 468 669 bytes, macOS 11 148 149, Linux 8 398 687. Each was unzipped and
+  carries the binary it should: `ALLHAILPAN Studio.exe`, `ALLHAILPAN
+  Studio.app/Contents/MacOS/ALLHAILPAN Studio` and `ALLHAILPAN Studio`. An empty
+  or stray archive would have passed a count and a size.
+- **ASIO read out of the Windows job's own log**, not off a green tick: `-- ASIO
+  support enabled from D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK`
+  at 12:33:01Z, with the SHA-256 check above it.
+- **The body is 25 992 characters and was compared against the file character
+  for character.** `awk '/^## Since / { if (++seen > 1) exit }'` over
+  `RELEASE_NOTES.md` plus the footer line reproduces the published body exactly,
+  with no CRLF in it, so the 12-18 entry's warning about measuring the file
+  instead of the body does not bite here. It ends on the link to the history
+  rather than mid sentence, and it is 20 per cent of the cap rather than over
+  it. The workflow's own check printed the same 25 992 in the Windows job.
+- **The macOS job re-attaching did not disturb it.** That job runs the body step
+  and the attach step too, so the published body was pulled again after 13:28
+  and diffed against the copy taken at 12:40: identical.
+- Not a draft, not a pre-release, tag `v0.17.0` on `3fddab0`, named `ALLHAILPAN
+  Studio v0.17.0`.
+
+**One fault found in the notes before dispatching, and it is a consequence of
+the truncation fix that nobody wrote down.** The body is now the preamble plus
+the newest `## Since` section, and **the summary paragraph at the top of the
+file is inside that preamble**, so it is the first thing anybody reads in every
+release body from now on. It was still leading with v0.15.0's per send panner:
+v0.16.0 shipped three changes and not one of them ever reached it, because the
+rule to update it is in the agent's job description and the three nights that
+deferred had no reason to touch it. v0.17.0 would have opened by telling a
+reader about work from two releases back. Fixed in `3fddab0`, which leads with
+the delay line fix and the instrument offset and adds a `Below that, from
+v0.16.0` tier for the duplicate, the timing offset and the send switch.
+**Whoever cuts the next one: the summary paragraph is shipped text, not an
+index**, and the version tiers under it have to be right as well.
+
+**What is still not covered, stated here because the notes say it too.** The
+retrigger on the instrument offset cannot be measured in this repository:
+nothing in `Tests/` hears anything, and moving the slider under a hand while the
+transport rolls will release a held note. The notes say to set the figure with
+the transport stopped. And nothing in either change has been through a long
+session on real hardware, which is the standing limitation the notes carry.
+
 ## Standing note: the compensation line fix is proved on all three platforms
 
 Run 8c0c25e on `fix/compensation-line-flush`, which is the exact tree that was
