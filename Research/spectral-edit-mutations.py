@@ -44,8 +44,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 FLAGS = [
     "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter",
-    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-    "-fno-sanitize-recover=undefined", "-D_GLIBCXX_ASSERTIONS", "-pthread",
+    "-fsanitize=address,undefined,float-cast-overflow", "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=undefined,float-cast-overflow",
+    "-D_GLIBCXX_ASSERTIONS", "-pthread",
 ]
 
 TESTS = ["SpectralEditTest.cpp"]
@@ -271,6 +272,23 @@ MUTATIONS = [
         break;
     }'''),
 
+    # ---- the guard this night's fault was in --------------------------------
+    ("a box missing one edge is not refused",
+     "exactly the fault this night found: the axis with an edge builds a ramp to "
+     "within a ten thousandth of full depth and then drops to nothing at that edge",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
+     "    if (std::isnan (low) && std::isnan (high))\n        return 0.0;"),
+
+    ("the guard on a missing edge is removed altogether",
+     "the header as it stood before this night",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
+     "    if (false)\n        return 0.0;"),
+
+    ("a box missing an edge is taken as fully covered",
+     "a degenerate drag wipes the clip rather than leaving it alone",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 1.0;"),
+
     # ---- the documented default --------------------------------------------
     ('the default gain takes the band out entirely',
      'the default is the one the comment above it says is rarely what is wanted',
@@ -278,10 +296,32 @@ MUTATIONS = [
      '    double gain = 0.0;'),
 ]
 
-# Survivors that are a genuine no-op rather than a gap, with the reason. Filled
-# in as the run justifies each one; anything surviving that is not in here is a
-# gap in the test.
-EXPECTED_SURVIVORS = {}
+# Survivors that are a genuine no-op rather than a gap, with the reason.
+# Anything surviving that is not in here is a gap in the test.
+EXPECTED_SURVIVORS = {
+    "the early out on the time ramp is removed":
+        "its condition implies the product below it is zero, so taking it out reaches the "
+        "same return by the same arithmetic. It was worth trying because an early out on a "
+        "NaN would not be a no-op, and this one looks like one: it is not, because no "
+        "coverage can be a NaN now that a box with an edge that is not a number is refused "
+        "outright.",
+
+    "the near edge is rounded up rather than down":
+        "flooring the near edge is pure margin. The frame at the ceiling is the first one at "
+        "or after the fade begins, so every frame with any coverage at all is already inside "
+        "the walk, and the one the floor adds is multiplied by exactly one. Measured over "
+        "1272639 frame and bin positions across 4000 random regions, sizes, hops and rates: "
+        "the worst departure from a multiplication by one in the frames the floor adds is "
+        "0.000e+00, which is what the comment above those bounds claims and nothing had "
+        "checked.",
+
+    "the far edge is rounded down rather than up":
+        "the same the other way round, and for the same reason: the bin at the floor is the "
+        "last one at or below the top of the fade, so the bin the ceiling adds is outside it "
+        "and is multiplied by exactly one. Measured over 36843 positions, worst departure "
+        "0.000e+00. Fewer positions than the near edge because the top of a fade is usually "
+        "past Nyquist, where the floor and the ceiling clamp to the same bin.",
+}
 
 
 def run_one(index):

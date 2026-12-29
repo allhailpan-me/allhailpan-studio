@@ -24,18 +24,38 @@
     one domain is convolving in the other, and the transform of a rectangle is
     a Dirichlet kernel, which does not decay quickly: the edit rings across
     the whole analysis window, so a notch taken out of one note smears a tick
-    over the whole frame it lived in. Across time it is the same argument a
-    quarter turn round. A bin that is on in one frame and off in the next is a
-    step in that bin's envelope, and a step has energy at every frequency, so
-    switching a band off abruptly sprays a click up and down the spectrum.
+    over the whole frame it lived in.
 
-    The standard remedy is to taper the mask rather than switching it, and
-    that is what `regionGainAt` does: a raised cosine ramp from untouched to
-    the requested gain, over a width the caller chooses, on all four sides.
-    The cost is that the edit is a little less surgical than the box drawn on
-    the screen, which is the right way round: a repair that reaches slightly
-    too far is a repair, and one with a hard edge is a new artefact standing
-    where the old one was.
+    The remedy is to taper the mask rather than switching it, and that is what
+    `regionGainAt` does: a raised cosine ramp from untouched to the requested
+    gain, over a width the caller chooses, on all four sides. Measured at 48
+    kHz with a 2048 point window, a hard edge leaves the edit ringing 33.6 dB
+    below the impulse that provoked it and 400 Hz of taper leaves it 66.7 dB
+    below, and `Tests/SpectralEditTest.cpp` asserts that table rather than
+    taking this paragraph's word for it. The cost is that the edit is a little
+    less surgical than the box drawn on the screen, which is the right way
+    round: a repair that reaches slightly too far is a repair, and one with a
+    hard edge is a new artefact standing where the old one was.
+
+    The two fades across time are NOT that argument a quarter turn round,
+    which is what this comment used to claim, and the difference is worth
+    knowing before anybody reaches for the time fade to fix a tick. A bin that
+    is on in one frame and off in the next cannot be a step in the output.
+    Every output sample is a sum of the frames whose windows reach it, four of
+    them at the default hop, each tapered by the synthesis window on the way
+    out, so the fastest a bin's contribution can change is a window length
+    however abruptly the mask switches: weighted overlap-add has already
+    applied a raised cosine before anybody asks for one. Measured, a band
+    taken out of a tone over a stretch of time puts no more energy away from
+    that tone with no time taper at all than the unedited tone's own leakage
+    carries, at either end of the range of hops `Spectrogram` allows, and the
+    fall into the edit takes about thirty milliseconds and never comes back
+    up whatever the fade is set to.
+
+    So the time fade is not there for smoothness. It is there for reach: how
+    far either side of the box the repair starts pulling the material down,
+    which is a judgement about the performance rather than about the
+    transform, and is why it is in seconds.
 
     Two deliberate choices beyond that.
 
@@ -66,13 +86,22 @@ struct SpectralRegion
     double gain = 0.125;
 
     /** How far either side of the region, in time, the gain ramps between
-        untouched and `gain`. The useful floor is the length of one analysis
-        window: ramping faster than the analysis can resolve asks the frames
-        to do something they cannot represent. */
+        untouched and `gain`, and so how far either side of the box the repair
+        reaches.
+
+        Any width reaches, including one well under a window: 50 ms of fade
+        starts pulling the material down 50 ms early whatever the analysis
+        size. What no width can do is sharpen the transition, because the
+        synthesis window has already spread it over a window length. So this
+        is a control over where the repair begins and not over how clean its
+        edge is, and the default is short because reaching into the phrase
+        either side of a cough costs more than it buys. */
     double timeFadeSeconds = 0.02;
 
-    /** The same either side in frequency. A few bins wide is enough; the
-        useful floor is the spacing of one bin. */
+    /** The same either side in frequency, and this one is the fade that
+        decides whether the edit rings. A few bins wide is enough; the useful
+        floor is the spacing of one bin, which is 23.4 Hz at 2048 points and
+        48 kHz, and the default sits just above it. */
     double frequencyFadeHertz = 50.0;
 };
 

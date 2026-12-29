@@ -49,9 +49,26 @@ CXX="${CXX:-g++}"
 # counter member sitting after the array, and both passed the whole sanitized
 # suite. So did removing the bounds guard in voiceFinished. With this flag all
 # three abort on the line that did it.
+# float-cast-overflow is named separately because GCC does not put it in
+# -fsanitize=undefined, and nor does -fno-sanitize-recover=undefined cover it.
+# So converting a double outside the range of an int, or a NaN, to an int was
+# undefined behaviour that the whole of this suite was blind to: it quietly
+# yields the most negative int and nothing says a word.
+#
+# That is worth more than it sounds, because a compiler is also free to
+# evaluate that conversion itself. SpectralEdit.h clamps a dragged position
+# before converting it, for exactly this reason, and a mutation that moved the
+# clamp to after the conversion survived the test that was written to catch
+# it: the check passed literals, GCC folded the undefined conversion at
+# compile time, saturated it, and arrived at the right answer. At run time the
+# same code lands on bin zero instead of the last bin, which is a repair
+# applied at the other end of the spectrum. So a check of this kind has to
+# launder its inputs through a volatile as well, and the flag is what catches
+# the cases nobody thought to launder.
 flags=(-std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter
-       -fsanitize=address,undefined -fno-omit-frame-pointer
-       -fno-sanitize-recover=undefined -D_GLIBCXX_ASSERTIONS -pthread)
+       -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer
+       -fno-sanitize-recover=undefined,float-cast-overflow
+       -D_GLIBCXX_ASSERTIONS -pthread)
 
 # Halting on the first undefined behaviour rather than carrying on means the
 # exit code is trustworthy. Leak detection stays on; these are small programs

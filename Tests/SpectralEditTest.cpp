@@ -123,6 +123,20 @@ static double bandEnergy (const std::vector<float>& signal, double low, double h
     return total;
 }
 
+/** Hands a value back as something the optimiser cannot see through.
+
+    Needed wherever a check feeds a number into arithmetic that would be
+    undefined if the code under test were wrong. A compiler is free to
+    evaluate undefined behaviour at compile time and is under no obligation to
+    reproduce what the processor would do at run time, so a literal can make a
+    broken function look sound. */
+static double runtime (double value)
+{
+    volatile double held = value;
+
+    return held;
+}
+
 static double decibels (double ratio)
 {
     return 10.0 * std::log10 (std::max (ratio, 1.0e-30));
@@ -353,6 +367,33 @@ static void theRampIsSmoothAndGoesTheRightWay()
     // With no fade asked for, the mask is the box and nothing outside it.
     check (spectralRegionCoverage (99.0, low, high, 0.0) == 0.0, "a region with no fade bled outside itself");
     check (spectralRegionCoverage (150.0, low, high, 0.0) == 1.0, "a region with no fade lost its middle");
+
+    // And its own edges, which only a region with no fade can get wrong: with a
+    // fade the edge falls through into the ramp at a distance of nothing and
+    // comes back fully covered anyway, so the inclusive comparison is load
+    // bearing at exactly one setting. A spectral selection that snaps to the
+    // grid puts an edge on a bin centre or a frame time every time it is
+    // dragged, which is the case that reaches this.
+    check (spectralRegionCoverage (low, low, high, 0.0) == 1.0,
+           "a region with no fade did not cover its own bottom edge");
+    check (spectralRegionCoverage (high, low, high, 0.0) == 1.0,
+           "a region with no fade did not cover its own top edge");
+
+    // A position that is not a number is untouched, which is the reason the
+    // comparison against the fade is written in the negative. Checked on the
+    // ramp directly because nothing reaching it through `applySpectralRegion`
+    // can get there: a frame time and a bin frequency are always numbers, and
+    // a box with an edge that is not a number is refused above. This is a
+    // public function and its comment makes the claim, so the claim is pinned
+    // here rather than left to the one caller that cannot exercise it.
+    const double notANumber = std::nan ("");
+
+    check (spectralRegionCoverage (notANumber, low, high, fade) == 0.0,
+           "a position that is not a number is covered rather than left alone");
+    check (spectralRegionCoverage (notANumber, low, high, 0.0) == 0.0,
+           "a position that is not a number is covered by a region with no fade");
+    check (regionGainAt (SpectralRegion(), notANumber, notANumber) == 1.0,
+           "a point of the plane that is not a number is edited rather than left alone");
 }
 
 static void thePhaseIsLeftWhereItWasFound()
@@ -698,6 +739,17 @@ static void theBoundsOnlyDecideWhatIsVisited()
         region.timeFadeSeconds = unit (rng) * 0.3 * span;
         region.frequencyFadeHertz = unit (rng) * sampleRate * 0.05;
 
+        // Every seventh one asks for a fade below nothing, which a fader
+        // dragged past its own bottom gives. Both the bounds and the mask have
+        // to read that as no fade, and they clamp it separately, so a fade
+        // left unclamped in one of them narrows the walk inside the box it was
+        // drawn as and leaves part of the box unedited.
+        if (trial % 7 == 0)
+        {
+            region.timeFadeSeconds = -region.timeFadeSeconds;
+            region.frequencyFadeHertz = -region.frequencyFadeHertz;
+        }
+
         // Every fifth one handed over back to front, which is what a box
         // dragged up and to the left produces.
         if (trial % 5 == 0)
@@ -764,39 +816,56 @@ static void theBoundsOnlyDecideWhatIsVisited()
     applied somewhere else entirely. */
 static void aPositionOffTheEndClampsToTheEndItRanPast()
 {
-    const double huge = 1.0e300;
-    const double notANumber = std::nan ("");
+    // Every position here goes through `runtime` first, and that is not
+    // decoration. Written as a literal, the clamp-after-the-conversion version
+    // of this function is folded by the compiler, which evaluates the
+    // undefined conversion itself, saturates it, and arrives at the right
+    // answer. The first version of this check passed literals and reported
+    // that breakage as surviving: it was testing the constant folder and not
+    // the function. In the studio a position is always a runtime value,
+    // because it comes from a time or a frequency somebody dragged.
+    const double notANumber = runtime (std::nan (""));
 
-    check (SpectralEditDetail::toIndex (huge, 1025) == 1024,
+    check (SpectralEditDetail::toIndex (runtime (1.0e300), 1025) == 1024,
            "a position far above the last bin does not clamp to the last bin");
-    check (SpectralEditDetail::toIndex (1.0e18, 1025) == 1024,
+    check (SpectralEditDetail::toIndex (runtime (1.0e18), 1025) == 1024,
            "a position past the range of an int does not clamp to the last bin");
-    check (SpectralEditDetail::toIndex (-huge, 1025) == 0,
+    check (SpectralEditDetail::toIndex (runtime (-1.0e300), 1025) == 0,
            "a position far below the first bin does not clamp to the first");
     check (SpectralEditDetail::toIndex (notANumber, 1025) == 0,
            "a position that is not a number does not clamp to the first bin");
-    check (SpectralEditDetail::toIndex (3.7, 1025) == 3,
+    check (SpectralEditDetail::toIndex (runtime (3.7), 1025) == 3,
            "a position inside the range is not taken to the bin it falls in");
-    check (SpectralEditDetail::toIndex (0.0, 1025) == 0, "the first bin is not reachable");
-    check (SpectralEditDetail::toIndex (1024.0, 1025) == 1024, "the last bin is not reachable");
-    check (SpectralEditDetail::toIndex (5.0, 0) == 0, "an empty container does not give a zero index");
-    check (SpectralEditDetail::toIndex (5.0, 1) == 0, "a container of one does not give a zero index");
+    check (SpectralEditDetail::toIndex (runtime (0.0), 1025) == 0, "the first bin is not reachable");
+    check (SpectralEditDetail::toIndex (runtime (1024.0), 1025) == 1024, "the last bin is not reachable");
+    check (SpectralEditDetail::toIndex (runtime (5.0), 0) == 0,
+           "an empty container does not give a zero index");
+    check (SpectralEditDetail::toIndex (runtime (5.0), 1) == 0,
+           "a container of one does not give a zero index");
 
-    // And in range for anything at all, which is what keeps the walk inside the
-    // frame store.
+    // In range for anything at all, which is what keeps the walk inside the
+    // frame store, and on the correct side when it runs off one.
     std::mt19937 rng (7);
     std::uniform_real_distribution<double> wide (-1.0e12, 1.0e12);
 
     for (int i = 0; i < 20000; ++i)
     {
         const int count = 1 + (int) (rng() % 4096u);
-        const double position = i % 7 == 0 ? wide (rng) * 1.0e290 : wide (rng);
+        const double position = runtime (i % 7 == 0 ? wide (rng) * 1.0e290 : wide (rng));
         const int index = SpectralEditDetail::toIndex (position, count);
 
         if (index < 0 || index >= count)
         {
             fail ("toIndex gave " + std::to_string (index) + " for a container of "
                   + std::to_string (count));
+            break;
+        }
+
+        if (position > (double) count && index != count - 1)
+        {
+            fail ("toIndex gave " + std::to_string (index) + " for a position of "
+                  + std::to_string (position) + " past the end of a container of "
+                  + std::to_string (count) + ", which is the wrong end to land on");
             break;
         }
     }
@@ -1079,8 +1148,17 @@ static void anUnpreparedSpectrogramIsLeftAlone()
     check (spectrogram.prepare (fftSize, fftSize / 4, rate), "a sound size was refused");
     spectrogram.analyse (input.data(), length);
 
-    const double was = std::abs (spectrogram.frame (4)[42]);
-    check (was > 1.0e-9, "the bin this check reads was already empty before it started");
+    // Bin 0 and not some bin in the middle. With `fftSize` set to nothing by
+    // the failed prepare, `binToHertz` answers zero for every bin and
+    // `hertzToBin` answers zero for every frequency, so an edit that got past
+    // the guard would walk bin 0 of every frame and nothing else. A check that
+    // read bin 42 reported that breakage as surviving.
+    std::vector<double> was ((size_t) spectrogram.getNumBins());
+
+    for (int b = 0; b < spectrogram.getNumBins(); ++b)
+        was[(size_t) b] = std::abs (spectrogram.frame (4)[b]);
+
+    check (was[0] > 1.0e-9, "the bin this check reads was already empty before it started");
 
     // 1000 is not a power of two, so this fails and leaves the frames where
     // they are while reporting that there is nothing prepared.
@@ -1097,8 +1175,10 @@ static void anUnpreparedSpectrogramIsLeftAlone()
 
     applySpectralRegion (spectrogram, everything);
 
-    check (std::fabs (std::abs (spectrogram.frame (4)[42]) - was) < 1.0e-15,
-           "an edit reached the frames of a spectrogram that reports itself unprepared");
+    for (int b = 0; b < spectrogram.getNumBins(); ++b)
+        check (std::fabs (std::abs (spectrogram.frame (4)[b]) - was[(size_t) b]) < 1.0e-15,
+               "an edit reached bin " + std::to_string (b)
+               + " of a spectrogram that reports itself unprepared");
 }
 
 //==============================================================================
