@@ -76,20 +76,20 @@ EARLY = "        if (ring.getNumChannels() >= numChannels && size >= wanted)"
 
 INFLIGHT = "        const int inFlight = oldSize > 0 ? juce::jmin (delay, oldSize - 1) : 0;"
 
-HISTORY_SIZE = ("        std::vector<float> history ((size_t) inFlight"
+HISTORY_SIZE = ("        carried.assign ((size_t) inFlight"
                 " * (size_t) juce::jmax (0, oldChannels), 0.0f);")
 
 CAPTURE_BODY = """                int pos = writePos - d;
                 if (pos < 0)
                     pos += oldSize;
 
-                history[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)] = line[pos];"""
+                carried[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)] = line[pos];"""
 
 RESTORE_BODY = """                int pos = writePos - d;
                 if (pos < 0)
                     pos += size;
 
-                line[pos] = history[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)];"""
+                line[pos] = carried[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)];"""
 
 CAPTURE_HEAD = """        for (int ch = 0; ch < oldChannels; ++ch)
         {
@@ -167,7 +167,7 @@ MUTATIONS = [
      "the audio in flight copied to index zero rather than to its own distance back from the write position",
      RESTORE_BODY,
      "                line[(size_t) (inFlight - d)]"
-     " = history[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)];"),
+     " = carried[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)];"),
 
     ("the write position restarts before the restore",
      "the write position moved across a grow, which the header says must not happen",
@@ -209,13 +209,13 @@ MUTATIONS = [
     ("the history holds one channel",
      "every channel's history written into room for one, which the restore then reads strided",
      HISTORY_SIZE,
-     "        std::vector<float> history ((size_t) inFlight, 0.0f);"),
+     "        carried.assign ((size_t) inFlight, 0.0f);"),
 
     ("the history is not strided by channel",
      "every channel's history written over channel zero's",
      CAPTURE_BODY,
-     CAPTURE_BODY.replace("history[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)]",
-                          "history[(size_t) (d - 1)]")),
+     CAPTURE_BODY.replace("carried[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)]",
+                          "carried[(size_t) (d - 1)]")),
 
     ("the capture runs over the new channel count",
      "channels that do not exist in the old ring read out of it",

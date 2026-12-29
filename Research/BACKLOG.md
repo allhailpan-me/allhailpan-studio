@@ -514,7 +514,18 @@ already shipped, rather than a gap in something being added, and because it
 wants the same look at whether anything else in that element is in the same
 position.
 
-## Open question: a graph recompute clears every delay line in the mixer, and now the slot blends too
+## ANSWERED on 2026-12-29: a graph recompute clears every delay line in the mixer, and now the slot blends too
+
+**Answered by the 2026-12-29 entry below.** `prepare` returns without touching
+the ring when the room asked for is room it already has, and carries the audio
+in flight across when the ring must grow. The three places that genuinely want
+the clearing ask for it, and the lines the mixing loop will not process are
+emptied as they go out of use. What the question said below about the fix being
+a change to that header and a test over the device sizes as well as the delays
+was right. What it did not know is that the clearing was holding up a second
+thing, which is a line nobody was processing; that is in the entry.
+
+The original question follows, unchanged.
 
 `LatencyDelay::prepare` resets its ring on every call and `AudioEngine::updateLatency`
 calls it on every align it owns, so any recompute of the compensation graph,
@@ -1502,6 +1513,153 @@ than to `prepare`, with its own measurement of the step it bounds, and bundling
 it in here would mean shipping two behaviours under one test run. It is named in
 "still to do" rather than quietly skipped. What is fixed tonight is the clearing
 that nothing asked for.
+
+### What the mutation testing found, which was four gaps in the test
+
+33 mutations of `Source/LatencyDelay.h`, 26 caught, 7 survived, every survivor
+with an argument and a side by side sweep of 40000 randomised configurations
+behind it. The harness is `Research/latency-line-flush-mutations.py` and it runs
+both `LatencyDelayTest` and `SlotMixDryLegTest` against each mutation, because
+the second measures the same line. Nine of the catches are the sanitizers or
+`_GLIBCXX_ASSERTIONS` rather than an assertion, which is what CLAUDE.md says to
+expect: a plain `-O2` harness would have called those survivors.
+
+Four mutations survived the test as it stood and none of them was a no-op, so
+the test was weaker than it looked rather than the code being wrong:
+
+- **Nothing ever asked for more room than it had while the channel count was
+  already enough**, so `||` for `&&` in the early return, and dropping the size
+  term, were invisible. That is not cosmetic: `setDelay` can only clamp to the
+  room it finds, so the line ends up quietly short and every path through it
+  runs early by the difference.
+- **The two figures never moved in opposite directions.** A strip split to three
+  buses while a limiter switches off, or folded back while one switches on.
+  Letting the ring shrink and letting the channel count shrink differ from the
+  real code only in that combination, and both are reads outside the ring.
+- **`setDelay`'s clamp to `size - 1` looked like slack and is load bearing.** A
+  delay equal to the whole ring delays correctly on its own, so raising the
+  clamp by one passes everything that does not grow afterwards. The capture is
+  bounded by `oldSize - 1`, so at a delay of `oldSize` the oldest reachable
+  sample is exactly the one it cannot see, and a grow drops one sample out of
+  the middle of the stream.
+- **Identical audio is not the whole of what `prepare` claims.** A prepare that
+  re-lays the ring and puts the same samples back at the same distances is
+  identical sample for sample and still allocates under the graph lock. No
+  comparison of two output streams can see it, so the test counts storage
+  touches in the stub and requires zero across 200 no-op recomputes, and then
+  requires a real grow to register, or the zero would be a measurement of
+  nothing.
+
+Also found: the test stub's `AudioBuffer::setSize` was kinder than JUCE's, which
+does nothing at all when neither dimension moved. The stub rebuilt zeroed
+storage whatever it was asked, which made `prepare`'s explicit `ring.clear()`
+unnecessary in the test while leaving it necessary in the application.
+
+### What the audit found, and the worst of it was a line nobody was processing
+
+The auditor reproduced the mutation run, read the real JUCE headers for every
+API claim, and wrote two probes against the shipped header, including an
+exhaustive small state sweep of 149688 comparisons with no divergence. The
+re-lay arithmetic survived. The inventory did not.
+
+**One high severity fault, which would have shipped.** The question asked of
+every call site was "does the audio in flight belong to a moment that is no
+longer being played", and that is the right question for a line that is
+processed every block. Two of them are not processed every block, and nothing
+in the diff had noticed:
+
+- `mixChannelOutput` returns after its bus loop, so a channel's own `align` is
+  not processed at all while the channel is split to its buses.
+- The bus branch is the only caller of `busAlign[b].process`, and
+  `LatencyGraph::compute` does not even publish a `busDelay` for an unsplit
+  channel, so while the split is off those lines are not prepared, not given a
+  delay and not processed.
+- A channel with no instrument is skipped before either is reached.
+
+A line on an exit that is not taken does not drain. It is frozen, holding what
+it held when it went out of use, for as long as it stays out of use, which can
+be minutes. `prepare`'s unconditional reset was the only thing emptying it, and
+it emptied it at exactly the moment the line came back into use. Measured
+against the shipped header at the real figures, folding a split drum machine to
+stereo and splitting it again replayed 4096 samples of audio from before the
+fold at full level on top of the current mix, which is 85.3 ms at 48 kHz, and
+against `main` it replayed nothing. It is the fault `SlotMix::canSkipDryTap`
+already names for the dry leg, "a fragment of the right strip from an arbitrary
+time ago", one level up.
+
+The overclaim is what hid it. This entry's own first draft said `updateLatency`
+"prepares every line it owns", and so did the comment in `LatencyDelay.h` and
+the one in `PluginLatencyWatch.h`. It does not: not a bus align of an unsplit
+channel, and not `insertSlots[0].align` at all. All three sentences now say
+which lines, and the remedy is one rule rather than a list of gestures: **a line
+the mixing loop will not process is emptied, every time the graph is
+recomputed**, which runs on the gesture that takes the line out of use and
+therefore leaves it empty for the gesture that brings it back.
+
+**One behaviour change reversed, and the audit's arithmetic is why.** The first
+version of this change left the slot dry legs alone at both ends of an offline
+render, arguing from the locate path that a dry leg lines up against its own
+plugin rather than against other paths, so clearing one leg of a blend and not
+the other is a dip of the dry proportion. The mechanism is right and the
+conclusion was backwards. At a locate the transport resumes into real material
+in both legs, so a dip is a dip of the music. At either boundary of a render
+there is no render material in either leg yet, so the only thing the blend can
+dip is leaked live session audio: cleared, the front of the file carries one
+minus the mix of the tail through the plugin, and left alone it carries that
+plus the mix of the tail raw, which sums to all of it. At a third of blend that
+is 3.5 dB more of the leak and at a half it is 6 dB more, for the same duration.
+Dipping it is the better of two bad options, so both ends of a render now clear
+the dry legs, which is also what the old side effect did.
+
+**Three stale comments, which is this project's named failure mode and was in
+the diff's own category.** `setSend` pointed at a paragraph that had been
+rewritten into the past tense and still described what it said. `SlotMix.h`
+stated the flush as a current fact at the top and corrected it four hundred
+words later, where everywhere else in this repository the correction goes where
+the claim is. And one sentence in the latency watch still called the comparison
+"a requirement rather than a saving" next to the new text downgrading it to a
+guard on cost. The auditor checked the downgrade itself and found it honest:
+without the comparison, a recompute reads the same figures, `setDelay` finds the
+same numbers, `prepare` returns early and `updateSolo` is idempotent, so what is
+left is the lock hold and a reallocation on a genuine grow.
+
+**Two lower severity notes, both acted on.** Re-pointing a channel or a bus at
+another insert no longer dropped the line, while `setSend` drops a send's line on
+a destination change three hundred lines away and writes down why. That was
+decided by accident and the opposite way, so both now drop the line when the
+destination really moved. And swapping one instrument for another left the
+channel's line holding the previous instrument's tail, which the new rule does
+not cover because a channel with a plugin is heard before and after; that one
+drops the line where the plugin is replaced.
+
+**The allocation under the graph lock**, which the auditor graded as a missed
+free win rather than a fault. The history carried across a grow was a local
+vector, so a grow event was about 350 allocator round trips under the lock the
+audio thread is only trying for, on top of the 350 resizes. It is a member now
+and assigned rather than declared, which is the discipline CLAUDE.md already
+states for this critical section.
+
+### Still to do, and named rather than quietly skipped
+
+- **A delay that moves still clears its line, where Ardour fades.** `setDelay`
+  flushes, which VST 3 documents as an expected consequence on the path whose
+  latency changed, and Ardour does better: it fades out over at most 128 samples
+  (`FADE_LEN`, `delayline.cc:59`), inserts exactly the difference as silence and
+  fades the incoming block back in, and crossfades the other way when the delay
+  shrinks. That is a change to `setDelay` with its own measurement of the step
+  it bounds, which is a night of its own.
+- **Nothing flushes a hosted plugin around a render**, so the first `reported`
+  samples of a bounce carry the live session's tail through the wet leg of any
+  blended slot whatever the dry leg does. The audit named it while working out
+  the paragraph above. The engine already has `forEachPlugin` and
+  `resetInstruments` calls `reset()` on every instrument, so the mechanism
+  exists; what is missing is the decision about whether a bounce should start
+  from a flushed mixer, which is a question about exports rather than about
+  delay lines.
+- **A recompute that changes nothing still walks the whole graph with the graph
+  lock held**, and can still reallocate every ring in the mixer on the one input
+  that grows them. Ardour runs a dry pass first and never takes its process lock
+  when nothing moved (`session.cc:7678-7679`). This studio has no equivalent.
 
 ---
 

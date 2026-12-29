@@ -1045,6 +1045,71 @@ static void randomRecomputes()
         std::printf ("  (%d failures in total, first few shown)\n", reported);
 }
 
+static void aLineLeftUnprocessedKeepsWhatItHeld()
+{
+    std::printf ("a line that stops being processed keeps what it held\n");
+
+    // This one is here to be read as much as to be run, because it pins the
+    // reason the engine has to empty a line that goes out of use, and an audit
+    // found that reason missing after prepare stopped doing it by accident.
+    //
+    // `mixChannelOutput` has three exits and each runs a different set of
+    // these lines: a channel with no instrument runs none of them, a split
+    // channel runs its bus lines and not its own, and an unsplit channel runs
+    // its own and not the bus lines. A line on an exit that is not taken is not
+    // processed at all, so it does not drain. It is frozen, and it stays frozen
+    // for as long as that exit is not taken, which is for as long as somebody
+    // leaves a drum machine folded to stereo.
+    //
+    // The delay line cannot know that and must not try to: a gap in processing
+    // is exactly what a paused transport is, and a line that emptied itself
+    // whenever nobody called it would lose the audio either side of every
+    // locate. So this check asserts the hazard rather than a remedy, which is
+    // that what goes into a line comes back out whenever processing resumes,
+    // however long the gap, and however many times the graph was recomputed
+    // during it. `AudioEngine::updateLatency` is where the answer lives: it
+    // resets the lines the mixing loop will not process, every time it runs.
+    const int delaySamples = 4096;
+
+    LatencyDelay line;
+    line.prepare (2, delaySamples, 512);
+    line.setDelay (delaySamples);
+
+    // Something recognisable goes in, and less of it than the delay, so all of
+    // it is still inside the line when processing stops.
+    const auto loud = std::vector<float> (2048, 7.0f);
+    const auto out  = runThroughWithRooms (line, loud, { 512 }, {}, 0, 2);
+
+    for (float s : out)
+        check (s == 0.0f, "the line gave something back before its delay was up");
+
+    // Now nothing processes it for a long time, while the graph is recomputed
+    // over and over, which is what a mix session does.
+    for (int i = 0; i < 500; ++i)
+        line.prepare (2, delaySamples, 512);
+
+    // And it comes back. Every sample of it, at full level.
+    const std::vector<float> quiet (delaySamples, 0.0f);
+    const auto resumed = runThroughWithRooms (line, quiet, { 512 }, {}, 0, 2);
+
+    size_t survived = 0;
+    for (float s : resumed)
+        if (s == 7.0f)
+            ++survived;
+
+    check (survived == loud.size(),
+           "a line left alone gave back " + std::to_string (survived) + " of "
+               + std::to_string (loud.size()) + " samples, so the engine's own reset is what"
+               " has to empty a line that goes out of use");
+
+    // And `reset` is the thing that empties it, which is what the engine calls.
+    line.reset();
+    const auto afterReset = runThroughWithRooms (line, quiet, { 512 }, {}, 0, 2);
+
+    for (float s : afterReset)
+        check (s == 0.0f, "reset did not empty the line");
+}
+
 int main()
 {
     std::printf ("latency delay\n");
@@ -1067,6 +1132,7 @@ int main()
     aRecomputeCanMoveTheTwoFiguresOppositeWays();
     aGauntletOfRecomputesIsInaudible();
     randomRecomputes();
+    aLineLeftUnprocessedKeepsWhatItHeld();
 
     if (failures > 0)
     {

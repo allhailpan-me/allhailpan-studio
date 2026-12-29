@@ -241,8 +241,14 @@ private:
         plainly rather than leaving an overclaim standing. The reason was in
         `LatencyDelay::prepare`: it called `reset()` unconditionally, whether or
         not it had resized anything, and the engine's recompute calls `prepare`
-        on every channel align, every bus align, every insert align and every
-        send align each time it runs. So a recompute cleared every compensated
+        on every channel align, every insert align from 1 upward, every send
+        align and the bus aligns of a channel that is split, each time it runs.
+        Written out that precisely because the loose version of this sentence,
+        "every line it owns", is where a real fault hid: a bus align is not
+        prepared at all while its channel is unsplit, and a line that nothing
+        prepares and nothing processes keeps what it held until it comes back
+        into use. The rule that empties those is in `AudioEngine::updateLatency`
+        beside the loop that prepares them. So a recompute cleared every compensated
         path in the mixer, punching a hole of up to the delay's own length in
         each. `prepare` now returns without touching the ring when the room
         asked for is room it already has, so a recompute that arrives at the

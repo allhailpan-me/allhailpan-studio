@@ -21,7 +21,7 @@ public:
         MAKES ROOM, AND NOTHING ELSE. This used to reset unconditionally, and
         that one line was audible across the whole studio.
 
-        `AudioEngine::updateLatency` prepares every line it owns on every
+        `AudioEngine::updateLatency` prepares the lines it owns on every
         recompute of the compensation graph, and a recompute is caused by
         loading or removing a plugin, bypassing an effect, moving a channel to
         another insert, changing a send destination, arming an input, a
@@ -94,14 +94,23 @@ public:
         // read back. Anything older is stale by definition and must not come
         // back out at the new size.
         //
-        // This allocates, on the message thread, while the graph lock is held.
-        // So does the resize below it, by a great deal more: this is `delay`
-        // samples a channel against a ring of `delay + block + 1`. It happens
-        // only where the ring really is growing, which is the case that was
-        // always allocating.
+        // Held as a member and assigned rather than declared here, which is the
+        // discipline CLAUDE.md already states for this critical section:
+        // updateLatency "reuses one Setup and one Result, held as members,
+        // because it runs with the graph lock held and the audio thread only
+        // ever tries that lock". A grow event walks every line in the mixer, so
+        // a local here would be about 350 allocator round trips under that lock
+        // on top of the 350 resizes. Assigning a member reallocates only when
+        // this line has never had to carry as much across before, and never
+        // again after that.
+        //
+        // The resize below still allocates and always did: this is `delay`
+        // samples a channel against a ring of `delay + block + 1`, so the
+        // carried history is the smaller of the two by some way. An audit asked
+        // for this.
         const int inFlight = oldSize > 0 ? juce::jmin (delay, oldSize - 1) : 0;
 
-        std::vector<float> history ((size_t) inFlight * (size_t) juce::jmax (0, oldChannels), 0.0f);
+        carried.assign ((size_t) inFlight * (size_t) juce::jmax (0, oldChannels), 0.0f);
 
         for (int ch = 0; ch < oldChannels; ++ch)
         {
@@ -113,7 +122,7 @@ public:
                 if (pos < 0)
                     pos += oldSize;
 
-                history[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)] = line[pos];
+                carried[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)] = line[pos];
             }
         }
 
@@ -140,7 +149,7 @@ public:
                 if (pos < 0)
                     pos += size;
 
-                line[pos] = history[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)];
+                line[pos] = carried[(size_t) ch * (size_t) inFlight + (size_t) (d - 1)];
             }
         }
     }
@@ -203,4 +212,9 @@ public:
 private:
     juce::AudioBuffer<float> ring;
     int size = 0, writePos = 0, delay = 0;
+
+    /** The audio in flight while the ring is being grown around it, by its
+        distance back from the write position. A member so that growing does
+        not allocate once per line per grow event, under the graph lock. */
+    std::vector<float> carried;
 };

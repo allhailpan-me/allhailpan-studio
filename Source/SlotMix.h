@@ -180,18 +180,26 @@
     said it anywhere, and because the deferral is right: the remedy is not to
     recompute during a take.
 
-    The same clearing happens on any recompute of the compensation graph, which
-    a bypass anywhere in the mixer causes, and the first version of this
+    THIS NO LONGER HAPPENS ON A RECOMPUTE, and the paragraph is kept because
+    the figures in it are what the fault cost and what a real flush still costs.
+    The clearing used to happen on any recompute of the compensation graph,
+    which a bypass anywhere in the mixer causes, and the first version of this
     paragraph said that cost was already paid because every compensated path is
-    cleared by the same event. An audit measured it and that is not true in one
+    cleared by the same event. An audit measured it and that was not true in one
     configuration, which is the configuration this control is most used in. A
     latent plugin on insert 0 and nothing else latent leaves every align in the
     mixer at a delay of zero, where `LatencyDelay::process` returns at once and
     flushing them is inaudible. This line is not at zero. So a mastering
-    limiter reporting 4096 samples in a master slot at half blend drops its dry
-    leg to silence for 85 ms at 48 kHz when somebody clicks a bypass on another
-    strip, which is the whole mix at half level for that long, on an action
-    that was silent before this control existed.
+    limiter reporting 4096 samples in a master slot at half blend dropped its
+    dry leg to silence for 85 ms at 48 kHz when somebody clicked a bypass on
+    another strip, which is the whole mix at half level for that long, on an
+    action that was silent before this control existed.
+
+    `LatencyDelay::prepare` was fixed instead: it returns without touching the
+    ring when the room asked for is room it already has, so a recompute that
+    arrives at the same delay for this leg leaves it exactly as it was. What
+    still clears is `reset`, where the audio in a line belongs to a moment that
+    is no longer being played, and `setDelay`, where the delay itself moves.
 
     One flush is 85 ms. A recompute arriving faster than the line refills is
     not, and that is the half an audit added: this line refills at one sample
