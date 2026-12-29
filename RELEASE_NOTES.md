@@ -77,6 +77,39 @@ written down where the transport is, not where you heard it, so if you print an
 instrument and drop the print back on a track routed to that same strip it will
 move twice. Print to a strip with no offset on it.
 
+**A bypass click no longer punches a hole in the rest of your mix.**
+
+If anything in the session looks ahead, which a mastering limiter, a linear
+phase equaliser and most spectral plugins do, then every track the studio was
+lining up behind it was being dropped to silence and refilled from nothing every
+time you touched a bypass button, armed a track, pointed a send somewhere else,
+switched a monitoring override or loaded a plugin anywhere in the mixer. On a
+track sitting behind 4096 samples of lookahead that is 85 ms of nothing, on a
+track you did not touch, because of a button you pressed on another one. On an
+effect blended with its Mix control it was worse: the untouched side of the
+blend is a delayed copy, so the blend could lose its dry half for the length of
+a gesture, and dragging a send fader used to set this off once a pixel.
+
+It was one line. The studio was emptying every delay line in the mixer whenever
+it worked out the delays again, even though it works out the same answer almost
+every time. It now leaves a line exactly as it is when nothing about it has
+changed, and when a line really does have to grow, which is what happens when a
+plugin asks for more lookahead than it did, it carries what is in flight across
+instead of throwing it away. There is nothing to switch on and nothing to set,
+and the places that really do have to start from silence, opening an audio
+device and either end of a bounce, still do.
+
+An audit of the change found a second one worth telling you about, because it is
+the same fault wearing different clothes. If you split a multi-output drum
+machine across several strips, fold it back to stereo, and split it again, the
+studio could hand you up to 85 ms of the drums as they were before the fold, at
+full level, on top of whatever is playing now, with any amount of time in
+between. It did the same the other way round, and it did it when you swapped one
+instrument for another or pointed a channel at a different strip. None of that
+was audible before this change only because the thing being fixed here was
+papering over it. It is fixed properly now: a path the mixer has stopped using
+is emptied as it stops being used, so there is nothing left in it to come back.
+
 ## Since v0.15.0
 
 **You can duplicate an effect now, with its settings, into another slot or onto
