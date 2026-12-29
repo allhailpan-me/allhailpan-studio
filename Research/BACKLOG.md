@@ -1,5 +1,20 @@
 # Research backlog
 
+## Standing note: the compensation line fix is proved on all three platforms
+
+Run 8c0c25e on `fix/compensation-line-flush`, which is the exact tree that was
+squashed into main as f7ca517, is green on all four jobs: `tests` at 11:36 UTC,
+`ubuntu-latest` at 11:43, `windows-latest` at 11:44 and `macos-latest` at 12:03.
+macOS took 26 minutes against the other two platforms' 6 and 7, which is the
+pattern every entry here records, so it finished after the merge rather than
+before it. Written down because the engine half of this change cannot be
+compiled in the sandbox at all: `LatencyDelay.h` is covered by `./Tests/run.sh`
+and `AudioEngine.cpp` is covered by nothing else.
+
+The merge commit's own run on main was still in `tests` when this was written.
+It is the same tree plus a release note, so it is a re-verification rather than
+the evidence.
+
 ## Standing note: the instrument half of the timing offset is proved on all three platforms, and no release is cut for it
 
 Pull request #137, squashed to `main` as `56798a1`, with the release note on
