@@ -115,6 +115,17 @@ namespace SpectralEditDetail
     step does, only more quietly. */
 inline double spectralRegionCoverage (double x, double low, double high, double fade) noexcept
 {
+    // An edge that is not a number leaves the box with no extent, and half a
+    // box is still not a box. Without this the guard further down only half
+    // works: the side that does have an edge goes on building its ramp, so a
+    // drag that lost one corner to a degenerate scale reaches a fade's width
+    // into material nobody selected, climbs to within a ten thousandth of full
+    // depth, and then falls to nothing the instant x passes the edge it does
+    // know about. A step from 0.9999 to 0 is the one artefact this whole file
+    // exists to keep out of a repair, so a box missing an edge covers nothing.
+    if (std::isnan (low) || std::isnan (high))
+        return 0.0;
+
     if (high < low)
         std::swap (low, high);
 
