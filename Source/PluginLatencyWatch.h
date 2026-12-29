@@ -236,23 +236,43 @@ private:
     /** Whether anything a plugin reports now differs from what the graph was
         built from.
 
-        **This comparison is a correctness requirement, not an optimisation**,
-        and the reason is in `LatencyDelay::prepare`: it calls `reset()`
-        unconditionally, whether or not it resized anything, and the engine's
-        recompute calls `prepare` on every channel align, every bus align,
-        every insert align and every send align each time it runs. So a
-        recompute clears every compensated path in the mixer, punching a hole
-        of up to the delay's own length in each.
+        **This comparison WAS a correctness requirement, and the argument it
+        rested on has since been fixed at its source**, which is worth stating
+        plainly rather than leaving an overclaim standing. The reason was in
+        `LatencyDelay::prepare`: it called `reset()` unconditionally, whether or
+        not it had resized anything, and the engine's recompute calls `prepare`
+        on every channel align, every insert align from 1 upward, every send
+        align and the bus aligns of a channel that is split, each time it runs.
+        Written out that precisely because the loose version of this sentence,
+        "every line it owns", is where a real fault hid: a bus align is not
+        prepared at all while its channel is unsplit, and a line that nothing
+        prepares and nothing processes keeps what it held until it comes back
+        into use. The rule that empties those is in `AudioEngine::updateLatency`
+        beside the loop that prepares them. So a recompute cleared every compensated
+        path in the mixer, punching a hole of up to the delay's own length in
+        each. `prepare` now returns without touching the ring when the room
+        asked for is room it already has, so a recompute that arrives at the
+        same answer is inaudible.
 
-        That is tolerable behind a user action which interrupts the audio
-        anyway, and it is not tolerable behind a notification a plugin can
-        raise whenever it likes. The flag lies routinely in this direction:
+        What is left is real and is less than that, and the honest reading is
+        that this is now a guard on cost rather than on correctness. A recompute
+        still walks the whole graph with the graph lock held, which the audio
+        thread is only ever trying for, and it still reallocates every ring in
+        the mixer on the one input that grows them, which is a plugin genuinely
+        raising its reported latency. Both of those behind a notification a
+        plugin can raise whenever it likes are worth refusing. The flag lies
+        routinely in this direction:
         `AudioProcessor::updateHostDisplay()` defaults to
         `ChangeDetails::getDefaultFlags()`, which sets `latencyChanged = true`
         unconditionally, so any plugin that calls it after a preset load or a
         parameter rescan claims a change that did not happen. Without this
         comparison, every such plugin would drop a block out of the whole mix
         each time a preset was chosen.
+
+        One thing has not changed: where the comparison does find a difference,
+        the recompute that follows moves a delay, and a delay that moves still
+        clears its own line. That part is deliberate and is documented where it
+        happens, in `LatencyDelay::setDelay`.
 
         A mismatched count is treated as a difference rather than ignored: the
         record and the mixer disagreeing about how many places a plugin can sit

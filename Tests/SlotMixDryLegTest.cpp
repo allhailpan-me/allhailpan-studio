@@ -506,15 +506,24 @@ static void checkTheLineRefillsAtOneSamplePerSample()
 // ---------------------------------------------------------------------------
 // 5. What repeated flushing costs the dry leg
 //
-// Every recompute of the compensation graph calls LatencyDelay::prepare, which
-// resets whether or not anything grew, so every recompute empties this line.
-// One recompute is the 85 ms SlotMix.h already describes. What it does not say
-// is what a recompute arriving faster than the line refills does, and until the
-// change this file comes with, a send fader was one recompute per pixel of a
-// drag: AudioEngine::setSend recomputed on the level as well as the
-// destination, and LatencyGraph::Insert carries fxLatency, sendTo and
-// monitored and no level at all, so the recompute could not change its own
-// answer.
+// The history, because it is the reason the figures below are worth keeping.
+// LatencyDelay::prepare used to reset whether or not anything had grown, and
+// the engine's recompute prepares every line it owns, so every recompute
+// emptied this line. One recompute is the 85 ms SlotMix.h describes. What that
+// did not say is what a recompute arriving faster than the line refills does,
+// and a send fader was once one recompute per pixel of a drag:
+// AudioEngine::setSend recomputed on the level as well as the destination, and
+// LatencyGraph::Insert carries fxLatency, sendTo and monitored and no level at
+// all, so the recompute could not change its own answer.
+//
+// Both halves of that are fixed now, the second of them at its source: prepare
+// returns without touching the ring when the room asked for is room it already
+// has. So the flush below is produced by `reset`, which is what the engine
+// calls at a device opening and at either end of an offline render, and which
+// `setDelay` still calls when the delay itself moves. The cost of a flush is
+// still a real quantity and these are still the figures for it. What a
+// recompute costs is checked separately, in the function after this one, and
+// the answer there is nothing.
 //
 // The figures are asserted against the closed form rather than printed and
 // admired, because a figure in a comment is the thing that goes stale. A line
@@ -548,10 +557,13 @@ static void checkWhatRepeatedFlushingCosts()
         {
             if (interval > 0 && sinceFlush >= interval)
             {
-                // What a graph recompute does to this line, through the real
-                // header rather than by clearing a buffer here.
-                line.prepare (2, delaySamples, 256);
-                line.setDelay (delaySamples);
+                // A flush, through the real header rather than by clearing a
+                // buffer here. `reset` rather than `prepare`, which is the
+                // whole of what changed: prepare with the same figures is now
+                // a no-op, so asking for the flush that way would measure
+                // nothing and the assertions below would all be measuring the
+                // reference case.
+                line.reset();
                 sinceFlush = 0;
             }
 
@@ -596,8 +608,8 @@ static void checkWhatRepeatedFlushingCosts()
         else if (interval <= delaySamples)
         {
             // The line never reaches its own delay, so nothing ever comes out
-            // of it. This is the case a drag reaches, and the case neither the
-            // header nor the backlog named.
+            // of it. This is the case a drag used to reach, and the case
+            // neither the header nor the backlog named at the time.
             check (silent == produced,
                    "a flush at or inside the delay leaves the leg silent for the whole "
                    "gesture: " + std::to_string (produced - silent) + " samples survived");
@@ -617,6 +629,86 @@ static void checkWhatRepeatedFlushingCosts()
     std::printf ("  ok\n");
 }
 
+// ---------------------------------------------------------------------------
+// 6. And what a recompute costs now, which is nothing
+//
+// The check above says what a flush costs. This one says that a recompute of
+// the compensation graph is no longer one, measured on the same line, with the
+// same signal, at the same intervals, and against the same closed form read the
+// other way: nothing silent beyond the one unavoidable fill at the front, at
+// every interval including the ones that left the leg silent for the whole
+// gesture before.
+//
+// It is asserted here as well as in LatencyDelayTest because this is where the
+// damage was measured, and a fix recorded only where it was made is a fix that
+// a later change to the other header can undo quietly. The engine prepares
+// this leg with the slot's own dry delay rather than with the widest in the
+// graph (AudioEngine.cpp, updateLatency), so a recompute that leaves that
+// plugin's reported latency alone asks for exactly the room it asked for last
+// time, which is the case being checked.
+// ---------------------------------------------------------------------------
+static void checkARecomputeIsNoLongerAFlush()
+{
+    std::printf ("what a recompute per pixel costs the same leg now\n");
+
+    const int delaySamples = 4096;
+    const int gesture      = 48000 * 2;
+
+    for (const int interval : { 24000, 4800, 4096, 800, 256 })
+    {
+        LatencyDelay line;
+        line.prepare (2, delaySamples, 256);
+        line.setDelay (delaySamples);
+
+        juce::AudioBuffer<float> buffer;
+        buffer.setSize (2, 256, false, true, true);
+
+        int silent = 0, produced = 0, sinceRecompute = 0, recomputes = 0;
+
+        for (int at = 0; at < gesture; at += 256)
+        {
+            if (sinceRecompute >= interval)
+            {
+                // Exactly what updateLatency does to this leg, in the order it
+                // does it, on a recompute that arrives at the same answer.
+                line.prepare (2, delaySamples, 256);
+                line.setDelay (delaySamples);
+                sinceRecompute = 0;
+                ++recomputes;
+            }
+
+            for (int c = 0; c < 2; ++c)
+            {
+                auto* data = buffer.getWritePointer (c);
+                for (int i = 0; i < 256; ++i)
+                    data[i] = 1.0f;
+            }
+
+            line.process (buffer, 2, 256);
+
+            const auto* data = buffer.getReadPointer (0);
+            for (int i = 0; i < 256; ++i)
+            {
+                if (data[i] == 0.0f)
+                    ++silent;
+                ++produced;
+            }
+
+            sinceRecompute += 256;
+        }
+
+        std::printf ("    a recompute every %6d samples (%3d of them): %4d samples silent\n",
+                     interval, recomputes, silent);
+
+        check (silent == delaySamples,
+               "a recompute every " + std::to_string (interval)
+               + " samples left the leg silent for " + std::to_string (silent)
+               + " samples, where one fill is " + std::to_string (delaySamples));
+    }
+
+    std::printf ("  ok\n");
+}
+
 int main()
 {
     std::printf ("SlotMixDryLegTest: the unprocessed leg of a slot's mix\n\n");
@@ -626,6 +718,7 @@ int main()
     checkTheTwoGatesCannotComeApart();
     checkTheLineRefillsAtOneSamplePerSample();
     checkWhatRepeatedFlushingCosts();
+    checkARecomputeIsNoLongerAFlush();
 
     if (failures > 0)
     {

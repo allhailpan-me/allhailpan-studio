@@ -686,6 +686,46 @@ void AudioEngine::updateLatency()
             slot.busAlign[b].prepare (2, graph.widest, block);
             slot.busAlign[b].setDelay (buses[b]);
         }
+
+        // A LINE THAT IS NOT BEING PROCESSED IS EMPTIED, every time this runs,
+        // and an audit found this missing. It is the one rule that keeps the
+        // channel's two mixing paths honest, and without it this function's new
+        // habit of leaving a line alone becomes a fault.
+        //
+        // `mixChannelOutput` has three exits and only one of them runs a given
+        // line. A channel with no instrument is skipped before it is reached at
+        // all. A split channel returns after its bus loop, so `align` is not
+        // processed for as long as the split is on. An unsplit channel never
+        // reaches the bus loop, and `LatencyGraph::compute` does not even
+        // publish a `busDelay` for it, so the bus lines above are not prepared,
+        // not given a delay and not processed.
+        //
+        // So each of those lines is frozen rather than draining: it holds what
+        // it held at the moment it went out of use, for as long as it stays out
+        // of use, which can be minutes. `prepare` used to empty it on every
+        // recompute, which meant it was always empty when it came back. Now
+        // that prepare leaves an unchanged line alone, folding a split drum
+        // machine back to stereo and splitting it again would hand back up to
+        // the widest delay in the graph of audio from before the fold, at full
+        // level, on top of the current mix: 85 ms behind a 4096 sample plugin,
+        // measured. It is the same fault `SlotMix::canSkipDryTap` already names
+        // for the dry leg, "a fragment of the right strip from an arbitrary
+        // time ago", one level up.
+        //
+        // Emptied as it goes out of use rather than as it comes back, which is
+        // the same thing and is the safer of the two: the gesture that takes a
+        // line out of use recomputes the graph, so this runs then, and nothing
+        // touches the line between that recompute and the one that brings it
+        // back.
+        const bool heard    = slot.plugin != nullptr;
+        const bool splitting = heard && slot.splitBuses.load() && slot.outputBuses > 1;
+
+        if (! splitting)
+            for (size_t b = 0; b < (size_t) kMaxOutBuses; ++b)
+                slot.busAlign[b].reset();
+
+        if (! heard || splitting)
+            slot.align.reset();
     }
 
     for (int i = 1; i < kNumInserts; ++i)
@@ -713,6 +753,27 @@ void AudioEngine::updateLatency()
     // just read, so it is recomputed here rather than at a second list of call
     // sites that would have to be kept in step with this one. See updateSolo.
     updateSolo();
+}
+
+void AudioEngine::resetAlignmentLines (bool alsoSlotDryLegs) noexcept
+{
+    for (auto& c : channelSlots)
+    {
+        c.align.reset();
+        for (auto& busLine : c.busAlign)
+            busLine.reset();
+    }
+
+    for (auto& ins : insertSlots)
+    {
+        ins.align.reset();
+        for (auto& sendLine : ins.sendAlign)
+            sendLine.reset();
+
+        if (alsoSlotDryLegs)
+            for (auto& f : ins.fx)
+                f.dryAlign.reset();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -825,8 +886,16 @@ bool AudioEngine::serviceLatencyReports()
     // it. That is not new and it is not this change's to fix: CLAUDE.md
     // already accepts it for every control that recomputes the graph, as "a
     // chance of a dropped block every time somebody clicks a bypass button".
-    // It is, though, the reason the comparison below is a requirement rather
-    // than a saving.
+    // What a recompute that grows nothing costs is now nothing at all, which
+    // is the half of this that was fixed: prepare returns without touching
+    // the ring when the room asked for is room it already has.
+    // It is, though, the reason the comparison below is still worth making. It
+    // is no longer the reason that comparison was called a correctness
+    // requirement, and PluginLatencyWatch.h now says so where it made the
+    // claim: what a recompute arriving at the same answer costs is this lock
+    // hold and, on the one input that grows a ring, this reallocation. Both are
+    // worth refusing to a notification any plugin can raise whenever it likes.
+    // Neither is a wrong answer.
     for (int i = 0; i < kNumInserts; ++i)
         for (int k = 0; k < kNumFxSlots; ++k)
             latencyReportScratch[latencyLayout.fx (i, k)]
@@ -883,18 +952,25 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
     // the one already in the delay lines. It is work taken under the lock the
     // audio thread is only trying for.
     //
-    // What made that worth fixing rather than merely tidy is what a recompute
-    // now costs. Every one of them calls LatencyDelay::prepare, which resets
-    // whether or not anything grew, so every one empties all 136 slot dry legs
-    // along with every other align in the mixer. One flush is the 85 ms
-    // SlotMix.h describes. A send fader has no step and pushes on every value
-    // change, so a drag was one flush per pixel, and a line of 4096 samples
-    // refills at one sample per sample: measured on the real line in
-    // SlotMixDryLegTest, a flush every 4800 samples leaves a 4096 sample dry
-    // leg silent for 85 per cent of the gesture and 8.18 dB down, and a flush
-    // at or inside the delay leaves it silent for the whole of it. On a master
-    // bus compressor at half blend that is the whole mix dropping while
-    // somebody trims a reverb send on another strip.
+    // What made that worth fixing rather than merely tidy was what a recompute
+    // used to cost, and the past tense is the point: every one of them called
+    // LatencyDelay::prepare, which reset whether or not anything had grown, so
+    // every one emptied all 136 slot dry legs along with every other align in
+    // the mixer. One flush was the 85 ms SlotMix.h describes. A send fader has
+    // no step and pushes on every value change, so a drag was one flush per
+    // pixel, and a line of 4096 samples refills at one sample per sample:
+    // measured on the real line in SlotMixDryLegTest, a flush every 4800
+    // samples leaves a 4096 sample dry leg silent for 85 per cent of the
+    // gesture and 8.18 dB down, and a flush at or inside the delay leaves it
+    // silent for the whole of it. On a master bus compressor at half blend
+    // that was the whole mix dropping while somebody trimmed a reverb send on
+    // another strip.
+    //
+    // prepare no longer clears a line it has not had to grow, so a stray
+    // recompute is no longer audible. This guard stays anyway and is not
+    // merely tidiness: a recompute still walks the whole graph and still takes
+    // the lock the audio thread is only trying for, and it can still reallocate
+    // every ring in the mixer on the one input that grows them.
     //
     // The sends' own lines are no longer dropped by a level change either, and
     // that is a gain rather than a side effect: a level is not a path, so there
@@ -923,9 +999,12 @@ void AudioEngine::setSend (int insertIndex, int sendIndex, int destination, floa
         // nothing before and after.
         //
         // updateSolo alone, not updateLatency, for the reason the paragraph
-        // above gives at length: a recompute of the delay lines on every
-        // crossing would flush all 136 slot dry legs for a figure that cannot
-        // have changed.
+        // above gives at length. That paragraph is in the past tense now: a
+        // recompute of the delay lines on every crossing USED TO flush all 136
+        // slot dry legs for a figure that cannot have changed, and prepare no
+        // longer clears a line it has not had to grow. What is left is the walk
+        // over the whole graph with the lock held, which is reason enough and
+        // is the reason that still stands.
         const bool enabled = ! controls[(size_t) insertIndex].sendOff[(size_t) sendIndex].load();
 
         const auto wasARoute = [&] (float lvl)
@@ -1025,10 +1104,13 @@ void AudioEngine::setSendEnabled (int insertIndex, int sendIndex, bool enabled) 
     //
     // updateSolo and NOT updateLatency, which is the whole reason this is
     // cheap enough to do on a button. updateLatency calls LatencyDelay::prepare
-    // on everything, which empties all 136 slot dry legs whether or not
-    // anything grew, and setSend was fixed once already for doing that on
-    // every pixel of a drag. Nothing here changes a path, so there is nothing
-    // in flight for a recompute to invalidate.
+    // on everything, which used to empty all 136 slot dry legs whether or not
+    // anything had grown, and setSend was fixed once already for doing that on
+    // every pixel of a drag. prepare no longer clears a line it has not had to
+    // grow, so the audible half of that is gone; the walk over the whole graph
+    // under the lock the audio thread is only trying for is not. Nothing here
+    // changes a path, so there is nothing in flight for a recompute to
+    // invalidate and nothing for it to arrive at either.
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateSolo();
 }
@@ -2093,6 +2175,20 @@ void AudioEngine::setChannelPlugin (int channel, std::unique_ptr<juce::AudioPlug
                     slot.busChannelCount[(size_t) b] = bus->getNumberOfChannels();
                 }
 
+        // The instrument is a different instrument, so what its compensation
+        // line is holding is the previous one's tail, and draining it would
+        // put a fragment of the old sound into the first block of the new one.
+        // The bus lines are covered by the rule in updateLatency, since the
+        // split has just been switched off above; this one is not, because a
+        // channel that had a plugin and has another is heard both before and
+        // after. Dropped rather than drained for the reason setChannelInsert
+        // gives: it is the same question about the same line.
+        //
+        // Before updateLatency rather than after, which does not matter and is
+        // worth saying so: prepare either leaves the ring alone or carries an
+        // empty history across, so an emptied line stays emptied either way.
+        slot.align.reset();
+
         updateLatency();
     }
 
@@ -2113,12 +2209,25 @@ void AudioEngine::setChannelInsert (int channel, int insertIndex)
     if (! juce::isPositiveAndBelow (channel, kNumChannels))
         return;
 
-    channelSlots[(size_t) channel].insert.store (juce::jlimit (0, kNumInserts - 1, insertIndex));
+    const int to  = juce::jlimit (0, kNumInserts - 1, insertIndex);
+    const int was = channelSlots[(size_t) channel].insert.exchange (to);
 
     // How far this instrument is held back depends on what else arrives at the
     // insert it now feeds.
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateLatency();
+
+    // AND WHAT IS IN THE LINE BELONGS TO THE INSERT IT WAS TAKEN FOR, which is
+    // the rule `setSend` writes down for the same gesture one level down: audio
+    // left draining after a reroute is the old destination's material arriving
+    // at the new one, through its effects, its fader and its pan. It used to be
+    // dropped by prepare, and only where the two inserts happened to want
+    // different delays would setDelay still drop it, which is the common case
+    // when the latency comes from an instrument rather than from an insert,
+    // because then every insert wants the same figure. An audit found it
+    // decided by accident and the opposite way from the send path.
+    if (was != to)
+        channelSlots[(size_t) channel].align.reset();
 }
 
 void AudioEngine::resetInstruments()
@@ -2175,11 +2284,15 @@ void AudioEngine::setBusInsert (int channel, int bus, int insertIndex)
         || ! juce::isPositiveAndBelow (bus, kMaxOutBuses))
         return;
 
-    channelSlots[(size_t) channel].busInsert[(size_t) bus]
-        .store (juce::jlimit (0, kNumInserts - 1, insertIndex));
+    const int to  = juce::jlimit (0, kNumInserts - 1, insertIndex);
+    const int was = channelSlots[(size_t) channel].busInsert[(size_t) bus].exchange (to);
 
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateLatency();
+
+    // One bus of one channel, for the reason setChannelInsert gives in full.
+    if (was != to)
+        channelSlots[(size_t) channel].busAlign[(size_t) bus].reset();
 }
 
 int AudioEngine::getBusInsert (int channel, int bus) const noexcept
@@ -2858,6 +2971,21 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     // changed, so the delay lines are sized and set here.
     updateLatency();
 
+    // AND EMPTIED HERE, which used to happen inside updateLatency and no
+    // longer does. LatencyDelay::prepare cleared every line it was handed,
+    // which was wrong on every other caller and right on this one: a device
+    // opening may be opening at a new sample rate, and samples captured at the
+    // old one are not audio at the new one, they are a transposed fragment of
+    // the last session. The block size moved too, and both plugin loops above
+    // have just released and re-prepared every plugin in the studio, so the
+    // wet legs are empty and the dry legs are cleared along with them. This is
+    // the one place that is true, which is why it is the one caller passing
+    // true.
+    //
+    // It sits with the meters and the ramps below rather than apart from them
+    // because it is the same decision: a device opening starts from nothing.
+    resetAlignmentLines (true);
+
     // Where the ramps are going, not where they were. A device opening or
     // changing its rate is not a moment to fade anything: the step size is
     // worked out from the sample rate, and a ramp left half way across a
@@ -3333,18 +3461,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             // the continuation of what was just heard.
             if (jumped)
             {
-                for (auto& c : channelSlots)
-                {
-                    c.align.reset();
-                    for (auto& busLine : c.busAlign)
-                        busLine.reset();
-                }
-                for (auto& ins : insertSlots)
-                {
-                    ins.align.reset();
-                    for (auto& sendLine : ins.sendAlign)
-                        sendLine.reset();
-                }
+                resetAlignmentLines (false);
 
                 // THE ONE COMPENSATION LINE THAT IS DELIBERATELY NOT DROPPED
                 // HERE is each slot's own dry leg, and it is worth the note
@@ -6563,6 +6680,24 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
         {
             engine.exportingFullyCompensated = false;
             engine.updateLatency();
+
+            // What the compensation lines are holding at this point is the
+            // bounce, written into them block by block by the loop above while
+            // the device callback was quiet. Live playback resuming over it
+            // would replay the tail of the render for up to the widest delay in
+            // the mixer, which behind a lookahead plugin is 85 ms of the end of
+            // the file arriving on top of the session.
+            //
+            // Dropped here explicitly because it used to be dropped by
+            // LatencyDelay::prepare, which cleared every line on every
+            // recompute. The export start drops them too, for the same reason
+            // in the other direction, and the dry legs go with them at both
+            // ends for the reason set out there: what a blend can dip at either
+            // boundary of a render is leaked material rather than music, and
+            // leaving the dry leg full makes the leak louder rather than
+            // smoother. This end is the one that lands on somebody's speakers
+            // rather than in a file.
+            engine.resetAlignmentLines (true);
         }
     } restoreCompensation { *this };
 
@@ -6632,19 +6767,34 @@ bool AudioEngine::renderOffline (double fromBeat, double toBeat, double tailSeco
     panicRequest.store (true);                // start from silence
 
     // Compensation buffers hold audio from the live session; an export starts
-    // clean.
-    for (auto& c : channelSlots)
-    {
-        c.align.reset();
-        for (auto& busLine : c.busAlign)
-            busLine.reset();
-    }
-    for (auto& ins : insertSlots)
-    {
-        ins.align.reset();
-        for (auto& sendLine : ins.sendAlign)
-            sendLine.reset();
-    }
+    // clean. Explicitly, because it used to be a side effect of updateLatency
+    // above: LatencyDelay::prepare cleared every line it was handed whether or
+    // not anything had moved, and that fault was emptying the mixer on every
+    // bypass click to get this one right.
+    //
+    // The slot dry legs go with them, which is what the side effect did and is
+    // NOT what the locate path does, and the difference is worth the note
+    // because the first version of this change got it the other way round.
+    //
+    // The locate argument is that a dry leg lines up against its own plugin
+    // rather than against other paths, so clearing one leg of a blend and not
+    // the other makes the two disagree for the length of that plugin's
+    // latency. That much is true here too: nothing flushes a hosted plugin
+    // around a render, so for its reported latency the wet leg is handing back
+    // the live session's tail whatever the dry leg does.
+    //
+    // What that argument gets wrong at this particular boundary is which
+    // quantity is being dipped. At a locate the transport resumes into real
+    // material in both legs, so a dip is a dip of the music. At the front of a
+    // bounce there is no bounce in either leg yet, so the only thing the blend
+    // can be dipping is leaked live session audio: cleared, the front of the
+    // file carries (1 - mix) of the tail through the plugin, and left alone it
+    // carries that plus the mix of the tail raw, which sums to all of it. At a
+    // third of blend that is 3.5 dB more of the leak and at a half it is 6 dB
+    // more, for exactly the same duration. Dipping it was the better of two bad
+    // options, so it is what this does. An audit worked that arithmetic out
+    // after the change had picked the louder one.
+    resetAlignmentLines (true);
 
     const int    n              = std::min (blockSize, capacity);
     const double beatsPerSample = bpm.load() / 60.0 / sampleRate;
