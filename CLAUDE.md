@@ -258,6 +258,24 @@ This has repeatedly caught real bugs before they shipped:
 - Patch names generated in the wrong order, because C++ does not sequence the
   operands of `+` and two random draws were happening inside one expression.
 
+**Converting a double to an int needs both a flag and a volatile.** GCC leaves
+`float-cast-overflow` out of `-fsanitize=undefined`, and out of
+`-fno-sanitize-recover=undefined` with it, so for a long time this suite was
+blind to converting a position outside the range of an int, or a NaN: it
+quietly yields the most negative int and nothing says a word. `run.sh` names
+that check explicitly now, and all 74 programs pass with it.
+
+The flag is only half of it. A compiler may evaluate that conversion itself,
+and is under no obligation to reproduce what the processor would do. A
+deliberate breakage of `SpectralEdit.h`, moving a clamp from before the
+conversion to after it, survived the test written to catch it, because the
+test passed literals: GCC folded the undefined conversion at compile time,
+saturated it, and arrived at the right answer. At run time the same code lands
+on the first bin instead of the last, which is a repair applied at the other
+end of the spectrum. So a check on a conversion like that has to launder its
+inputs through a `volatile` first, the way `SpectralEditTest.cpp`'s `runtime`
+helper does, or it is testing the constant folder.
+
 Test the arithmetic that would be silently wrong, not the code that would fail
 loudly. Randomised testing over thousands of generated configurations has been
 more useful here than hand-picked cases, especially for the latency graph.
