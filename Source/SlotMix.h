@@ -204,12 +204,16 @@
     `SlotMixDryLegTest`.
 
     The class of problem is genuinely older than this control and the fix
-    belongs to every align at once: `LatencyDelay::prepare` resets
-    unconditionally and `updateLatency` calls it unconditionally, and neither
-    the ring's width nor the block it was prepared for is visible from outside
-    it. That is written up in `Research/BACKLOG.md` as an open question rather
-    than fixed here. What is corrected here is the sentence that said this
-    change joined a cost that had already been paid, because it had not.
+    belonged to every align at once, so it was made there rather than here:
+    `LatencyDelay::prepare` no longer resets a line it has not had to grow, and
+    it carries what is in flight across to the new allocation when it does. A
+    recompute that arrives at the same delay for this leg now leaves it exactly
+    as it was, which is the state every figure above was measured against. The
+    figures are kept because they are what that fault cost and what a real
+    flush still costs: `reset` is still called where the audio in a line belongs
+    to a moment that is no longer being played, which is a device opening and
+    either end of an offline render, and `setDelay` still clears when the delay
+    itself moves.
 
     WHAT A PLUGIN THAT IS NOT TWO CHANNELS DOES TO IT
 

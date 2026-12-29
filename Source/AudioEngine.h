@@ -1762,6 +1762,27 @@ private:
     int  bufferCapacity() const noexcept { return std::max (blockSize * 2, 8192); }
     void updateLatency();
 
+    /** Drops whatever the compensation lines are holding, at a discontinuity
+        that makes it belong to a moment that is no longer being played.
+
+        One function rather than a loop at each site, because the set of lines
+        is four kinds deep and "whoever adds a fifth has to find all of them"
+        is how one of them gets forgotten. It exists at all because
+        `LatencyDelay::prepare` stopped clearing: it used to clear every line
+        on every recompute of the graph, which emptied the whole mixer on a
+        bypass click, and the two or three places that genuinely do want the
+        clearing were getting it as a side effect of that fault.
+
+        `alsoSlotDryLegs` is the one real choice. A channel, insert, bus or
+        send align lines one path up against other paths, so at a discontinuity
+        what it holds belongs to nobody. A slot's dry leg lines up against its
+        own plugin, and a hosted plugin is not flushed at a locate or around a
+        render either, so dropping the dry leg alone leaves the two legs of one
+        blend disagreeing for the length of that plugin's latency, which is a
+        dip of the dry proportion. So it is true only where the plugins really
+        were flushed, which is a device opening. */
+    void resetAlignmentLines (bool alsoSlotDryLegs) noexcept;
+
     /** Recomputes which inserts are audible. Must be called with graphLock
         held, which is why it has no lock of its own. */
     void updateSolo();

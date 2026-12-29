@@ -451,6 +451,317 @@ static void randomConfigurations()
         std::printf ("  (%d failures in total, first few shown)\n", reported);
 }
 
+// --- what a recompute of the compensation graph must not do ----------------
+//
+// These are the checks for the fault this header was fixed for. The engine
+// prepares every line it owns on every recompute of the graph, and a recompute
+// is caused by a bypass, an arm, a send destination, a monitoring override, a
+// plugin load and a plugin changing its own reported latency. Almost none of
+// those change what any given line is holding.
+//
+// The bar is bit identity rather than closeness, and there is no tolerance
+// argument to have about it: if nothing about a line moved, nothing in it may
+// move. Anything looser passes a flush that is short enough to hide in an
+// average, which is exactly how this survived.
+
+struct Room { int channels, maxDelay, maxBlock; };
+
+/** Runs a signal through the delay, re-preparing it between the given blocks,
+    which is where the engine really does it: `updateLatency` holds the graph
+    lock and the audio thread only ever tries that lock, so a recompute lands
+    between two blocks and never inside one. */
+static std::vector<float> runThroughWithRooms (LatencyDelay& delay,
+                                               const std::vector<float>& input,
+                                               const std::vector<int>& blockSizes,
+                                               const std::vector<std::pair<int, Room>>& rooms,
+                                               int channel = 0,
+                                               int numChannels = 1)
+{
+    juce::AudioBuffer<float> buffer;
+    int widest = *std::max_element (blockSizes.begin(), blockSizes.end());
+    int widestChannels = numChannels;
+    for (const auto& r : rooms)
+    {
+        widest = std::max (widest, r.second.maxBlock);
+        widestChannels = std::max (widestChannels, r.second.channels);
+    }
+    buffer.setSize (widestChannels, widest, false, true, true);
+
+    std::vector<float> output;
+    output.reserve (input.size());
+
+    size_t pos = 0;
+    int    blockIndex = 0;
+
+    while (pos < input.size())
+    {
+        for (const auto& r : rooms)
+            if (r.first == blockIndex)
+                delay.prepare (r.second.channels, r.second.maxDelay, r.second.maxBlock);
+
+        const int n = (int) std::min ((size_t) blockSizes[(size_t) blockIndex % blockSizes.size()],
+                                      input.size() - pos);
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            auto* data = buffer.getWritePointer (ch);
+            for (int i = 0; i < n; ++i)
+                data[i] = input[pos + (size_t) i] * (float) (ch + 1);
+        }
+
+        delay.process (buffer, numChannels, n);
+
+        const auto* got = buffer.getReadPointer (channel);
+        for (int i = 0; i < n; ++i)
+            output.push_back (got[i]);
+
+        pos += (size_t) n;
+        ++blockIndex;
+    }
+
+    return output;
+}
+
+static void aRecomputeThatChangesNothingChangesNothing()
+{
+    std::printf ("re-preparing with nothing new leaves the line exactly alone\n");
+
+    // The headline check. Somebody clicks a bypass on another strip: the graph
+    // is recomputed, every line in the mixer is prepared again with the figures
+    // it already had, and this line is in the middle of carrying audio.
+    //
+    // Interrupted at a spread of block boundaries rather than at one, because
+    // what used to break was a run of samples and where that run starts
+    // depends on where the ring's write position had got to. The last of them
+    // is deliberately past the point where the write position has wrapped.
+    const Room room { 2, 4096, 512 };
+
+    for (int delaySamples : { 1, 63, 512, 4000, 4096 })
+    {
+        LatencyDelay clean, interrupted;
+        clean.prepare (room.channels, room.maxDelay, room.maxBlock);
+        interrupted.prepare (room.channels, room.maxDelay, room.maxBlock);
+        clean.setDelay (delaySamples);
+        interrupted.setDelay (delaySamples);
+
+        const auto in = ramp (20000);
+        const std::vector<int> blocks { 512, 480, 128, 512, 64 };
+
+        std::vector<std::pair<int, Room>> rooms;
+        for (int at : { 1, 2, 3, 5, 8, 13, 21, 34, 39, 40, 41 })
+            rooms.push_back ({ at, room });
+
+        const auto want = runThroughWithRooms (clean, in, blocks, {}, 0, 2);
+        const auto got  = runThroughWithRooms (interrupted, in, blocks, rooms, 0, 2);
+
+        size_t bad = 0;
+        check (sameStream (got, want, bad),
+               "a recompute moved the audio in a line at delay "
+                   + std::to_string (delaySamples) + ", from sample " + std::to_string (bad));
+
+        check (interrupted.getDelay() == delaySamples,
+               "the delay did not survive re-preparing");
+    }
+}
+
+static void growingTheRoomKeepsWhatIsInFlight()
+{
+    std::printf ("growing the ring carries the audio in flight across\n");
+
+    // The other half of the same fault. A limiter switching on 4096 samples of
+    // lookahead anywhere in the studio raises the widest delay in the graph,
+    // and every line is then prepared for more room than it had. The old code
+    // reallocated with keepExistingContent false, so the history of every line
+    // in the mixer went with it, including the lines whose own delay did not
+    // move. This is the case Ardour's own 2019 bug was in.
+    //
+    // The grow is deliberately asked for at several points, because the
+    // interesting one is where the audio in flight wraps the end of the OLD
+    // ring: there the history is in two pieces and the growth has to be
+    // inserted between them rather than appended. With a ring of
+    // delay + block + 1 and blocks that do not divide it, the write position
+    // walks the whole ring, so a spread of interruption points covers both.
+    for (int delaySamples : { 1, 100, 999, 4000 })
+    {
+        for (int at : { 1, 2, 3, 4, 5, 7, 9, 11, 16, 23, 30, 37 })
+        {
+            LatencyDelay clean, grown;
+            clean.prepare (2, 4096, 512);
+            grown.prepare (2, 4096, 512);
+            clean.setDelay (delaySamples);
+            grown.setDelay (delaySamples);
+
+            const auto in = ramp (12000);
+            const std::vector<int> blocks { 300, 512, 173, 64 };
+
+            // More room, and an extra channel, which is the other thing that
+            // can grow: a channel that has just appeared has no history, and
+            // the ones that were already there keep theirs.
+            const std::vector<std::pair<int, Room>> rooms { { at, Room { 3, 9000, 512 } } };
+
+            const auto want = runThroughWithRooms (clean, in, blocks, {}, 1, 2);
+            const auto got  = runThroughWithRooms (grown, in, blocks, rooms, 1, 2);
+
+            size_t bad = 0;
+            check (sameStream (got, want, bad),
+                   "growing the ring at block " + std::to_string (at) + " moved the audio at delay "
+                       + std::to_string (delaySamples) + ", from sample " + std::to_string (bad));
+        }
+    }
+}
+
+static void nothingOlderThanTheDelayComesBack()
+{
+    std::printf ("the history carried across is exactly the delay, and no more\n");
+
+    // Carrying the audio across must not carry more of it than the line can
+    // legitimately read back. A ring holds delay + block + 1 samples and only
+    // the last `delay` of them are ever reachable; the rest is whatever the
+    // line happened to be holding a moment ago. If a grow copied the whole old
+    // ring by index instead of the audio in flight by distance, that stale
+    // material would sit where the newly reachable samples are and come back
+    // out as a repeat.
+    //
+    // Checked by feeding something recognisable, growing the room by a long
+    // way, and requiring the stream to stay exactly the delayed input: a
+    // repeat of anything older shows up as a mismatch at the join.
+    LatencyDelay line;
+    line.prepare (1, 256, 128);
+    line.setDelay (200);
+
+    const auto in = ramp (6000);
+    const std::vector<int> blocks { 128, 64, 96 };
+    const std::vector<std::pair<int, Room>> rooms { { 6, Room { 1, 8192, 128 } } };
+
+    const auto got = runThroughWithRooms (line, in, blocks, rooms, 0, 1);
+
+    size_t bad = 0;
+    check (sameStream (got, expectedDelay (in, 200, 1.0f), bad),
+           "stale audio from outside the delay came back after a grow, from sample "
+               + std::to_string (bad));
+}
+
+static void aGauntletOfRecomputesIsInaudible()
+{
+    std::printf ("a run of recomputes leaves no silence and loses no energy\n");
+
+    // The symptom rather than the mechanism, which is the check that would
+    // have caught this from a bug report. A flush leaves a run of zeros as
+    // long as the delay and takes that much energy out of the signal; the
+    // project measured 85 per cent of a gesture silent and 8.18 dB down.
+    //
+    // So: a constant signal, a long run, and a recompute between a great many
+    // of the blocks, which is what dragging a control that recomputes does.
+    // Any flush at all shows up twice over, as a zero in a stream that has no
+    // zeros in it and as energy that went missing.
+    const int delaySamples = 4096;
+
+    LatencyDelay line;
+    line.prepare (2, 4096, 256);
+    line.setDelay (delaySamples);
+
+    const std::vector<float> in (60000, 1.0f);
+    const std::vector<int>   blocks { 256 };
+
+    std::vector<std::pair<int, Room>> rooms;
+    for (int at = 1; at < 240; ++at)
+        rooms.push_back ({ at, Room { 2, 4096, 256 } });
+
+    const auto got = runThroughWithRooms (line, in, blocks, rooms, 0, 2);
+
+    size_t zeros = 0;
+    for (size_t i = (size_t) delaySamples; i < got.size(); ++i)
+        if (got[i] == 0.0f)
+            ++zeros;
+
+    check (zeros == 0, "a recompute left " + std::to_string (zeros)
+                           + " samples of silence in a signal that has none");
+
+    double energy = 0.0;
+    for (size_t i = (size_t) delaySamples; i < got.size(); ++i)
+        energy += (double) got[i] * (double) got[i];
+
+    const double wanted = (double) (got.size() - (size_t) delaySamples);
+    const double lossDb = 10.0 * std::log10 (std::max (energy, 1.0e-30) / wanted);
+
+    std::printf ("    %zu recomputes over %zu samples: %.3f dB\n",
+                 rooms.size(), got.size(), lossDb);
+
+    check (std::fabs (lossDb) < 1.0e-6,
+           "energy went missing across a run of recomputes: " + std::to_string (lossDb) + " dB");
+}
+
+static void randomRecomputes()
+{
+    std::printf ("two thousand random lines, interrupted at random\n");
+
+    // The same shape of randomised sweep the configuration check above uses,
+    // because the failures here live in coincidences of where the ring wrapped
+    // against where the block boundary fell, and hand-picked cases are exactly
+    // what miss those.
+    std::mt19937 rng (20261229);
+    int reported = 0;
+
+    for (int trial = 0; trial < 2000; ++trial)
+    {
+        const int channels = (int) (rng() % 4) + 1;
+        const int maxBlock = (int) (rng() % 512) + 1;
+        const int maxDelay = (int) (rng() % 4096);
+        const int askDelay = (int) (rng() % (maxDelay + 1));
+
+        LatencyDelay clean, interrupted;
+        clean.prepare (channels, maxDelay, maxBlock);
+        interrupted.prepare (channels, maxDelay, maxBlock);
+        clean.setDelay (askDelay);
+        interrupted.setDelay (askDelay);
+
+        if (clean.getDelay() != askDelay)
+            continue;
+
+        std::vector<int> blocks;
+        for (int i = 0; i < 4; ++i)
+            blocks.push_back ((int) (rng() % (unsigned) maxBlock) + 1);
+
+        // Half the trials re-prepare with the same figures, which must be a
+        // no-op, and half ask for more room, which must preserve. Both are
+        // compared against the same uninterrupted run: the whole claim is that
+        // neither is distinguishable from it.
+        const bool grow = (rng() % 2) == 0;
+
+        std::vector<std::pair<int, Room>> rooms;
+        const int interruptions = (int) (rng() % 6) + 1;
+        for (int i = 0; i < interruptions; ++i)
+        {
+            const int at = (int) (rng() % 40) + 1;
+            rooms.push_back ({ at, grow ? Room { channels + (int) (rng() % 2),
+                                                 maxDelay + (int) (rng() % 4096),
+                                                 maxBlock }
+                                        : Room { channels, maxDelay, maxBlock } });
+        }
+
+        const size_t length = (size_t) askDelay + (size_t) maxBlock * 45 + 37;
+        const auto   in     = ramp (length);
+        const int    ch     = (int) (rng() % (unsigned) channels);
+
+        const auto want = runThroughWithRooms (clean, in, blocks, {}, ch, channels);
+        const auto got  = runThroughWithRooms (interrupted, in, blocks, rooms, ch, channels);
+
+        size_t bad = 0;
+        if (! sameStream (got, want, bad))
+        {
+            if (++reported < 5)
+                fail ("trial " + std::to_string (trial) + ": delay " + std::to_string (askDelay)
+                      + ", channels " + std::to_string (channels)
+                      + ", block max " + std::to_string (maxBlock)
+                      + (grow ? ", grown" : ", same room")
+                      + ", wrong from sample " + std::to_string (bad));
+        }
+    }
+
+    if (reported >= 5)
+        std::printf ("  (%d failures in total, first few shown)\n", reported);
+}
+
 int main()
 {
     std::printf ("latency delay\n");
@@ -463,6 +774,12 @@ int main()
     setDelayReportsWhatItActuallyDid();
     preparingAgainNeverShrinksTheRoom();
     randomConfigurations();
+
+    aRecomputeThatChangesNothingChangesNothing();
+    growingTheRoomKeepsWhatIsInFlight();
+    nothingOlderThanTheDelayComesBack();
+    aGauntletOfRecomputesIsInaudible();
+    randomRecomputes();
 
     if (failures > 0)
     {
