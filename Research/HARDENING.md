@@ -7,6 +7,412 @@ Newest first.
 
 ---
 
+## 2026-12-29: the spectral repair mask, and a class of undefined behaviour the whole suite was blind to
+
+### What is being looked at
+
+`Source/SpectralEdit.h`: the region of the time against frequency plane that a
+spectral repair is drawn as, and the multiplier it asks for at each point of
+that plane. `spectralRegionCoverage` is the raised cosine ramp from untouched
+to covered, `regionGainAt` combines the time and frequency ramps into one
+multiplier, and `applySpectralRegion` walks the frames and bins the region can
+reach and multiplies each complex bin by it.
+
+### Why this target
+
+The routine's first category, a JUCE free header in `Source` with no test at
+all, is exhausted: `Fx/Unit.h` is the only one left and the night of the 27th
+passed it over on purpose, for reasons recorded below that have not changed.
+
+So this is the second category. `SpectralEdit.h` had never been a night's
+target and appeared once in this whole log, in passing. It is JUCE free, it is
+entirely arithmetic, and what it decides is how much of somebody's recording
+survives a repair.
+
+### The fault: half a degenerate box still edited audio nobody selected
+
+`spectralRegionCoverage` carries a guard written in the negative,
+`if (! (distance < fade))`, and a paragraph saying why: a region comes from a
+rectangle somebody dragged, a drag against a degenerate scale is one divide
+away from producing a value that is not a number, and such a value has to fall
+out as untouched rather than being carried into the cosine and multiplied into
+somebody's audio.
+
+The guard only half worked, and the half it missed is worse than the half it
+caught.
+
+With BOTH edges of an axis not a number, nothing reaches that guard at all.
+`std::max (0.0, nan)` is 0.0, so a fade that is not a number is a region with
+no fade, and the early return for a region with no fade takes it first. That
+is the case the test covered, and it was never the case the guard was for.
+
+With ONE edge not a number, which is what a drag that lost a corner gives, the
+axis that still had an edge went on building its ramp. Measured at the shipped
+defaults, a box with a start of 0.01 s and an end that is not a number:
+
+```
+  coverage of the time axis, low = 0.01, high = nan, fade = 0.02
+    -0.0200 -> 0.000000
+    -0.0100 -> 0.000000
+    +0.0000 -> 0.500000
+    +0.0050 -> 0.853553
+    +0.0099 -> 0.999938
+    +0.0101 -> 0.000000
+    +0.0200 -> 0.000000
+```
+
+Two faults in one. The ramp is a repair applied to twenty milliseconds of
+material nobody selected, reaching 0.99994 of full depth. And then it falls to
+nothing in one step the instant the position passes the edge it does know
+about, which is precisely the discontinuity this entire header exists to keep
+out of a repair: the file's own first paragraphs are an argument that a step in
+a mask is a new artefact standing where the old one was.
+
+Nothing errors, nothing is infinite, and the audio is quietly wrong by 0.002 at
+the shipped defaults.
+
+**And the other edge is worse**, which this night's first write-up missed and
+the audit found. With the LOW edge missing rather than the high one, `x < low`
+is false for every x, so the distance is measured from the high edge and goes
+NEGATIVE everywhere below it. A negative distance does not trip the guard
+against a distance past the fade, so `t` runs past one without bound and the
+ramp is not a ramp at all, it is a comb: full depth every fade's width, all the
+way down the axis.
+
+```
+  spectralRegionCoverage (x, nan, 500.0, 50.0), on the header as it stood
+    x     0.0 -> 1.000000      x   250.0 -> 0.000000
+    x    25.0 -> 0.500000      x   300.0 -> 1.000000
+    x    50.0 -> 0.000000      x   400.0 -> 1.000000
+    x   100.0 -> 1.000000      x   450.0 -> 0.000000
+    x   150.0 -> 0.000000      x   475.0 -> 0.500000
+    x   200.0 -> 1.000000      x   499.0 -> 0.999013
+```
+
+Measured through the audio, a 1 kHz tone at 0.5 with a 500 to 1500 Hz notch
+whose start time was what the degenerate divide lost: 0.359 of departure in the
+first millisecond of the clip, which is 72 per cent of the signal, as a step.
+
+Why that is confined to the first frame rather than the whole clip is an
+accident of argument order and is worth writing down, because nothing in either
+file said it. `std::min (a, b)` is `b < a ? b : a` and `std::max (a, b)` is
+`a < b ? b : a`, so a value that is not a number propagates from the FIRST
+argument and not from the second. `std::max (0.0, nan)` is therefore 0.0, which
+is how a fade that is not a number becomes no fade, and `std::min (nan, x)` is
+nan, which is how a start that is not a number collapses the walk to frame
+zero. The containment is not a design.
+
+Fixed by refusing a box that is missing an edge, which is what the guard
+further down already intended for a box missing both:
+
+```cpp
+    if (std::isnan (low) || std::isnan (high))
+        return 0.0;
+```
+
+### The second finding, which is about the suite rather than this header
+
+A mutation that moved `toIndex`'s clamp from before the conversion to after it
+survived the check written to catch it, and the reason is worth more than the
+mutation.
+
+`toIndex` turns a dragged position into an index, and the comment above it is
+right that converting a double outside the range of an int is undefined
+behaviour rather than a large int. What nobody had noticed is that **running
+the suite cannot find that particular undefined behaviour**. GCC does not put
+`float-cast-overflow` in `-fsanitize=undefined`, and does not cover it with
+`-fno-sanitize-recover=undefined` either, so the conversion quietly yields the
+most negative int and the sanitizers say nothing:
+
+```
+$ g++ <exactly the flags run.sh uses> ub.cpp && ./ub
+-2147483648 -2147483648
+exit=0
+```
+
+Worse, the first version of the check passed literals, and a compiler is free
+to evaluate undefined behaviour itself:
+
+```
+  constant 1e300 -> 1024        the right answer, folded at compile time
+  volatile 1e300 -> 0           what the processor does, at the wrong end
+  constant 1e18  -> 1024
+  volatile 1e18  -> 0
+```
+
+So the check was testing GCC's constant folder, which saturates and gets it
+right, and not the function, which lands on bin zero. In the studio a position
+is always a runtime value, because it comes from a time or a frequency somebody
+dragged, and a region above Nyquist would have been repaired at the bottom of
+the spectrum instead of the top.
+
+Two things done about it. Every position in that check now goes through a
+`runtime` helper that launders it through a volatile. And `Tests/run.sh` gains
+`float-cast-overflow` in both its sanitizer list and its no-recover list, so
+the rest of the project stops being blind to the same thing. **All 74 test
+programs pass with it on**, so this costs nothing and closes a class of fault
+that CLAUDE.md's own doctrine assumes is already covered.
+
+### The claim that does not hold: the time taper
+
+The header argued for its two time fades as the frequency argument a quarter
+turn round: a bin on in one frame and off in the next is a step in that bin's
+envelope, a step has energy at every frequency, so switching a band off
+abruptly sprays a click up and down the spectrum.
+
+It does not, and the reason is in `Spectrogram` rather than here. Every output
+sample is a sum of the frames whose windows reach it, four of them at the
+default hop, each tapered by the synthesis window on the way out, so the
+fastest a bin's contribution can change is a window length however abruptly the
+mask switches. Weighted overlap-add has applied a raised cosine before anybody
+asks for one.
+
+Measured, a 2 kHz tone with 1800 to 2200 Hz taken out over 0.4 to 0.6 s, as
+energy landing between 4 and 20 kHz:
+
+```
+  hop  512,  0 ms of time taper: spray -117.6 dB, unedited tone's own leakage -116.4 dB
+  hop  512, 20 ms of time taper: spray -117.7 dB
+  hop  512, 80 ms of time taper: spray -118.2 dB
+  hop 1024,  0 ms of time taper: spray -117.7 dB
+  hop 1024, 20 ms of time taper: spray -117.7 dB
+  hop 1024, 80 ms of time taper: spray -118.2 dB
+```
+
+Every reading is below the floor of the measurement, which is the tone's own
+leakage. The frequency argument, by contrast, holds and is now asserted: 33.6
+dB of ringing with a hard edge against 66.7 dB with 400 Hz of taper.
+
+The first write-up of this put a number on the fall and the audit was right to
+ask what measured it. Nothing did, and the number was wrong. Measured, as the
+time from nine tenths of the tone to one tenth:
+
+```
+                        hop 256    hop 512   hop 1024
+  no taper               15.0 ms    14.0 ms     7.5 ms
+  20 ms of taper         19.5 ms    19.0 ms    10.5 ms
+  80 ms of taper         49.0 ms    49.0 ms    48.0 ms
+```
+
+So it is not thirty milliseconds and it is not independent of the fade. What is
+true is the narrower and more useful claim: with no taper at all the fall is
+already shorter than the 43 ms window that is setting it, so the fade is not
+NEEDED for smoothness. It does lengthen the fall, by a factor of three and a
+half at 80 ms, so it is a control over how long the repair takes to arrive as
+well as over how early it starts. What it cannot do is make the edge cleaner
+than the synthesis window has already made it. The header says that now and the
+test measures all three of those: the spray, the fall time against the window,
+and that a wider fade lengthens it.
+
+One more piece of wording the audit caught: both the header and the test
+claimed these figures hold "at either end of the range of hops this class
+allows", and `Spectrogram` allows any hop from 1 to half the window while the
+test ran two of them. The test now runs an eighth, a quarter and a half of the
+window and says so, and the audit's own sweep of every hop from 2 to 1024 found
+the spray ratio between 0.751 and 0.781 against a threshold of 1.05, so the
+claim was true and the evidence named for it was not the evidence that
+existed.
+
+### What was weaker than it looked, and is not now
+
+**No check on the depth a repair delivers.** Every check in the file used a
+gain of nothing or a gain of one, and those are exactly the two values where
+reading an amplitude as a power, or a power as an amplitude, makes no
+difference at all: zero squared is zero and one squared is one. A repair asked
+for -18 dB and delivering -36, or -9, passed the whole file. It is now checked
+at six gains, as the multiplier where the region fully covers the plane and as
+decibels measured off the audio:
+
+```
+  a gain of 1.00000  asks for   +0.00 dB and the audio moved   -0.00 dB
+  a gain of 0.50000  asks for   -6.02 dB and the audio moved   -6.02 dB
+  a gain of 0.25000  asks for  -12.04 dB and the audio moved  -12.04 dB
+  a gain of 0.12500  asks for  -18.06 dB and the audio moved  -18.06 dB
+  a gain of 0.03125  asks for  -30.10 dB and the audio moved  -30.10 dB
+  a gain of 2.00000  asks for   +6.02 dB and the audio moved   +6.02 dB
+```
+
+**The published taper table was printed and not asserted.** Three plausible
+alternative edge shapes are all smooth, all monotonic, all take the tone out
+and all leave its neighbour alone, so nothing separated them from the raised
+cosine the header claims. Measured:
+
+```
+  fade Hz   raised cos       linear  cos squared
+        0         33.6         33.6         33.6
+      100         39.3         42.8         37.7
+      200         51.9         50.5         45.4
+      400         66.7         55.4         62.4
+      800         79.6         61.4         75.2
+```
+
+The table is asserted now at 200 Hz and 400 Hz with about three decibels of
+margin, and the overall improvement threshold is 30 dB rather than 25, because
+a straight line manages 21.9 and a squared raised cosine 28.8.
+
+**Nothing checked the bounds against the mask.** The comment above the
+visiting bounds says they only decide which frames and bins are worth touching,
+and that what each is multiplied by is decided by `regionGainAt` alone. If that
+is true then the applied mask equals `regionGainAt` over the whole plane and
+not merely inside the range the bounds walked. That is now one randomised check
+over 240 regions, sizes, hops and rates, and it is what catches every way of
+getting the bounds wrong: a fade added where it should be taken off, a loop
+stopping one bin short, a fade below zero left unclamped. Worst disagreement
+over the 240: 3.33e-16.
+
+**Nothing told a product from the smaller of two ramps.** Taking the smaller is
+what somebody would write from the words "inside both", and it agrees with the
+product along every edge of the box, differing only in the four corners. Two
+properties separate them and both are now checked: a product is separable, so
+the ratio between the mask at two frequencies does not depend on the time; and
+the smaller of the two creases where the ramps cross. The crease has to be
+looked for ACROSS that line and not along it, because along it both ramps are
+equal and the smaller of them is one of them, perfectly smooth. Measured across
+it, the product's worst second difference is 1.23e-06 and the smaller of the
+two turns a corner of 1.6e-03.
+
+Also added: which end a runaway index clamps to, a degenerate drag at the
+shipped fades, an unprepared spectrogram, the documented defaults, and the
+frequency fade read against the bin spacing it claims as its floor.
+
+### Mutation testing: 45 tried, 42 caught
+
+`Research/spectral-edit-mutations.py`, compiled with exactly the flags
+`Tests/run.sh` uses. Against the test as it stood on the 28th, 19 of 39 were
+caught and 18 survived. Against the test as it stands now, 42 of 45 are caught
+and the three survivors are genuine no-ops with a measurement behind each
+judgement rather than an argument.
+
+Six of those breakages were caught by the test only after the test itself was
+fixed, and all six are in the commits. Three were found by the harness: the
+constant folded index check above, a check on an unprepared spectrogram that
+read bin 42 where an edit can only reach bin 0, and randomised regions that
+never asked for a fade below zero. Three more were found by the audit, which
+aimed three mutations at this night's own new guard rather than at the shipped
+code and found that only half of it was pinned: every region in the test with
+an edge that is not a number put it on the HIGH edge, so weakening the guard to
+`isnan (high)` alone passed the whole file. That is the gap that hid the worse
+half of the fault described above.
+
+### The three survivors, each a genuine no-op
+
+**The early out on the time ramp, removed.** Its condition implies the product
+below it is zero, so taking it out reaches the same return by the same
+arithmetic. Worth trying because an early out that guards a NaN would not be a
+no-op and this one looks like one. It is not, and the reason is this night's own
+fix: no coverage can be a NaN now that a box with an edge that is not a number
+is refused outright.
+
+**The near edge rounded up rather than down, and the far edge rounded down
+rather than up.** Both are margin. The frame at the ceiling is the first one at
+or after the fade begins, so every frame with any coverage is already inside the
+walk and the one the floor adds is multiplied by one; the bin at the floor is
+the last one at or below the top of the fade, for the same reason the other way
+round.
+
+The first write-up of this said the departure from a multiplication by one was
+0.000e+00 over 1272639 positions and left it there. The audit asked for a size,
+hop, rate and region where that is false and found one, and it was right to:
+that zero came from randomly placed regions, where the near edge of a fade
+essentially never lands on a frame time, so it was a fact about where random
+regions land rather than a property of the arithmetic. `low - fade` and the two
+conversions between seconds and frames are not exact inverses, so a frame can
+sit one ulp inside the fade while the bound rounds it one ulp outside.
+
+`Tests/SpectralEditProbe.cpp` now carries the measurement, aimed at the
+boundary on purpose across eleven orders of magnitude of fade:
+
+```
+  regions dragged anywhere:                12643598 positions, worst 0.000e+00
+  near edge aimed at a frame time:          2315478 positions, worst 1.016e-09
+  the same, fades of a microsecond and up:   747011 positions, worst 0.000e+00
+```
+
+The departure only appears at a fade of a tenth of a picosecond, and is exactly
+zero at every fade a person could set. The verdict is unchanged, the reasoning
+behind it is not, and it is now in the tree rather than in a scratch directory,
+which is what `*Probe.cpp` is for.
+
+### What was checked and found sound
+
+- The arithmetic of the mask itself. Over 240 randomised regions and 400 more
+  in a scratch probe, the applied mask agrees with `regionGainAt` to 3.33e-16,
+  including regions that start before the clip, end after it, reach below
+  direct current and above Nyquist, and are handed over back to front.
+- The phase, which an edit must leave exactly where the analysis found it. The
+  existing check is sound and the gain is a real multiplier on a complex bin.
+- The resynthesis round trip, which `SpectrogramTest` owns and which this
+  depends on. Not re-audited: an open pull request, #68, is on that header.
+- `applySpectralRegions` stacking, and the existing checks on extreme regions,
+  which still hold. One of them holds vacuously and the audit was right to say
+  so: `regions[4]`, the one described as infinite, is built from 1e300 rather
+  than from an infinity and carries a gain of 1.0, and a gain of 1.0 makes
+  `regionGainAt` return exactly 1.0 at every point of the plane whatever the
+  geometry does, so its check on the audio cannot fail. It is still worth
+  having, because it drives 1e300 through `toIndex` under the sanitizer. Real
+  infinities are now checked separately, with a gain of 0.5, because widening
+  this night's own guard from "not a number" to "not finite" survived the whole
+  file and would have stopped a selection dragged off the top of the display
+  from covering anything.
+- The index clamp itself, now that it is tested with laundered inputs: in range
+  for 20000 random positions including values at 1e290, and on the correct end
+  whenever it runs off one.
+
+### The audit, which found five things
+
+Run as the project requires for anything touching audio, on the branch rather
+than on the shipped code, and it earned its place. Four of the five are above:
+the half guard, the thirty milliseconds, the 0.000e+00, and the vacuous
+infinite region. The fifth is wording in the test banner, which claimed all
+four figures of the taper table are asserted when two of them are. The hard
+edge figure is now described as what it is: a region with no fade never reaches
+the cosine, so 33.6 dB is a property of `Spectrogram` and not of the mask, and
+it is held only by the monotonic run.
+
+Three claims the audit checked and upheld, recorded so no later night repeats
+the work: that the new guard is invisible to every legitimate region, by an
+exhaustive sweep of 12^4 combinations of special values through the guarded,
+unguarded and guard-after-swap variants, with the new test file printing
+byte-identical figures against the old header except for the NaN checks; that
+the tightened thresholds have enough margin for Windows and macOS, since the
+ringing figures are a deterministic function of `std::cos` and `RealFFT` rather
+than a noise measurement and are identical under GCC 13 at four optimisation
+levels and under Clang 18; and that `float-cast-overflow` cannot break another
+platform, since CI runs `run.sh` on `ubuntu-latest` only and Clang already has
+that check inside `-fsanitize=undefined`.
+
+### What is still not covered
+
+- Nothing in `Source` includes `SpectralEdit.h`. Like `Fx/Unit.h` it is ahead
+  of its caller, so the UI half, where a box becomes a `SpectralRegion`, does
+  not exist to be audited. The guard this night fixed is about a drag against a
+  degenerate scale, and whether that drag can ever produce one NaN edge rather
+  than two is a question for whoever writes that UI. The header is now correct
+  either way.
+- The default `timeFadeSeconds` of 0.02 is under half of the 2048 point window
+  it will be used with at 48 kHz. Now that the time fade is understood as reach
+  rather than smoothing that is a defensible default and not a floor violation,
+  which is why the comment was corrected rather than the number changed. Worth
+  the owner's judgement when the editor lands.
+- A frequency fade set in hertz does not mean the same thing at two window
+  sizes, and the probe shows how much: 400 Hz is seventeen bins at 48 kHz and
+  2048 points, where it is worth 66.7 dB of ringing, and four bins at 96 kHz and
+  1024, where it is worth 37.0. The header names the spacing of one bin as the
+  useful floor and that is right; what it does not say is that the useful
+  SETTING scales with the same spacing, so a person would have to re-set the
+  fade whenever the session rate or the window changed. An editor offering it in
+  bins and converting would be the fix, which is a note for whoever builds that
+  rather than a fault in the mask.
+- `none > 0.3995` in the reach check passes because the loop it reads stops at
+  0.3995 and returns a large number, so the printed "at its own edge and not
+  before" is inferred and not measured. Harmless, and worth knowing before
+  anybody edits that loop bound.
+- A repair is judged by ear, and nothing here can do that. What the suite can
+  say is that the box is applied where it was drawn, to the depth it asked for,
+  with the edge shape the header claims.
+
+---
+
 ## 2026-12-27: duplicating an effect, merged the same morning
 
 ### What is being looked at
