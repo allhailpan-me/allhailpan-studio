@@ -7,6 +7,35 @@ Newest first.
 
 ---
 
+## 2026-12-29: the spectral repair mask, which has never been audited
+
+### What is being looked at
+
+`Source/SpectralEdit.h`: the region of the time against frequency plane that a
+spectral repair is drawn as, and the multiplier it asks for at each point of
+that plane. `spectralRegionCoverage` is the raised cosine ramp from untouched
+to covered, `regionGainAt` combines the time and frequency ramps into one
+multiplier, and `applySpectralRegion` walks the frames and bins the region can
+reach and multiplies each complex bin by it.
+
+### Why this target
+
+The routine's first category, a JUCE free header in `Source` with no test at
+all, is exhausted: `Fx/Unit.h` is the only one left and the night of the 27th
+passed it over on purpose, for reasons recorded above that have not changed.
+
+So this is the second category. `SpectralEdit.h` has never been a night's
+target. It appears once in this whole log, in passing. It is JUCE free, it is
+entirely arithmetic, and what it decides is how much of somebody's recording
+survives a repair.
+
+### What is left to do
+
+Mutation testing of the header against `Tests/SpectralEditTest.cpp` as it
+stands, then whatever the survivors say to write.
+
+---
+
 ## 2026-12-27: duplicating an effect, merged the same morning
 
 ### What is being looked at
