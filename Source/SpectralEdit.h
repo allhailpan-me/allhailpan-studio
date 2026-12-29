@@ -31,8 +31,14 @@
     gain, over a width the caller chooses, on all four sides. Measured at 48
     kHz with a 2048 point window, a hard edge leaves the edit ringing 33.6 dB
     below the impulse that provoked it and 400 Hz of taper leaves it 66.7 dB
-    below, and `Tests/SpectralEditTest.cpp` asserts that table rather than
-    taking this paragraph's word for it. The cost is that the edit is a little
+    below. `Tests/SpectralEditTest.cpp` asserts the tapered end of that,
+    rather than taking this paragraph's word for it, and is where the shape
+    above is actually pinned: three other perfectly plausible shapes are all
+    smooth and monotonic and all cost between four and eleven decibels of it.
+    The hard edge figure is printed and not asserted, because a region with no
+    fade never reaches the cosine at all, so that one is a property of
+    `Spectrogram`. `Tests/SpectralEditProbe.cpp` has the whole table, across
+    every shape, rate and window size. The cost is that the edit is a little
     less surgical than the box drawn on the screen, which is the right way
     round: a repair that reaches slightly too far is a repair, and one with a
     hard edge is a new artefact standing where the old one was.
@@ -48,14 +54,19 @@
     applied a raised cosine before anybody asks for one. Measured, a band
     taken out of a tone over a stretch of time puts no more energy away from
     that tone with no time taper at all than the unedited tone's own leakage
-    carries, at either end of the range of hops `Spectrogram` allows, and the
-    fall into the edit takes about thirty milliseconds and never comes back
-    up whatever the fade is set to.
+    carries, at an eighth, a quarter and a half of the window, and the fall into
+    the edit never comes back up whatever the fade is set to. With no taper at
+    all that fall takes 14 ms at the default hop, against a window of 43 ms,
+    which is the figure actually setting it.
 
-    So the time fade is not there for smoothness. It is there for reach: how
-    far either side of the box the repair starts pulling the material down,
-    which is a judgement about the performance rather than about the
-    transform, and is why it is in seconds.
+    So the time fade is not NEEDED for smoothness, and that is the useful way
+    to put it. It does lengthen the fall, to 19 ms at the default 20 ms of
+    taper and 49 ms at 80, so it is a control over how long the repair takes
+    to arrive as well as over how early it starts. What it cannot do is make
+    the edge cleaner than the synthesis window has already made it, which is
+    what the frequency fade is for and this one is not.
+    `Tests/SpectralEditTest.cpp` measures all of those rather than taking this
+    paragraph's word for any of them.
 
     Two deliberate choices beyond that.
 
@@ -91,10 +102,11 @@ struct SpectralRegion
 
         Any width reaches, including one well under a window: 50 ms of fade
         starts pulling the material down 50 ms early whatever the analysis
-        size. What no width can do is sharpen the transition, because the
-        synthesis window has already spread it over a window length. So this
-        is a control over where the repair begins and not over how clean its
-        edge is, and the default is short because reaching into the phrase
+        size, and lengthens the fall as well. What no width can do is sharpen
+        the transition, because the synthesis window has already spread it
+        over a window length and a hard time edge sprays nothing. So this is a
+        control over where the repair begins and how long it takes, and not
+        over how clean its edge is, and the default is short because reaching into the phrase
         either side of a cough costs more than it buys. */
     double timeFadeSeconds = 0.02;
 

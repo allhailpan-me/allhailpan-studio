@@ -289,6 +289,22 @@ MUTATIONS = [
      "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
      "    if (std::isnan (low) || std::isnan (high))\n        return 1.0;"),
 
+    ("the guard on a missing edge looks only at the high one",
+     "a box whose LOW edge is missing turns the ramp into a comb, full depth every "
+     "fade's width down the whole axis",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
+     "    if (std::isnan (high))\n        return 0.0;"),
+
+    ("the guard on a missing edge looks only at the low one",
+     "the other half of the same guard",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
+     "    if (std::isnan (low))\n        return 0.0;"),
+
+    ("the guard refuses an edge that is not finite rather than not a number",
+     "a selection dragged off the top of the display stops covering anything",
+     "    if (std::isnan (low) || std::isnan (high))\n        return 0.0;",
+     "    if (! std::isfinite (low) || ! std::isfinite (high))\n        return 0.0;"),
+
     # ---- the documented default --------------------------------------------
     ('the default gain takes the band out entirely',
      'the default is the one the comment above it says is rarely what is wanted',
@@ -307,20 +323,24 @@ EXPECTED_SURVIVORS = {
         "outright.",
 
     "the near edge is rounded up rather than down":
-        "flooring the near edge is pure margin. The frame at the ceiling is the first one at "
-        "or after the fade begins, so every frame with any coverage at all is already inside "
-        "the walk, and the one the floor adds is multiplied by exactly one. Measured over "
-        "1272639 frame and bin positions across 4000 random regions, sizes, hops and rates: "
-        "the worst departure from a multiplication by one in the frames the floor adds is "
-        "0.000e+00, which is what the comment above those bounds claims and nothing had "
-        "checked.",
+        "flooring the near edge is margin. The frame at the ceiling is the first one at or "
+        "after the fade begins, so every frame with any coverage is already inside the walk "
+        "and the one the floor adds is multiplied by one. Measured by "
+        "Tests/SpectralEditProbe.cpp: exactly zero over 12643598 positions from regions "
+        "dragged anywhere, and exactly zero over 747011 positions with the near edge aimed "
+        "straight at a frame time at every fade of a microsecond or more. It is not exactly "
+        "one at ANY fade: low - fade and the two conversions between seconds and frames are "
+        "not exact inverses, so at a fade of a tenth of a picosecond a frame can sit one ulp "
+        "inside the fade while the bound rounds it one ulp outside, worst departure 1.016e-09. "
+        "An audit was right to ask for that distinction: the zero from random regions is a "
+        "fact about where random regions land.",
 
     "the far edge is rounded down rather than up":
         "the same the other way round, and for the same reason: the bin at the floor is the "
         "last one at or below the top of the fade, so the bin the ceiling adds is outside it "
-        "and is multiplied by exactly one. Measured over 36843 positions, worst departure "
-        "0.000e+00. Fewer positions than the near edge because the top of a fade is usually "
-        "past Nyquist, where the floor and the ceiling clamp to the same bin.",
+        "and is multiplied by one. Fewer positions to measure than the near edge, because the "
+        "top of a fade is usually past Nyquist, where the floor and the ceiling clamp to the "
+        "same bin.",
 }
 
 

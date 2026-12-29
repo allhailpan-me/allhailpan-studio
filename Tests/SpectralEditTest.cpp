@@ -25,9 +25,12 @@
 // A hard edge is the naive version and sounds like a tick added where the
 // problem used to be.
 //
-// Those four figures are asserted and not merely printed, with about three
-// decibels of margin, because the taper shape is the one thing in this header
-// that no other check can see. A straight line instead of a raised cosine
+// The 200 Hz and 400 Hz figures are asserted and not merely printed, with
+// about three decibels of margin, because the taper shape is the one thing in
+// this header that no other check can see. The other two are printed and held
+// only by the monotonic run, which is deliberate: a region with no fade never
+// reaches the cosine at all, so the hard edge figure is a property of
+// `Spectrogram` and not of the mask. A straight line instead of a raised cosine
 // measures 55.4 dB at 400 Hz where the raised cosine measures 66.7, and a
 // raised cosine squared measures 45.4 dB at 200 Hz where the raised cosine
 // measures 51.9. Both are still smooth, still monotonic, still take the tone
@@ -37,10 +40,11 @@
 // The second thing worth knowing before reading on is what is NOT here, and
 // it used to be claimed in the header under test. Tapering across time buys
 // none of this. Weighted overlap-add already spreads any per frame switch
-// over a whole window, so a band switched off abruptly in time falls over
-// about thirty milliseconds whatever the mask does, and the energy it puts
+// over a whole window, so the energy a band switched off abruptly in time puts
 // away from itself stays at the floor of the measurement at every taper width
-// and at both ends of the range of hops this class allows. What the time fade
+// and at every hop this file tries, which is an eighth, a quarter and a half
+// of the window. The fall itself takes less than one window with no taper at
+// all, and the taper lengthens it rather than smoothing it. What the time fade
 // controls is reach, and that is what gets asserted instead.
 //
 //   ./Tests/run.sh
@@ -50,6 +54,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -903,7 +908,7 @@ static void theTimeFadeReachesRatherThanSmooths()
     const double inBand = bandEnergy (input, 1800.0, 2200.0);
     const double floorEnergy = bandEnergy (input, 4000.0, 20000.0);
 
-    for (int hop : { fftSize / 4, fftSize / 2 })
+    for (int hop : { fftSize / 8, fftSize / 4, fftSize / 2 })
     {
         auto run = [&input, hop] (double timeFade)
         {
@@ -963,6 +968,54 @@ static void theTimeFadeReachesRatherThanSmooths()
             check (worstRise < 1.0e-3, "the fall into an edit with "
                                        + std::to_string (timeFade) + " of taper comes back up by "
                                        + std::to_string (worstRise));
+        }
+
+        // How long the fall takes, which is the figure the header used to state
+        // as "about thirty milliseconds whatever the fade is set to". It is
+        // neither of those: it is under a window length with no taper, and the
+        // taper lengthens it. Both halves are asserted here because the number
+        // was in a comment with nothing measuring it.
+        double previousFall = 0.0;
+
+        for (double timeFade : { 0.0, 0.02, 0.08 })
+        {
+            const auto output = run (timeFade);
+
+            double from = -1.0, to = -1.0;
+
+            for (int i = (int) (0.30 * rate); i + 24 < (int) (0.60 * rate); i += 24)
+            {
+                double peak = 0.0;
+
+                for (int k = 0; k < 24; ++k)
+                    peak = std::max (peak, std::fabs ((double) output[(size_t) (i + k)]));
+
+                // The tone sits at 0.5, so these are nine tenths and one tenth
+                // of what was there before the edit took hold.
+                if (from < 0.0 && peak < 0.45)
+                    from = (double) i / rate;
+
+                if (to < 0.0 && peak < 0.05)
+                    to = (double) i / rate;
+            }
+
+            const double fall = (to - from) * 1000.0;
+
+            std::printf ("    hop %4d, %2.0f ms of time taper: the fall takes %.1f ms\n",
+                         hop, timeFade * 1000.0, fall);
+
+            check (from > 0.0 && to > from, "the edit at a taper of " + std::to_string (timeFade)
+                                            + " never fell from nine tenths to one tenth");
+
+            if (timeFade == 0.0)
+                check (fall < 1000.0 * (double) fftSize / rate,
+                       "with no time taper at all the fall takes " + std::to_string (fall)
+                       + " ms, which is longer than the " + std::to_string (1000.0 * (double) fftSize / rate)
+                       + " ms window that is supposed to be setting it");
+
+            check (fall > previousFall, "a time taper of " + std::to_string (timeFade)
+                                        + " did not lengthen the fall, which is what it is for");
+            previousFall = fall;
         }
     }
 
@@ -1062,29 +1115,109 @@ static void aDegenerateDragCannotReachTheAudio()
     half.highHertz = notANumber;
     regions.push_back (half);
 
+    // The low edge missing is the half that matters more, and it is a different
+    // fault rather than the mirror of the other one. With `low` not a number,
+    // `x < low` is false for every x, so the distance is measured from the high
+    // edge and goes NEGATIVE everywhere below it. The guard against a distance
+    // past the fade does not fire on a negative distance, so t runs past one
+    // without bound and the ramp becomes a comb: full depth every fade's width,
+    // all the way down the axis. Measured against the header before this was
+    // fixed, a box from a start that is not a number to 0.32 s took 72 per cent
+    // of a tone off in the first millisecond of the clip, as a step.
+    SpectralRegion noStart;
+    noStart.startSeconds = notANumber;
+    noStart.endSeconds = 0.05;
+    noStart.lowHertz = 500.0;
+    noStart.highHertz = 1500.0;
+    regions.push_back (noStart);
+
+    SpectralRegion noBottom;
+    noBottom.startSeconds = 0.0;
+    noBottom.endSeconds = 0.05;
+    noBottom.lowHertz = notANumber;
+    noBottom.highHertz = 1500.0;
+    regions.push_back (noBottom);
+
+    // Both halves of the guard, read off the mask rather than off the audio.
+    // The audio cannot see all of this: a box missing its low frequency edge
+    // collapses the walk to bin zero, because `std::min` propagates a NaN in
+    // its first argument where `std::max` does not, and bin zero of a tone is
+    // nearly empty. So the mask is swept directly, over a grid wide enough to
+    // catch a comb as well as a ramp.
     {
-        double worstStep = 0.0, deepest = 0.0;
-        double previous = regionGainAt (half, -0.05, 480.0);
+        SpectralRegion missing[4];
 
-        for (int i = 1; i <= 4000; ++i)
+        missing[0] = half;
+        missing[1] = noStart;
+        missing[2] = noBottom;
+
+        missing[3].startSeconds = 0.01;
+        missing[3].endSeconds = notANumber;
+        missing[3].lowHertz = notANumber;
+        missing[3].highHertz = 1500.0;
+
+        double deepest = 0.0, worstStep = 0.0;
+
+        for (int which = 0; which < 4; ++which)
         {
-            const double seconds = -0.05 + (double) i * 0.0001;
-            const double here = regionGainAt (half, seconds, 480.0);
+            for (int h = 0; h <= 200; ++h)
+            {
+                const double hertz = (double) h * 120.0;
+                double previous = regionGainAt (missing[which], -0.05, hertz);
 
-            worstStep = std::max (worstStep, std::fabs (here - previous));
-            deepest = std::max (deepest, 1.0 - here);
-            previous = here;
+                for (int i = 1; i <= 1200; ++i)
+                {
+                    const double seconds = -0.05 + (double) i * 0.0001;
+                    const double here = regionGainAt (missing[which], seconds, hertz);
+
+                    worstStep = std::max (worstStep, std::fabs (here - previous));
+                    deepest = std::max (deepest, 1.0 - here);
+                    previous = here;
+                }
+            }
         }
 
-        std::printf ("    a box with one edge missing cuts at most %.6f and steps by at most %.6f\n",
+        std::printf ("    a box with an edge missing cuts at most %.6f and steps by at most %.6f\n",
                      deepest, worstStep);
 
-        check (deepest < 1.0e-12, "a box with one edge missing still cuts by "
+        check (deepest < 1.0e-12, "a box with an edge missing still cuts by "
                                   + std::to_string (deepest));
-        check (worstStep < 1.0e-12, "a box with one edge missing steps by "
+        check (worstStep < 1.0e-12, "a box with an edge missing steps by "
                                     + std::to_string (worstStep)
                                     + ", which is the artefact this file exists to avoid");
     }
+
+    // An edge at infinity is NOT an edge that is missing, and the guard must
+    // not catch it. A top edge of infinity is a region that reaches everything
+    // above its bottom, which is what a selection dragged off the top of the
+    // display means, and it has to go on working. Nothing pinned this, and
+    // widening the guard from "not a number" to "not finite" survived the whole
+    // file.
+    const double forever = std::numeric_limits<double>::infinity();
+
+    SpectralRegion toTheTop;
+    toTheTop.startSeconds = -1.0;
+    toTheTop.endSeconds = 10.0;
+    toTheTop.lowHertz = 1000.0;
+    toTheTop.highHertz = forever;
+    toTheTop.gain = 0.5;
+    toTheTop.frequencyFadeHertz = 100.0;
+
+    check (std::fabs (regionGainAt (toTheTop, 1.0, 5000.0) - 0.5) < 1.0e-12,
+           "a region whose top edge is infinity does not reach 5 kHz");
+    check (std::fabs (regionGainAt (toTheTop, 1.0, 1.0e9) - 0.5) < 1.0e-12,
+           "a region whose top edge is infinity does not reach a gigahertz");
+    check (regionGainAt (toTheTop, 1.0, 500.0) == 1.0,
+           "a region whose top edge is infinity reaches below its own bottom");
+
+    SpectralRegion fromTheBottom = toTheTop;
+    fromTheBottom.lowHertz = -forever;
+    fromTheBottom.highHertz = 1000.0;
+
+    check (std::fabs (regionGainAt (fromTheBottom, 1.0, 10.0) - 0.5) < 1.0e-12,
+           "a region whose bottom edge is minus infinity does not reach 10 Hz");
+    check (regionGainAt (fromTheBottom, 1.0, 5000.0) == 1.0,
+           "a region whose bottom edge is minus infinity reaches above its own top");
 
     for (size_t i = 0; i < regions.size(); ++i)
     {
