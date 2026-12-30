@@ -581,6 +581,29 @@ static void aTakeHasAsManyChannelsAsItsSourceDoes()
                 if (stereo && channels >= 2 && first >= 0 && first <= channels - 2)
                     check (n == 2, "a pair that fits asked for one channel");
             }
+
+    // The validity flag on its own, which `resolve` never produces because it
+    // leaves both indices at zero when it gives up. Asserted against a value
+    // built by hand instead, because the contract is about the flag and not
+    // about how this one function happens to set the rest of the struct: a
+    // reader of `takeChannels` is entitled to pass any `Resolved`, and an
+    // unresolvable input must not be the thing that decides a take is stereo.
+    //
+    // Found by mutation testing, which removed the flag from the condition
+    // and survived everything above it.
+    {
+        InputSource::Resolved nothing;
+        nothing.valid = false;
+        nothing.left  = 0;
+        nothing.right = 1;
+
+        check (InputSource::takeChannels (nothing) == 1,
+               "an input that did not resolve still asked for a stereo take");
+
+        nothing.valid = true;
+        check (InputSource::takeChannels (nothing) == 2,
+               "the same two channels, once they are real, ask for a stereo take");
+    }
 }
 
 //==============================================================================
