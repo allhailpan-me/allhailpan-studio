@@ -94,13 +94,25 @@ public:
         const int capacity = (int) (newSampleRate * 4.0);   // four seconds of slack
         fifo.setTotalSize (capacity);
 
-        // Two channels whatever the source turns out to be. This runs when the
-        // device starts, which is before anybody has armed a strip or chosen
-        // an input, so the count is not known here and cannot be. A mono
-        // capture simply leaves the second channel of the ring alone: the
-        // alternative is reallocating it at `begin`, which would put an
-        // allocation between pressing record and the first block of the
-        // performance for the sake of four seconds of one channel.
+        // Two channels whatever this recorder's last capture was, and whatever
+        // its next one will be. **Do not size this from `channels`.** The
+        // first version of this comment said the count was not known here,
+        // which is wrong and was caught by an audit: a device restart part way
+        // through a take is reachable, as the paragraph above says, so the
+        // latch is often sitting right there to be read.
+        //
+        // It must not be read, because `prepare` is what a recorder gets at a
+        // device restart and `begin` is what it gets at the next take, in that
+        // order. Size the ring to the count of the capture that has just
+        // finished and the next one widens the latch without widening the
+        // ring: a mono take, a buffer size change in Preferences, then a
+        // stereo pair armed, and the first `push` of that performance copies
+        // into a channel the ring has not got. On the audio thread, in a
+        // release build, that is a memcpy to the null terminator JUCE keeps
+        // past the last channel pointer.
+        //
+        // Four seconds of a second channel is the whole price of not having
+        // that, and a mono capture simply leaves it alone.
         ring.setSize (2, capacity);
     }
 
@@ -150,9 +162,30 @@ public:
         {
             const juce::ScopedLock sl (dataLock);
 
-            // Clamped rather than trusted: this sizes buffers that the audio
-            // thread then writes into by index, where a nonsense count is a
-            // read off the end rather than a wrong number.
+            // Under the lock and before `active`, which is load bearing and is
+            // not pinned by anything in `Tests/`: the test's pusher is the
+            // thread that called `begin`, so it cannot tell this ordering from
+            // the wrong one, and an audit confirmed that moving this store
+            // after `active.store (true)` passes the whole suite. What it does
+            // in the engine is let the device callback push one block of the
+            // new performance under the previous take's count, while the
+            // writer thread drains it under the new one. Leave it here.
+
+            // Clamped rather than trusted, and the reason is a file rather
+            // than a memory fault: an earlier version of this comment claimed
+            // the audio thread indexes something by this count, and an audit
+            // established that it does not. Both channel indices in `push`
+            // are literals, and anything other than two simply turns the
+            // second copy off.
+            //
+            // What an unclamped count does instead is worse than it sounds. A
+            // count of seven builds a seven channel take, which
+            // `writeWavFile` writes as a perfectly legal seven channel WAV,
+            // and `SampleCache::load` then clamps the reload to two: the
+            // performance comes back hard left with silence in the right leg,
+            // which is the exact fault `InputSource.h` exists to have stopped,
+            // arriving by another door. A count of zero or less reaches
+            // `setSize (0, frames)` and then a copy into channel 0 of it.
             channels.store (numChannels >= 2 ? 2 : 1);
 
             takeL.clear();
@@ -297,9 +330,12 @@ public:
 
         // A stereo capture given nothing for its right channel hears the left
         // down both, which is what it did for every take this studio ever
-        // wrote. It is now only reached by a capture latched as stereo whose
-        // input became a mono socket part way through, because a source that
-        // was mono when record was pressed is captured as one channel instead.
+        // wrote. The engine still passes a null right on every block of every
+        // mono capture, so this line is reached as often as it ever was; what
+        // changed is that it only has an effect on a capture latched as stereo
+        // whose input became a mono socket part way through. A source that was
+        // mono when record was pressed is one channel, and `stereo` is false,
+        // so the samples this stands in for are never read.
         if (right == nullptr)
             right = left;
 
@@ -425,10 +461,11 @@ private:
 //    the project is reopened.
 //  - A take longer than the format can hold is refused before anything is
 //    written. The data chunk size and the RIFF size are both 32 bit, so past
-//    4 GB, which is four hours and about eight minutes of 48 kHz stereo and
-//    twice that of one channel, there is no size that can be written down. The arithmetic that works
-//    that out used to overflow a signed int on the way to finding out, which
-//    is undefined behaviour and left a negative size in the header.
+//    4 GB, which is four hours and about eight minutes of 48 kHz stereo,
+//    and twice that of one channel, there is no size that can be written
+//    down. The arithmetic that works that out used to overflow a signed int
+//    on the way to finding out, which is undefined behaviour and left a
+//    negative size in the header.
 //  - A file already at that path which could not be removed is refused,
 //    because JUCE opens an existing file and seeks to its end, so the take
 //    would be appended to whatever was there, under a header describing a
@@ -551,9 +588,13 @@ inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>
 
     // Reached by half of all mono takes, and by no stereo one. Two channels
     // of three byte samples is six bytes a frame, so a stereo data chunk is
-    // always even and this branch sat unexecuted from the day it was written;
-    // one channel is three bytes a frame, so the chunk is odd whenever the
-    // frame count is, which is half of them.
+    // always even; one channel is three bytes a frame, so the chunk is odd
+    // whenever the frame count is, which is half of them. No take had ever
+    // been mono, so until now nothing in the studio reached this branch,
+    // though `RecorderTest` has written one channel files at odd lengths
+    // since before that was true and has always asserted its three
+    // properties. An audit corrected an earlier version of this comment,
+    // which claimed the branch had never executed at all.
     //
     // Worth saying what the byte is for, since nothing obvious breaks without
     // it. The specification requires it: "If the chunk size is an odd number

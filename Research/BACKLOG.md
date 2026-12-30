@@ -1615,10 +1615,13 @@ is in tonight's pull request. What it settled:
   `-0.831783138`), so the same change there would be audible. What would break
   it here is somebody making the pan law depend on what a clip contains.
 - **The pad byte is already written, and was waiting for exactly this.** Two
-  channels of 24 bit samples is six bytes a frame, so the data chunk has
-  always been even and `writeWavFile`'s pad has never once fired. One channel
-  is three bytes a frame, so it fires on every odd length take, which is half
-  of them. The rule is in the Microsoft and IBM Multimedia Programming
+  channels of 24 bit samples is six bytes a frame, so the data chunk of a take
+  has always been even and no take has ever reached `writeWavFile`'s pad. One
+  channel is three bytes a frame, so it fires on every odd length take, which
+  is half of them. Corrected by the audit: the branch is not unexecuted code.
+  `RecorderTest` has written one channel files at odd lengths for a long time
+  and has always asserted the pad's three properties. It is takes that never
+  reached it, which is the thing that changes. The rule is in the Microsoft and IBM Multimedia Programming
   Interface and Data Specifications 1.0, chapter 2: "If the chunk size is an
   odd number of bytes, a pad byte with value zero is written after ckData",
   and "This size value does not include the size of the ckID or ckSize fields
@@ -1637,6 +1640,27 @@ is in tonight's pull request. What it settled:
   is "four hours and about eight minutes of 48 kHz stereo", which stays true,
   and one channel doubles it. The boundary has to be asked of `wavSizes`
   directly, because no test writes a file that long.
+
+### What the audit found
+
+Reviewed by the `auditor` agent, on the assumption the change was wrong, with
+the full report in the pull request. It could not break the code. All six of
+the claims put to it hold, including the level, the synchronisation of the
+latch, and the one with no test over it, which is that the channel count
+`startAudioRecording` resolves against and the count the callback resolves
+against cannot disagree: it checked each backend in the JUCE 9.0.3 tree rather
+than assuming, and both figures come out of one loop in every one of them.
+
+What it did find was **a gap in the test around the one line in the change
+whose rationale is to not do the obvious thing**, and five comments saying
+something the code does not. Both are written up in the pull request. The test
+gap is the one worth repeating here, because it is the shape this project keeps
+meeting: sizing the ring from the latch instead of from the constant passed the
+whole suite, and the sequence that breaks it is a mono take, a buffer size
+change in Preferences, then a stereo pair, which copies into a channel the ring
+has not got on the audio thread. Every other test in the file builds a fresh
+recorder and calls `prepare` once while the latch is still at its default. There
+is a test for it now, in both orders.
 
 ### What this does not do
 

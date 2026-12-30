@@ -49,10 +49,7 @@ FLAGS = [
     "-D_GLIBCXX_ASSERTIONS", "-pthread",
 ]
 
-LATCH = """            // Clamped rather than trusted: this sizes buffers that the audio
-            // thread then writes into by index, where a nonsense count is a
-            // read off the end rather than a wrong number.
-            channels.store (numChannels >= 2 ? 2 : 1);"""
+LATCH = "            channels.store (numChannels >= 2 ? 2 : 1);"
 
 BOUND = """        const int total = captureChannels == 2
                             ? (int) std::min (takeL.size(), takeR.size())
@@ -191,6 +188,31 @@ MUTATIONS = [
 
         const bool stereo = channels.load() == 2;""",
      "        const bool stereo = channels.load() == 2;"),
+
+    ("Recorder.h", "RecorderTest.cpp",
+     "the ring sized from the latch",
+     "a stereo take after a mono one copying into a channel the ring has not got",
+     "        ring.setSize (2, capacity);",
+     "        ring.setSize (channels.load(), capacity);"),
+
+    ("Recorder.h", "RecorderTest.cpp",
+     "the latch stored after the capture is live",
+     "one block of a new performance pushed under the previous take's count",
+     """            fifo.reset();
+        }
+        dropped.store (0);
+        startBeat.store (-1.0);
+        framesPushed.store (0);
+        wrapCount.store (0);
+        active.store (true);""",
+     """            fifo.reset();
+        }
+        dropped.store (0);
+        startBeat.store (-1.0);
+        framesPushed.store (0);
+        wrapCount.store (0);
+        active.store (true);
+        channels.store (numChannels >= 2 ? 2 : 1);"""),
 
     # ---- InputSource.h: how many channels a take has ----------------------
 

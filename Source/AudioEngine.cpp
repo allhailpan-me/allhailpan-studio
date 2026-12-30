@@ -3381,11 +3381,17 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             // input, so a source that was mono when record was pressed is one
             // channel in the file and is centred when it is played, by the
             // same `std::min (1, channels - 1)` read every mono sample gets.
-            // This is now the mid take case: an input cleared or switched to a
-            // socket after the capture started. Left as it is because a
-            // stereo capture that suddenly has one channel of truth is better
-            // off with it down both sides than with silence down one, which is
-            // the fault this whole path exists to have stopped.
+            // This is now the mid take case, and it is one case rather than
+            // two: a strip switched to a mono socket after the capture
+            // started. An input cleared does not arrive here at all, which an
+            // audit corrected in this comment: it leaves `assignment.assigned`
+            // false, so `pick` is unusable and the padding branch above pushes
+            // silence down both sides instead.
+            //
+            // Left as it is because a stereo capture that suddenly has one
+            // channel of truth is better off with it down both sides than with
+            // silence down one, which is the fault this whole path exists to
+            // have stopped.
             capture.push (inputChannelData[pick.left],
                           pick.isCentred() ? nullptr : inputChannelData[pick.right],
                           numSamples, blockStartBeat, blockWraps.data(), blockWrapCount);

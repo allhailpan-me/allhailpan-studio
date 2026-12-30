@@ -824,6 +824,7 @@ static void testCaptureChannelCount()
         r.push (l.data(), nullptr, block, 0.0);
         const auto takes = r.end();
 
+        check (takes.size() == 1, "a stereo capture of one channel makes a take");
         if (! takes.empty())
         {
             const auto& t = takes.front();
@@ -850,6 +851,7 @@ static void testCaptureChannelCount()
         r.push (l.data(), rr.data(), block, 0.0);      // the input became a pair
         const auto takes = r.end();
 
+        check (takes.size() == 1, "a mono capture whose input changed makes a take");
         if (! takes.empty())
         {
             const auto& t = takes.front();
@@ -875,6 +877,7 @@ static void testCaptureChannelCount()
         r.push (l.data(), nullptr, block, 0.0);        // the input became one socket
         const auto takes = r.end();
 
+        check (takes.size() == 1, "a stereo capture whose input changed makes a take");
         if (! takes.empty())
         {
             const auto& t = takes.front();
@@ -939,6 +942,7 @@ static void testCaptureChannelCount()
         r.push (l.data(), rr.data(), block, 0.0);
         const auto takes = r.end();
 
+        check (takes.size() == 1, "a stereo push makes a take");
         if (! takes.empty())
         {
             const auto& t = takes.front();
@@ -948,6 +952,105 @@ static void testCaptureChannelCount()
 
             check (apart, "a stereo source keeps its two sides");
         }
+    }
+}
+
+/** The ring is two channels wide whatever this recorder last captured.
+
+    Found by an audit, which sized the ring from the latch instead of from the
+    constant and watched the whole of this file pass. It is not a no-op, and
+    the sequence that breaks it is two clicks and a take:
+
+        record a guitar on a mono input, so the latch is left at one
+        change the buffer size in Preferences, which restarts the device and
+            calls prepare on every recorder
+        arm a stereo pair and record
+
+    The first push of that second performance copies into a channel the ring
+    has not got, on the audio thread, which in a release build is a memcpy to
+    the null terminator JUCE keeps past the last channel pointer.
+
+    Nothing else here could see it: every other test builds a fresh recorder
+    and calls prepare once, while the latch is still at its default of two, and
+    the one test that calls prepare twice only ever captures stereo. So the
+    property is asserted directly, in the order that breaks it, and both takes
+    are checked rather than only the second: a ring that is too narrow for the
+    second take is the fault, and a ring that was somehow too narrow for the
+    first would be the same fault a take earlier. */
+static void testTheRingSurvivesAChangeOfSource()
+{
+    std::printf ("A mono take, a device restart, then a stereo one\n");
+
+    const int block = 64;
+    std::vector<float> l ((size_t) block), rr ((size_t) block);
+    for (int i = 0; i < block; ++i) { l[(size_t) i] = stamp (i, 0); rr[(size_t) i] = stamp (i, 1); }
+
+    Recorder r;
+
+    // One mono take, which leaves the latch at one.
+    r.prepare (1000.0);
+    r.setCaptureOffset (0, 0.0);
+    r.begin (1);
+    r.push (l.data(), nullptr, block, 0.0);
+    const auto first = r.end();
+
+    check (first.size() == 1, "the mono take arrives");
+    if (! first.empty())
+        check (first.front().audio.getNumChannels() == 1, "and is one channel");
+
+    // The device restart. prepare is what a recorder gets here, and it must
+    // not take the latch as the shape of what comes next.
+    r.prepare (1000.0);
+
+    // Then a stereo pair on the same recorder.
+    r.setCaptureOffset (0, 0.0);
+    r.begin (2);
+    r.push (l.data(), rr.data(), block, 0.0);
+    const auto second = r.end();
+
+    check (second.size() == 1, "the stereo take that follows it arrives");
+    if (! second.empty())
+    {
+        const auto& t = second.front();
+        check (t.audio.getNumChannels() == 2, "and is two channels");
+        check (t.audio.getNumSamples() == block, "of the whole block");
+
+        bool apart = t.audio.getNumChannels() == 2;
+        for (int i = 0; i < t.audio.getNumSamples() && apart; ++i)
+            apart = std::abs (t.audio.getSample (0, i) - stamp (i, 0)) < 1.0e-7f
+                 && std::abs (t.audio.getSample (1, i) - stamp (i, 1)) < 1.0e-7f;
+
+        check (apart, "with both sides of the pair in it, each its own samples");
+    }
+
+    // And the other way round, since a restart can fall either side of a
+    // change of source and the ring is asked for the same width both times.
+    Recorder s;
+    s.prepare (1000.0);
+    s.setCaptureOffset (0, 0.0);
+    s.begin (2);
+    s.push (l.data(), rr.data(), block, 0.0);
+    const auto stereoFirst = s.end();
+
+    s.prepare (1000.0);
+    s.setCaptureOffset (0, 0.0);
+    s.begin (1);
+    s.push (l.data(), nullptr, block, 0.0);
+    const auto monoSecond = s.end();
+
+    check (stereoFirst.size() == 1 && monoSecond.size() == 1,
+           "a stereo take and then a mono one both arrive");
+
+    if (! monoSecond.empty())
+    {
+        check (monoSecond.front().audio.getNumChannels() == 1,
+               "and the mono one is still one channel after a stereo capture");
+
+        bool right = monoSecond.front().audio.getNumSamples() == block;
+        for (int i = 0; i < monoSecond.front().audio.getNumSamples() && right; ++i)
+            right = std::abs (monoSecond.front().audio.getSample (0, i) - stamp (i, 0)) < 1.0e-7f;
+
+        check (right, "holding its own samples rather than the pair's");
     }
 }
 
@@ -2143,6 +2246,7 @@ int main()
     testRoundTrip();
     testRingWrap();
     testCaptureChannelCount();
+    testTheRingSurvivesAChangeOfSource();
     testLoopPassesDoNotDependOnTheChannelCount();
     testShorteningIsReported();
     testDeviceRestartMidTake();
