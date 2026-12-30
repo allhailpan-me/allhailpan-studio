@@ -10184,8 +10184,18 @@ loop wrap is not where the hanging note lives:
   the path works only because All Notes Off is behind them and the pedal lift
   is ahead of them. The specification is explicit that this is not good
   enough: "Since recognition of All Notes Off is not required of the receiver,
-  all notes should first be turned off by transmitting individual Note Off
-  messages".
+  all notes should first be turned off by transmitting individual Note-Off
+  messages prior to sending an All Notes Off" (ALL NOTES OFF, in CHANNEL MODE
+  MESSAGES, printed page 24).
+
+  **The quotation was short of its own point until 30 December**, and the
+  clause that was missing is the one that states the order: the version
+  carried here and in `HoldPedal.h` stopped at "individual Note Off messages",
+  so the ordering it is cited for was being justified by the half of the
+  sentence that does not state it. The sentence was also marked unverified in
+  the header for a month, because the page could not be reached. It has been
+  read since, in two mirrors of the MMA printing and in two document versions
+  five months apart, and the provenance is in `HoldPedal.h`.
 
   **This is the one the first implementation failed to deliver, and the way
   it failed is the most useful thing in this entry.** The lift was put in a
