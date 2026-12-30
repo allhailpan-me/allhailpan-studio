@@ -1680,6 +1680,31 @@ tiers under it have to move down a step.
 No release was cut for this. It is user visible, but only two of the three
 platforms have built it, and the rule here is all three.
 
+**macOS has never compiled this code, and the evidence says a runner rather
+than the code.** Branch run **52729328236** on `2aecdb0c`, which is the tree
+that was squashed, reports a run level conclusion of **failure**, and that is
+worth not misreading: `tests`, `windows-latest` and `ubuntu-latest` are all
+`success` with real runners, and `macos-latest` is **cancelled with an empty
+`runner_name` and zero steps**, which is exactly the allocation timeout
+signature the v0.17.0 standing note at the top of this file sets out for
+telling a runner that never arrived from a build that failed. A cancelled job
+makes the whole run read as a failure, so the run level conclusion is the
+thing that misleads here, not the jobs.
+
+Main's own runs on `6a88100c` and `beb22de` were still `pending` with no jobs
+allocated at all more than ten minutes after they were created, so the pool was
+congested across every platform at the time, which is consistent with the same
+cause.
+
+**So whoever cuts v0.18.0 has to treat macOS as unproven on this change rather
+than as proven by the merge**, and the remedy is the one that note already
+gives: re-run that one job, and keep re-running until a runner arrives, rather
+than dispatching the tag again. Nothing in this change is platform specific:
+it is a channel count through `juce::AudioBuffer` and a `std::atomic<int>`,
+with no new API and no new include. The risk of macOS being the one that fails
+is correspondingly low, which is a reason to check it rather than a reason not
+to.
+
 ### What this does not do
 
 It does not make the take folder, the comp or the arrangement treat a one
