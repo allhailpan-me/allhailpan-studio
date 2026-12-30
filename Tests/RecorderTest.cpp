@@ -14,7 +14,8 @@
 //
 //  - everything pushed comes back out, in order, across a ring wrap
 //  - a take that was shortened says so, by every route that can shorten one
-//  - a mono source is centred rather than pinned to one speaker
+//  - a take has as many channels as its source did, latched when the capture
+//    began, so a mono source is one channel and is centred by the reader
 //  - the recorder cannot produce more passes than a project can store
 //  - the bytes of the WAV, against the layout the specification gives rather
 //    than against another copy of this writer's own arithmetic
@@ -666,7 +667,7 @@ static void testRoundTrip()
     Recorder r;
     r.prepare (1000.0);           // a ring of four thousand frames
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     const int block = 128, blocks = 20;
     std::vector<float> l ((size_t) block), rr ((size_t) block);
@@ -717,7 +718,7 @@ static void testRingWrap()
     Recorder r;
     r.prepare (1000.0);           // four thousand frames
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     // Deliberately not a divisor of the ring size, so the wrap lands inside a
     // block rather than on its edge.
@@ -766,11 +767,22 @@ static void testRingWrap()
     check (firstWrong < 0, "the samples are in order across every wrap of the ring");
 }
 
-/** CLAUDE.md: a mono source is centred rather than pinned to one speaker. A
-    null right channel is how push is told the take is one instrument. */
-static void testMonoIsCentred()
+/** One instrument is one channel, and a pair is two.
+
+    CLAUDE.md's rule is that a mono source is centred rather than pinned to one
+    speaker, and for a long time this header did that by writing the same
+    samples down both sides of a stereo take. That centred it and wrote the
+    performance twice. Centring is the reader's job now: a one channel sample
+    is read into both legs by `std::min (1, channels - 1)` in both mixing
+    loops, so the take is one channel and is still centred.
+
+    So the property here is the channel count of the take against the count
+    the capture was begun with, and the samples in it against what was pushed.
+    Both halves matter: a take with the right number of channels and the wrong
+    samples in them is the sort of fault this project keeps meeting. */
+static void testCaptureChannelCount()
 {
-    std::printf ("Mono centred, stereo kept apart\n");
+    std::printf ("One instrument is one channel, a pair is two\n");
 
     const int block = 64;
     std::vector<float> l ((size_t) block), rr ((size_t) block);
@@ -780,7 +792,7 @@ static void testMonoIsCentred()
         Recorder r;
         r.prepare (1000.0);
         r.setCaptureOffset (0, 0.0);
-        r.begin();
+        r.begin (1);
         r.push (l.data(), nullptr, block, 0.0);
         const auto takes = r.end();
 
@@ -788,12 +800,71 @@ static void testMonoIsCentred()
         if (! takes.empty())
         {
             const auto& t = takes.front();
+
+            check (t.audio.getNumChannels() == 1, "one instrument is one channel");
+            check (t.audio.getNumSamples() == block, "and every frame of it");
+
+            bool right = t.audio.getNumSamples() == block;
+            for (int i = 0; i < t.audio.getNumSamples() && right; ++i)
+                right = std::abs (t.audio.getSample (0, i) - stamp (i, 0)) < 1.0e-7f;
+
+            check (right, "holding the samples that were pushed, in order");
+        }
+    }
+
+    // The same source, captured as stereo because that is what the strip was
+    // set to when record was pressed. Both sides, the same in each, which is
+    // what every take in this studio used to be and is now only what a capture
+    // whose input changed under it gets.
+    {
+        Recorder r;
+        r.prepare (1000.0);
+        r.setCaptureOffset (0, 0.0);
+        r.begin (2);
+        r.push (l.data(), nullptr, block, 0.0);
+        const auto takes = r.end();
+
+        check (takes.size() == 1, "a stereo capture of one channel makes a take");
+        if (! takes.empty())
+        {
+            const auto& t = takes.front();
+            check (t.audio.getNumChannels() == 2, "a stereo capture stays two channels");
+
             bool centred = t.audio.getNumSamples() == block;
             for (int i = 0; i < t.audio.getNumSamples() && centred; ++i)
                 centred = std::abs (t.audio.getSample (0, i) - t.audio.getSample (1, i)) < 1.0e-9f
                        && std::abs (t.audio.getSample (0, i) - stamp (i, 0)) < 1.0e-7f;
 
-            check (centred, "one instrument is written to both sides, the same in each");
+            check (centred, "given one channel it writes it to both sides, the same in each");
+        }
+    }
+
+    // The latch, from both directions. The engine resolves a strip's input on
+    // every block, so what `push` is handed can change in the middle of a
+    // performance; what it cannot do is change the shape of the file.
+    {
+        Recorder r;
+        r.prepare (1000.0);
+        r.setCaptureOffset (0, 0.0);
+        r.begin (1);
+        r.push (l.data(), nullptr, block, 0.0);
+        r.push (l.data(), rr.data(), block, 0.0);      // the input became a pair
+        const auto takes = r.end();
+
+        check (takes.size() == 1, "a mono capture whose input changed makes a take");
+        if (! takes.empty())
+        {
+            const auto& t = takes.front();
+            check (t.audio.getNumChannels() == 1,
+                   "a mono capture handed a pair part way through stays one channel");
+            check (t.audio.getNumSamples() == 2 * block,
+                   "and keeps every frame of both blocks");
+
+            bool left = true;
+            for (int i = 0; i < block && left; ++i)
+                left = std::abs (t.audio.getSample (0, block + i) - stamp (i, 0)) < 1.0e-7f;
+
+            check (left, "hearing the left of the pair rather than a mix of it");
         }
     }
 
@@ -801,10 +872,77 @@ static void testMonoIsCentred()
         Recorder r;
         r.prepare (1000.0);
         r.setCaptureOffset (0, 0.0);
-        r.begin();
+        r.begin (2);
+        r.push (l.data(), rr.data(), block, 0.0);
+        r.push (l.data(), nullptr, block, 0.0);        // the input became one socket
+        const auto takes = r.end();
+
+        check (takes.size() == 1, "a stereo capture whose input changed makes a take");
+        if (! takes.empty())
+        {
+            const auto& t = takes.front();
+            check (t.audio.getNumChannels() == 2,
+                   "a stereo capture handed one channel part way through stays two");
+            check (t.audio.getNumSamples() == 2 * block, "and keeps every frame");
+        }
+    }
+
+    // A mono capture long enough to wrap the ring and long enough to need the
+    // writer thread. This is the shape the change could most easily have
+    // shipped broken: the length of a take used to be bounded by the shorter
+    // of the two channel vectors, and a mono capture never fills the second,
+    // so that bound would make every take empty. A recording that ran
+    // perfectly and produced nothing, on what is now the common path.
+    {
+        const int rate = 1000;
+        Recorder r;
+        r.prepare ((double) rate);                      // four thousand frames of ring
+        r.setCaptureOffset (0, 0.0);
+        r.begin (1);
+
+        const int blockSize = 700;
+        const int blocks    = 9;                        // 6300 frames through a 4000 ring
+        std::vector<float> wide ((size_t) blockSize);
+        int pushed = 0;
+
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+                wide[(size_t) i] = stamp (pushed + i, 0);
+
+            r.push (wide.data(), nullptr, blockSize, 0.0);
+            pushed += blockSize;
+            juce::drainGate().pump();
+        }
+
+        const auto takes = r.end();
+
+        check (takes.size() == 1, "a long mono capture makes one take");
+        if (! takes.empty())
+        {
+            const auto& t = takes.front();
+            check (t.audio.getNumChannels() == 1, "of one channel");
+            check (t.audio.getNumSamples() == pushed,
+                   "holding every frame that was pushed rather than none of them");
+
+            int wrong = -1;
+            for (int i = 0; i < t.audio.getNumSamples() && wrong < 0; ++i)
+                if (std::abs (t.audio.getSample (0, i) - stamp (i, 0)) > 1.0e-7f)
+                    wrong = i;
+
+            check (wrong < 0, "in order, across every wrap of the ring");
+        }
+    }
+
+    {
+        Recorder r;
+        r.prepare (1000.0);
+        r.setCaptureOffset (0, 0.0);
+        r.begin (2);
         r.push (l.data(), rr.data(), block, 0.0);
         const auto takes = r.end();
 
+        check (takes.size() == 1, "a stereo push makes a take");
         if (! takes.empty())
         {
             const auto& t = takes.front();
@@ -814,6 +952,160 @@ static void testMonoIsCentred()
 
             check (apart, "a stereo source keeps its two sides");
         }
+    }
+}
+
+/** The ring is two channels wide whatever this recorder last captured.
+
+    Found by an audit, which sized the ring from the latch instead of from the
+    constant and watched the whole of this file pass. It is not a no-op, and
+    the sequence that breaks it is two clicks and a take:
+
+        record a guitar on a mono input, so the latch is left at one
+        change the buffer size in Preferences, which restarts the device and
+            calls prepare on every recorder
+        arm a stereo pair and record
+
+    The first push of that second performance copies into a channel the ring
+    has not got, on the audio thread, which in a release build is a memcpy to
+    the null terminator JUCE keeps past the last channel pointer.
+
+    Nothing else here could see it: every other test builds a fresh recorder
+    and calls prepare once, while the latch is still at its default of two, and
+    the one test that calls prepare twice only ever captures stereo. So the
+    property is asserted directly, in the order that breaks it, and both takes
+    are checked rather than only the second: a ring that is too narrow for the
+    second take is the fault, and a ring that was somehow too narrow for the
+    first would be the same fault a take earlier. */
+static void testTheRingSurvivesAChangeOfSource()
+{
+    std::printf ("A mono take, a device restart, then a stereo one\n");
+
+    const int block = 64;
+    std::vector<float> l ((size_t) block), rr ((size_t) block);
+    for (int i = 0; i < block; ++i) { l[(size_t) i] = stamp (i, 0); rr[(size_t) i] = stamp (i, 1); }
+
+    Recorder r;
+
+    // One mono take, which leaves the latch at one.
+    r.prepare (1000.0);
+    r.setCaptureOffset (0, 0.0);
+    r.begin (1);
+    r.push (l.data(), nullptr, block, 0.0);
+    const auto first = r.end();
+
+    check (first.size() == 1, "the mono take arrives");
+    if (! first.empty())
+        check (first.front().audio.getNumChannels() == 1, "and is one channel");
+
+    // The device restart. prepare is what a recorder gets here, and it must
+    // not take the latch as the shape of what comes next.
+    r.prepare (1000.0);
+
+    // Then a stereo pair on the same recorder.
+    r.setCaptureOffset (0, 0.0);
+    r.begin (2);
+    r.push (l.data(), rr.data(), block, 0.0);
+    const auto second = r.end();
+
+    check (second.size() == 1, "the stereo take that follows it arrives");
+    if (! second.empty())
+    {
+        const auto& t = second.front();
+        check (t.audio.getNumChannels() == 2, "and is two channels");
+        check (t.audio.getNumSamples() == block, "of the whole block");
+
+        bool apart = t.audio.getNumChannels() == 2;
+        for (int i = 0; i < t.audio.getNumSamples() && apart; ++i)
+            apart = std::abs (t.audio.getSample (0, i) - stamp (i, 0)) < 1.0e-7f
+                 && std::abs (t.audio.getSample (1, i) - stamp (i, 1)) < 1.0e-7f;
+
+        check (apart, "with both sides of the pair in it, each its own samples");
+    }
+
+    // And the other way round, since a restart can fall either side of a
+    // change of source and the ring is asked for the same width both times.
+    Recorder s;
+    s.prepare (1000.0);
+    s.setCaptureOffset (0, 0.0);
+    s.begin (2);
+    s.push (l.data(), rr.data(), block, 0.0);
+    const auto stereoFirst = s.end();
+
+    s.prepare (1000.0);
+    s.setCaptureOffset (0, 0.0);
+    s.begin (1);
+    s.push (l.data(), nullptr, block, 0.0);
+    const auto monoSecond = s.end();
+
+    check (stereoFirst.size() == 1 && monoSecond.size() == 1,
+           "a stereo take and then a mono one both arrive");
+
+    if (! monoSecond.empty())
+    {
+        check (monoSecond.front().audio.getNumChannels() == 1,
+               "and the mono one is still one channel after a stereo capture");
+
+        bool right = monoSecond.front().audio.getNumSamples() == block;
+        for (int i = 0; i < monoSecond.front().audio.getNumSamples() && right; ++i)
+            right = std::abs (monoSecond.front().audio.getSample (0, i) - stamp (i, 0)) < 1.0e-7f;
+
+        check (right, "holding its own samples rather than the pair's");
+    }
+}
+
+/** A mono capture splits into loop passes exactly as a stereo one does.
+
+    The split is RecordAlign's arithmetic and has its own test, so what is
+    asserted here is that the channel count does not reach it: the same pushes
+    with the same wraps have to produce the same passes, of the same lengths,
+    whichever shape the take is. A split that moved with the channel count
+    would put the joins of a looped vocal in different places depending on
+    whether the singer was recorded through one socket or two. */
+static void testLoopPassesDoNotDependOnTheChannelCount()
+{
+    std::printf ("Loop passes are the same shape in mono and in stereo\n");
+
+    const int block = 120;
+    std::vector<float> l ((size_t) block), rr ((size_t) block);
+    for (int i = 0; i < block; ++i) { l[(size_t) i] = stamp (i, 0); rr[(size_t) i] = stamp (i, 1); }
+
+    auto capture = [&] (int channels)
+    {
+        Recorder r;
+        r.prepare (1000.0);
+        r.setCaptureOffset (7, 0.001);
+        r.begin (channels);
+
+        const Recorder::LoopWrap wraps[] { { 40, 0.0 }, { 90, 0.0 } };
+        r.push (l.data(), channels == 2 ? rr.data() : nullptr, block, 0.0, wraps, 2);
+
+        return r.end();
+    };
+
+    const auto mono   = capture (1);
+    const auto stereo = capture (2);
+
+    check (mono.size() == stereo.size(), "the same number of passes either way");
+    check (mono.size() == 3, "and it is the three a pair of wraps makes");
+
+    for (size_t i = 0; i < mono.size() && i < stereo.size(); ++i)
+    {
+        check (mono[i].audio.getNumChannels() == 1, "every mono pass is one channel");
+        check (stereo[i].audio.getNumChannels() == 2, "every stereo pass is two");
+        check (mono[i].audio.getNumSamples() == stereo[i].audio.getNumSamples(),
+               "the passes are the same length either way");
+        check (std::abs (mono[i].startBeat - stereo[i].startBeat) < 1.0e-12,
+               "and start at the same beat");
+        check (mono[i].preRollFrames == stereo[i].preRollFrames,
+               "with the same pre-roll in front of them");
+
+        const int n = std::min (mono[i].audio.getNumSamples(), stereo[i].audio.getNumSamples());
+        bool same = true;
+        for (int k = 0; k < n && same; ++k)
+            same = std::abs (mono[i].audio.getSample (0, k) - stereo[i].audio.getSample (0, k)) < 1.0e-9f;
+
+        check (same, "holding the same samples in the channel they share");
     }
 }
 
@@ -829,7 +1121,7 @@ static void testShorteningIsReported()
         Recorder r;
         r.prepare (1000.0);                // four thousand frames
         r.setCaptureOffset (0, 0.0);
-        r.begin();
+        r.begin (2);
 
         const int block = 9000;
         std::vector<float> l ((size_t) block, 0.25f);
@@ -857,7 +1149,7 @@ static void testShorteningIsReported()
         Recorder r;
         r.prepare (1000.0);
         r.setCaptureOffset (0, 0.0);
-        r.begin();
+        r.begin (2);
 
         const int block = 128;
         std::vector<float> l ((size_t) block, 0.5f);
@@ -890,7 +1182,7 @@ static void testShorteningIsReported()
         r.push (l.data(), l.data(), block, 0.0);
         r.push (nullptr, nullptr, block, 0.0);
 
-        r.begin();
+        r.begin (2);
         r.push (l.data(), l.data(), block, 0.0);
         const auto takes = r.end();
 
@@ -914,7 +1206,7 @@ static void testDeviceRestartMidTake()
     Recorder r;
     r.prepare (1000.0);
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     const int block = 128;
     std::vector<float> l ((size_t) block), rr ((size_t) block);
@@ -969,7 +1261,7 @@ static void testLoopPasses()
     Recorder r;
     r.prepare (1000.0);
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     const int block = 100;
     std::vector<float> l ((size_t) block, 0.1f);
@@ -1015,7 +1307,7 @@ static void testWrapOffsetIsClamped()
     Recorder r;
     r.prepare (1000.0);
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     const int block = 100;
     std::vector<float> l ((size_t) block, 0.1f);
@@ -1048,7 +1340,7 @@ static void testPassCountFitsATakeFolder()
     Recorder r;
     r.prepare (48000.0);
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     const int block = 8;
     std::vector<float> l ((size_t) block, 0.1f);
@@ -1094,7 +1386,7 @@ static void testLifecycle()
     check (! r.isActive(), "a recorder starts idle");
     check (r.end().empty(), "ending a recorder that never began gives nothing");
 
-    r.begin();
+    r.begin (2);
     check (r.isActive(), "begin arms it");
     check (r.end().empty(), "a capture with nothing in it produces no take");
     check (! r.isActive(), "end disarms it");
@@ -1104,11 +1396,11 @@ static void testLifecycle()
     const int block = 64;
     std::vector<float> a ((size_t) block, 0.75f), b ((size_t) block, -0.75f);
 
-    r.begin();
+    r.begin (2);
     r.push (a.data(), a.data(), block, 0.0);
     const auto first = r.end();
 
-    r.begin();
+    r.begin (2);
     r.push (b.data(), b.data(), block, 0.0);
     const auto second = r.end();
 
@@ -1143,7 +1435,7 @@ static void testJoinAfterAnOverrun()
         Recorder r;
         r.prepare (1000.0);           // a ring of four thousand, holding 3999
         r.setCaptureOffset (0, 0.0);
-        r.begin();
+        r.begin (2);
 
         // One block the ring cannot take whole. The wrap is either at its
         // head, which is inside what was accepted, or past what was accepted
@@ -1211,13 +1503,13 @@ static void testBeginTwiceWithoutEnding()
         const int block = 100;
         std::vector<float> first ((size_t) block, 0.8f), second ((size_t) block, -0.4f);
 
-        r.begin();
+        r.begin (2);
         r.push (first.data(), first.data(), block, 0.0);
 
         if (drainedFirst)
             juce::drainGate().pump();
 
-        r.begin();                                       // no end between
+        r.begin (2);                                       // no end between
         r.push (second.data(), second.data(), block, 5.0);
 
         const auto takes = r.end();
@@ -1264,7 +1556,7 @@ static void testPreRollIsReported()
     Recorder r;
     r.prepare (1000.0);
     r.setCaptureOffset (offset, 0.001);
-    r.begin();
+    r.begin (2);
 
     const int block = 100, blocks = 20;
     std::vector<float> l ((size_t) block);
@@ -1307,7 +1599,7 @@ static void testBeginResetsEverything()
 
     // A first take that overruns its ring and has a join in it.
     {
-        r.begin();
+        r.begin (2);
         const int big = 9000;
         std::vector<float> l ((size_t) big, 0.5f);
         Recorder::LoopWrap w { 50, 99.0 };
@@ -1322,7 +1614,7 @@ static void testBeginResetsEverything()
     }
 
     // The second: four blocks, one join two hundred frames in.
-    r.begin();
+    r.begin (2);
 
     const int block = 100;
     std::vector<float> l ((size_t) block, -0.25f);
@@ -1358,7 +1650,7 @@ static void testRingHoldsFourSeconds()
     Recorder r;
     r.prepare (1000.0);          // so four seconds is four thousand frames
     r.setCaptureOffset (0, 0.0);
-    r.begin();
+    r.begin (2);
 
     const int block = 100, blocks = 39;     // three thousand nine hundred frames
     std::vector<float> l ((size_t) block, 0.1f);
@@ -1398,7 +1690,13 @@ static void testRandomisedCaptures()
         const int  offset = (int) (rng() % 2000) - 500;
         const double bps  = (rng() % 4 == 0) ? 0.0 : (double) (rng() % 100) * 1.0e-5;
         r.setCaptureOffset (offset, bps);
-        r.begin();
+
+        // Including counts no caller passes, because `begin` clamps rather
+        // than trusts and the buffers it sizes are indexed by the audio
+        // thread. A count of zero or of seven has to land on something sane.
+        const int asked  = (int) (rng() % 4);           // 0, 1, 2, 3
+        const int wanted = asked >= 2 ? 2 : 1;
+        r.begin (asked);
 
         const int blocks = 1 + (int) (rng() % 12);
         int pushed = 0;
@@ -1433,7 +1731,8 @@ static void testRandomisedCaptures()
         for (const auto& t : takes)
         {
             check (t.audio.getNumSamples() > 0, "no pass is empty");
-            check (t.audio.getNumChannels() == 2, "every take is stereo");
+            check (t.audio.getNumChannels() == wanted,
+                   "every take has the channels its capture was begun with");
             check (t.preRollFrames >= 0 && t.preRollFrames <= t.audio.getNumSamples(),
                    "the pre-roll is inside its own pass");
             sum += t.audio.getNumSamples();
@@ -1443,7 +1742,8 @@ static void testRandomisedCaptures()
 
         if (failures > 0)
         {
-            std::printf ("  iteration %d, offset %d, bps %g\n", iteration, offset, bps);
+            std::printf ("  iteration %d, offset %d, bps %g, channels %d\n",
+                         iteration, offset, bps, asked);
             return;
         }
     }
@@ -1541,6 +1841,75 @@ static void testWavHeaderIsSelfConsistent()
                 if (pad != 0)
                     check (b.back() == 0, "an odd data chunk is followed by a zero pad byte");
             }
+}
+
+/** The pad byte, over far more lengths than a test that writes files can
+    reach, and in both directions.
+
+    Worth its own sweep because this is the branch the change makes reachable.
+    Two channels of three byte samples is six bytes a frame, so a stereo data
+    chunk is always even and the pad was dead code from the day it was
+    written; one channel is three bytes a frame, so it fires on half of all
+    takes. The rule is Microsoft and IBM's Multimedia Programming Interface
+    and Data Specifications 1.0, chapter 2: an odd chunk is followed by a zero
+    pad byte, the chunk's own size does not count it, and the RIFF size does.
+
+    Asserted as the property rather than as a list of lengths: one channel
+    pads exactly when the frame count is odd, two channels never pad, and the
+    RIFF size is the data plus the pad plus the thirty six bytes ahead of it,
+    every time. */
+static void testPadByteFollowsTheParity()
+{
+    std::printf ("The pad byte, over every length\n");
+
+    for (int frames = 0; frames <= 4000; ++frames)
+        for (int channels : { 1, 2 })
+        {
+            WavSizes sizes;
+
+            if (! wavSizes (frames, channels, sizes))
+            {
+                check (false, "a short take is describable");
+                return;
+            }
+
+            check (sizes.data == (long long) frames * channels * 3,
+                   "the data chunk is the frames times the block align");
+            check (sizes.pad == (sizes.data & 1),
+                   "and is followed by a pad byte exactly when it is odd");
+            check (sizes.riff == 36 + sizes.data + sizes.pad,
+                   "the RIFF size counts the pad and the chunk ahead of the samples");
+
+            if (channels == 1)
+                check (sizes.pad == (frames & 1),
+                       "one channel pads on an odd frame count and only then");
+            else
+                check (sizes.pad == 0, "two channels never pad, whatever the length");
+
+            check (sizes.riff % 2 == 0, "so the file is always an even number of bytes");
+        }
+
+    // And the user visible claim of the change: half the bytes, plus at most
+    // one for the pad. Stated as an assertion rather than left in the release
+    // notes as an anecdote.
+    for (int frames : { 1, 2, 3, 48000, 48001, 1234567 })
+    {
+        WavSizes one, two;
+
+        if (! wavSizes (frames, 1, one) || ! wavSizes (frames, 2, two))
+        {
+            check (false, "both shapes of that length are describable");
+            return;
+        }
+
+        const long long monoFile   = 44 + one.data + one.pad;
+        const long long stereoFile = 44 + two.data + two.pad;
+
+        check (monoFile == 44 + 3LL * frames + ((3LL * frames) & 1),
+               "a mono take is 44 bytes of header, three bytes a frame and any pad");
+        check (stereoFile - 44 == 2 * (monoFile - 44 - one.pad),
+               "which is half the samples the same take used to carry");
+    }
 }
 
 /** Interleave and byte order within a sample. A symmetric test signal cannot
@@ -1876,7 +2245,9 @@ int main()
 
     testRoundTrip();
     testRingWrap();
-    testMonoIsCentred();
+    testCaptureChannelCount();
+    testTheRingSurvivesAChangeOfSource();
+    testLoopPassesDoNotDependOnTheChannelCount();
     testShorteningIsReported();
     testDeviceRestartMidTake();
     testLoopPasses();
@@ -1893,6 +2264,7 @@ int main()
     testWavHeaderIsByteExact();
     testWavHeaderIsSelfConsistent();
     testWavSampleLayout();
+    testPadByteFollowsTheParity();
     testWavClippingIsMonotonic();
     testWavRoundTripsEveryCode();
     testShortWriteIsReported();

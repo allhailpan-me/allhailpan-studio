@@ -93,6 +93,26 @@ public:
         sampleRate = newSampleRate;
         const int capacity = (int) (newSampleRate * 4.0);   // four seconds of slack
         fifo.setTotalSize (capacity);
+
+        // Two channels whatever this recorder's last capture was, and whatever
+        // its next one will be. **Do not size this from `channels`.** The
+        // first version of this comment said the count was not known here,
+        // which is wrong and was caught by an audit: a device restart part way
+        // through a take is reachable, as the paragraph above says, so the
+        // latch is often sitting right there to be read.
+        //
+        // It must not be read, because `prepare` is what a recorder gets at a
+        // device restart and `begin` is what it gets at the next take, in that
+        // order. Size the ring to the count of the capture that has just
+        // finished and the next one widens the latch without widening the
+        // ring: a mono take, a buffer size change in Preferences, then a
+        // stereo pair armed, and the first `push` of that performance copies
+        // into a channel the ring has not got. On the audio thread, in a
+        // release build, that is a memcpy to the null terminator JUCE keeps
+        // past the last channel pointer.
+        //
+        // Four seconds of a second channel is the whole price of not having
+        // that, and a mono capture simply leaves it alone.
         ring.setSize (2, capacity);
     }
 
@@ -114,10 +134,60 @@ public:
         beatsPerSample = newBeatsPerSample;
     }
 
-    void begin()
+    /** Starts a capture of `numChannels` channels, which is one for a mono
+        source and two for a stereo pair. See InputSource::takeChannels.
+
+        Latched here, once, rather than read while the capture runs, and that
+        is load bearing rather than tidy. The engine resolves each strip's
+        input in the device callback on every block, so clearing or changing
+        an input mid take is two clicks and is reachable. A channel count that
+        moved with it would change the shape of the take under a performance
+        that is still being played. Ardour refuses an alignment change once a
+        `DiskWriter` is running for the same reason, and `setCaptureOffset`
+        above is latched for it too.
+
+        So a stereo capture whose input is switched to a mono socket part way
+        through keeps both channels and gets the same samples down each from
+        then on, and a mono capture switched to a pair keeps one channel and
+        hears the left of it. Both are a take whose source changed in the
+        middle, which nothing can make whole; what matters is that neither is
+        a file whose channel count disagrees with its own header.
+
+        No parameter default on purpose. Every caller has to say which kind of
+        source it is tapping, because the one that taps the mixer rather than
+        a socket is the odd one out and should have to say so.
+    */
+    void begin (int numChannels)
     {
         {
             const juce::ScopedLock sl (dataLock);
+
+            // Under the lock and before `active`, which is load bearing and is
+            // not pinned by anything in `Tests/`: the test's pusher is the
+            // thread that called `begin`, so it cannot tell this ordering from
+            // the wrong one, and an audit confirmed that moving this store
+            // after `active.store (true)` passes the whole suite. What it does
+            // in the engine is let the device callback push one block of the
+            // new performance under the previous take's count, while the
+            // writer thread drains it under the new one. Leave it here.
+
+            // Clamped rather than trusted, and the reason is a file rather
+            // than a memory fault: an earlier version of this comment claimed
+            // the audio thread indexes something by this count, and an audit
+            // established that it does not. Both channel indices in `push`
+            // are literals, and anything other than two simply turns the
+            // second copy off.
+            //
+            // What an unclamped count does instead is worse than it sounds. A
+            // count of seven builds a seven channel take, which
+            // `writeWavFile` writes as a perfectly legal seven channel WAV,
+            // and `SampleCache::load` then clamps the reload to two: the
+            // performance comes back hard left with silence in the right leg,
+            // which is the exact fault `InputSource.h` exists to have stopped,
+            // arriving by another door. A count of zero or less reaches
+            // `setSize (0, frames)` and then a copy into channel 0 of it.
+            channels.store (numChannels >= 2 ? 2 : 1);
+
             takeL.clear();
             takeR.clear();
             // Thirty seconds, not two minutes. This is only here to avoid a
@@ -128,7 +198,14 @@ public:
             // two minutes each at 48 kHz would reserve the better part of
             // four hundred megabytes before a note had been played.
             takeL.reserve ((size_t) (sampleRate * 30.0));
-            takeR.reserve ((size_t) (sampleRate * 30.0));
+
+            // And nothing at all for the second channel of a mono capture,
+            // which is the same argument as the paragraph above in the case
+            // this header now has: eight mono inputs at once would otherwise
+            // reserve eight channels nobody is going to write to.
+            if (channels.load() == 2)
+                takeR.reserve ((size_t) (sampleRate * 30.0));
+
             fifo.reset();
         }
         dropped.store (0);
@@ -167,13 +244,22 @@ public:
 
         const juce::ScopedLock sl (dataLock);
 
-        // The two channels are appended together under the same lock and are
-        // always the same length, so the shorter of them is a belt and
-        // braces bound rather than a load bearing one. Kept because both are
-        // then indexed with numbers derived from what the audio thread
-        // supplied, and a take with one channel truncated is a disappointment
-        // where reading past the end of a buffer is a crash.
-        const int total = (int) std::min (takeL.size(), takeR.size());
+        const int captureChannels = channels.load();
+
+        // The two channels of a stereo capture are appended together under
+        // the same lock and are always the same length, so the shorter of
+        // them is a belt and braces bound rather than a load bearing one.
+        // Kept because both are then indexed with numbers derived from what
+        // the audio thread supplied, and a take with one channel truncated is
+        // a disappointment where reading past the end of a buffer is a crash.
+        //
+        // A mono capture never touches `takeR`, so the same expression would
+        // bound every take at nothing. That is the fault this change could
+        // most easily have shipped: a recording that ran perfectly and
+        // produced no take at all, on the one path that is now the common one.
+        const int total = captureChannels == 2
+                            ? (int) std::min (takeL.size(), takeR.size())
+                            : (int) takeL.size();
         if (total == 0)
             return takes;
 
@@ -196,9 +282,11 @@ public:
         for (const auto& pass : passes)
         {
             Take take;
-            take.audio.setSize (2, pass.frames());
+            take.audio.setSize (captureChannels, pass.frames());
             take.audio.copyFrom (0, 0, takeL.data() + pass.firstFrame, pass.frames());
-            take.audio.copyFrom (1, 0, takeR.data() + pass.firstFrame, pass.frames());
+
+            if (captureChannels == 2)
+                take.audio.copyFrom (1, 0, takeR.data() + pass.firstFrame, pass.frames());
             take.startBeat     = pass.startBeat;
             take.preRollFrames = pass.preRollFrames;
             take.droppedFrames = droppedFrames;
@@ -240,15 +328,31 @@ public:
         if (startBeat.load() < 0.0)
             startBeat.store (beatAtBlockStart);
 
+        // A stereo capture given nothing for its right channel hears the left
+        // down both, which is what it did for every take this studio ever
+        // wrote. The engine still passes a null right on every block of every
+        // mono capture, so this line is reached as often as it ever was; what
+        // changed is that it only has an effect on a capture latched as stereo
+        // whose input became a mono socket part way through. A source that was
+        // mono when record was pressed is one channel, and `stereo` is false,
+        // so the samples this stands in for are never read.
         if (right == nullptr)
             right = left;
+
+        const bool stereo = channels.load() == 2;
 
         const auto scope = fifo.write (numFrames);
         auto copy = [&] (int ringStart, int count, int srcOffset)
         {
             if (count <= 0) return;
             ring.copyFrom (0, ringStart, left  + srcOffset, count);
-            ring.copyFrom (1, ringStart, right + srcOffset, count);
+
+            // Not a saved copy for its own sake: the second channel of the
+            // ring is not read on a mono capture, so writing it would be
+            // writing a value nothing can ever observe, and a reader of this
+            // function would have to work out which of the two it was.
+            if (stereo)
+                ring.copyFrom (1, ringStart, right + srcOffset, count);
         };
         copy (scope.startIndex1, scope.blockSize1, 0);
         copy (scope.startIndex2, scope.blockSize2, scope.blockSize1);
@@ -290,13 +394,19 @@ private:
         const juce::ScopedLock sl (dataLock);
         const auto scope = fifo.read (fifo.getNumReady());
 
-        auto append = [this] (int start, int count)
+        const bool stereo = channels.load() == 2;
+
+        auto append = [this, stereo] (int start, int count)
         {
             if (count <= 0) return;
             const auto* l = ring.getReadPointer (0, start);
-            const auto* r = ring.getReadPointer (1, start);
             takeL.insert (takeL.end(), l, l + count);
-            takeR.insert (takeR.end(), r, r + count);
+
+            if (stereo)
+            {
+                const auto* r = ring.getReadPointer (1, start);
+                takeR.insert (takeR.end(), r, r + count);
+            }
         };
         append (scope.startIndex1, scope.blockSize1);
         append (scope.startIndex2, scope.blockSize2);
@@ -312,6 +422,13 @@ private:
     // ended, so the audio thread never touches either.
     int                      captureOffset  = 0;
     double                   beatsPerSample = 0.0;
+
+    // How many channels this capture is taking, latched at `begin` and read
+    // by the audio thread, the writer thread and the message thread, which is
+    // what makes it an atomic rather than the plain int the two figures above
+    // are. Two until a capture says otherwise, so a recorder that was never
+    // begun cannot describe itself as something it has no samples for.
+    std::atomic<int>    channels  { 2 };
 
     std::atomic<bool>   active    { false };
     std::atomic<double> startBeat { -1.0 };
@@ -345,9 +462,10 @@ private:
 //  - A take longer than the format can hold is refused before anything is
 //    written. The data chunk size and the RIFF size are both 32 bit, so past
 //    4 GB, which is four hours and about eight minutes of 48 kHz stereo,
-//    there is no size that can be written down. The arithmetic that works
-//    that out used to overflow a signed int on the way to finding out, which
-//    is undefined behaviour and left a negative size in the header.
+//    and twice that of one channel, there is no size that can be written
+//    down. The arithmetic that works that out used to overflow a signed int
+//    on the way to finding out, which is undefined behaviour and left a
+//    negative size in the header.
 //  - A file already at that path which could not be removed is refused,
 //    because JUCE opens an existing file and seeks to its end, so the take
 //    would be appended to whatever was there, under a header describing a
@@ -468,9 +586,26 @@ inline bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>
         put (out.write (block.data(), (size_t) count * (size_t) channels * (size_t) bytes));
     }
 
-    // Unreachable from a take, which always has two channels and so an even
-    // data chunk. Here because this function takes any buffer, and a mono one
-    // of odd length would otherwise write a chunk that is not word aligned.
+    // Reached by half of all mono takes, and by no stereo one. Two channels
+    // of three byte samples is six bytes a frame, so a stereo data chunk is
+    // always even; one channel is three bytes a frame, so the chunk is odd
+    // whenever the frame count is, which is half of them. No take had ever
+    // been mono, so until now nothing in the studio reached this branch,
+    // though `RecorderTest` has written one channel files at odd lengths
+    // since before that was true and has always asserted its three
+    // properties. An audit corrected an earlier version of this comment,
+    // which claimed the branch had never executed at all.
+    //
+    // Worth saying what the byte is for, since nothing obvious breaks without
+    // it. The specification requires it: "If the chunk size is an odd number
+    // of bytes, a pad byte with value zero is written after ckData". It is
+    // what keeps the next chunk word aligned, and ITU-R BS.2088-2 permits
+    // metadata chunks after the data chunk, so a file that ends here today
+    // may not tomorrow. libsndfile logs that the chunk should have been even
+    // and then adds the pad to its own idea of the length whether or not it
+    // was written, and JUCE's reader calls such a file malformed while
+    // deliberately tolerating it. Omitting it saves one byte and costs the
+    // only two guarantees the format offers.
     if (sizes.pad != 0)
     {
         const juce::uint8 zero = 0;

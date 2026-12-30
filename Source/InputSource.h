@@ -80,6 +80,31 @@ namespace InputSource
         return out;
     }
 
+    /** How many channels a take from this input has, which is one for a mono
+        source and two for a stereo pair.
+
+        Read from the resolved answer rather than from the choice, which is
+        the difference that matters on a device too small for the pair
+        somebody picked: `resolve` falls back to mono there, and the take then
+        has to be mono as well, because there genuinely is only one channel of
+        audio to put in it. Reading the choice instead would write a second
+        channel holding a copy of the first and call the result stereo.
+
+        One channel for an unresolvable input too. That is a device with no
+        inputs at all, so whatever the recorder is padded with is silence, and
+        a mono file of silence is the honest shape of nothing arriving.
+
+        Reaper and Cubase both make the input choice the thing that decides
+        this, rather than a separate mono or stereo switch on the track: in
+        Cubase's words, "The channel configuration of the track determines the
+        channel configuration of the recorded audio file", and that
+        configuration is what an input is assigned against.
+    */
+    inline int takeChannels (const Resolved& resolved) noexcept
+    {
+        return resolved.valid && ! resolved.isCentred() ? 2 : 1;
+    }
+
     /** Every input a device offers, mono first and then the stereo pairs.
 
         Mono comes first because it is what one instrument is, and the one the
