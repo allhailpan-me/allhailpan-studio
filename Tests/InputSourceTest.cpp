@@ -13,6 +13,11 @@
 // property below, that a mono source is centred, is the one that has to hold
 // for the studio to be usable at all, and it is asserted directly.
 //
+// How many channels a take from an input has is here for the same reason. A
+// mono source was centred by writing it down both sides of a stereo take,
+// which sounded right and wrote the performance twice, so the count has to
+// follow where the input resolved rather than what was asked for.
+//
 // The rest is off by one arithmetic against a real device: never an index the
 // interface does not have, never reading past the last channel, and never
 // silently moving somebody onto an input they are not plugged into.
@@ -532,12 +537,59 @@ static void whateverItPicksResolvesOntoARealChannel()
            "a device with no inputs claimed the tuner had something to read");
 }
 
+/** How many channels a take from this input has.
+
+    The partner of the centring property above, and the other half of the same
+    fault. Centring a mono source by writing it down both sides of a stereo
+    take is what this studio did for a long time: it sounded right and wrote
+    the performance twice. So the count has to follow the resolved answer, not
+    the choice, because the one case where those differ is a pair asked for on
+    a device that has not got it, and `resolve` falls that back to mono.
+    Reading the choice there would write a second channel holding a copy of
+    the first and call the file stereo.
+
+    Asserted over every device size rather than on an example, because this is
+    an off by one question like everything else in this header. */
+static void aTakeHasAsManyChannelsAsItsSourceDoes()
+{
+    for (int channels = 0; channels <= 40; ++channels)
+        for (int first = -3; first <= channels + 3; ++first)
+            for (bool stereo : { false, true })
+            {
+                const InputSource::Choice choice { first, stereo };
+                const auto pick = InputSource::resolve (choice, channels);
+                const int  n    = InputSource::takeChannels (pick);
+
+                check (n == 1 || n == 2, "a take was neither mono nor stereo");
+                check ((n == 2) == (pick.valid && ! pick.isCentred()),
+                       "the channel count disagreed with where the input resolved");
+
+                if (! stereo)
+                    check (n == 1, "a mono choice asked for two channels");
+
+                if (channels <= 0)
+                    check (n == 1, "a device with no inputs asked for a stereo take");
+
+                // The case the comment is about: a pair that does not fit is
+                // resolved to mono, so the take has to be mono too. One
+                // channel of audio in a two channel file is the fault this
+                // header exists to have stopped, one step further down.
+                if (stereo && channels > 0 && first >= channels - 1)
+                    check (n == 1,
+                           "a pair that fell back to mono still asked for two channels");
+
+                if (stereo && channels >= 2 && first >= 0 && first <= channels - 2)
+                    check (n == 2, "a pair that fits asked for one channel");
+            }
+}
+
 //==============================================================================
 int main()
 {
     std::printf ("input source\n");
 
     aMonoSourceIsCentred();
+    aTakeHasAsManyChannelsAsItsSourceDoes();
     theDefaultIsAMonoInstrument();
     aStereoPairStaysAPair();
     nothingReadsPastTheLastChannel();

@@ -1953,7 +1953,13 @@ void AudioEngine::startAudioRecording()
         // them being late together, so the tap holds its offset at zero for
         // exactly this mode. See the tap for the other end of that.
         recorder.setCaptureOffset (0, bps);
-        recorder.begin();
+
+        // Two channels, and this is the one recorder that says so flatly. It
+        // taps a channel's own output inside the mixer, which is stereo
+        // whatever is loaded into it, so there is no socket to ask about and
+        // no mono case to detect: an instrument panned anywhere but the
+        // centre genuinely differs between the two sides.
+        recorder.begin (2);
         return;
     }
 
@@ -1961,6 +1967,12 @@ void AudioEngine::startAudioRecording()
     // on all of them or two microphones on one performance would come back
     // out of phase with each other.
     const int offset = RecordAlign::captureOffsetSamples (figures);
+
+    // What the callback will see, asked once here rather than per strip. The
+    // device cannot change under this: JUCE stops the callback around a device
+    // restart, and this runs on the message thread, which is where a restart
+    // would be driven from.
+    const int deviceInputs = getInputChannelCount();
 
     for (int i = 1; i < kNumInserts; ++i)
     {
@@ -1970,8 +1982,22 @@ void AudioEngine::startAudioRecording()
         // of silence and a clip nobody asked for.
         if (assignment.assigned && insertArmed[(size_t) i].load())
         {
+            // One channel for one instrument. A mono source is resolved to the
+            // same device channel on both legs, so capturing two of them wrote
+            // the performance down twice: twice the disk, twice the read, and
+            // a file that calls itself stereo to everything it is handed to.
+            // Which is to say the same fault InputSource.h was written for,
+            // one step further down the path: the monitoring was centred and
+            // the take was made stereo to centre it.
+            //
+            // Resolved against the device rather than taken from the choice,
+            // because a pair picked on a device that has not got it falls back
+            // to mono and the take has to follow it. See
+            // InputSource::takeChannels.
+            const auto pick = InputSource::resolve (assignment.choice, deviceInputs);
+
             inputRecorders[(size_t) i].setCaptureOffset (offset, bps);
-            inputRecorders[(size_t) i].begin();
+            inputRecorders[(size_t) i].begin (InputSource::takeChannels (pick));
         }
     }
 }
@@ -3348,10 +3374,18 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 continue;
             }
 
-            // A null right channel is how the recorder is told this is one
-            // instrument: it writes the same samples to both sides, so the
-            // take is centred rather than a stereo file with silence down one
-            // of them.
+            // A null right channel still says "one instrument", and the
+            // recorder still answers it by hearing the left down both sides,
+            // but that answer is no longer what centres a mono take. The
+            // channel count is latched at `begin` from the same resolved
+            // input, so a source that was mono when record was pressed is one
+            // channel in the file and is centred when it is played, by the
+            // same `std::min (1, channels - 1)` read every mono sample gets.
+            // This is now the mid take case: an input cleared or switched to a
+            // socket after the capture started. Left as it is because a
+            // stereo capture that suddenly has one channel of truth is better
+            // off with it down both sides than with silence down one, which is
+            // the fault this whole path exists to have stopped.
             capture.push (inputChannelData[pick.left],
                           pick.isCentred() ? nullptr : inputChannelData[pick.right],
                           numSamples, blockStartBeat, blockWraps.data(), blockWrapCount);
