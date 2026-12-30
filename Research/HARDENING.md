@@ -7,6 +7,60 @@ Newest first.
 
 ---
 
+## 2026-12-30: the hold pedal, which decides whether a note ever stops
+
+### What is being looked at
+
+`Source/HoldPedal.h`: the receiver model for controller 64. What a key is
+doing (`silent`, `sounding`, `latched`), what the threshold is, what arrives
+from the wire changes, and `releaseSequence`, the messages that leave a
+conformant receiver with nothing sounding plus the model updated to match.
+
+### Why this target
+
+Four things picked it, and the fourth is the one that settled it.
+
+- **No night has audited it.** It appears nowhere in this log: 0 mentions
+  across 8759 lines before this entry.
+- **It is audible, and in the worst way a studio can be.** What goes wrong
+  here is a note that never stops, or a note cut off while a foot is still
+  down. Both are things the player hears immediately and can do nothing
+  about.
+- **It has a published definition**, which is the territory CLAUDE.md's
+  research section is about: MIDI 1.0 on the hold pedal against Note Off and
+  All Notes Off, and the receiver's 0-63 / 64-127 threshold.
+- **There is no mutation harness for it in `Research/`.** Almost every other
+  header of this kind has one checked in: `meter-ballistics-mutations.py`,
+  `plugin-latency-watch-mutations.py`, `send-pan-mutations.py` and thirty
+  more. `hold-pedal-mutations.py` does not exist, and PR #87's own history
+  ("Close four gaps the hold pedal test's mutation run found") says a run
+  happened and was not kept, so the score cannot be rechecked and the gaps it
+  closed cannot be shown still closed.
+
+Targets considered and put down, recorded so the next night does not redo the
+search:
+
+- **`#141`, the mono take, merged this morning.** The obvious category 3
+  pick, and read in full first: the diff, `Recorder.h` entire, the engine's
+  record tap, `InputSource::takeChannels`, every reader of a
+  `SampleData::audio` in the tree, the WAV writer and the pad byte. It
+  already carries a researcher pass, an auditor pass and 21 mutations, and
+  nothing in this reading contradicted any of it. Re-auditing it is the
+  lowest marginal value of the four categories despite being the newest
+  thing in the tree.
+- **`Fx/Unit.h`**, for the ninth time. Still the only JUCE free header in
+  `Source` with no test, still reached by nothing, and the fault recorded
+  against `toIndex` on 2026-12-16 is still unfixed and still unreachable.
+  Nothing has changed since that entry, so its reasoning stands.
+- **`MeterBallistics.h`** and **`PluginLatencyWatch.h`**, the other two
+  never-audited headers. Both already have a mutation harness checked in.
+
+### Status
+
+Audit in progress. This note is the branch's first commit.
+
+---
+
 ## 2026-12-29: the spectral repair mask, and a class of undefined behaviour the whole suite was blind to
 
 ### What is being looked at
