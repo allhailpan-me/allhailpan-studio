@@ -3753,6 +3753,29 @@ void AudioEngine::stopTrackedNotes (int slot, bool includeLive, bool includeClip
         // this assertion names it.
         jassert (count >= 0);
 
+        // ONE STEP OF THE SPECIFIED ORDER IS JUCE'S AND NOT OURS, which is
+        // worth saying where it happens because `HoldPedal.h` says the order
+        // is the specification and a reader could stop looking there.
+        // `releaseSequence` returns the pedal lift first and All Notes Off
+        // last, and every one of these goes in at sample 0, so what reaches
+        // the plugin in that order is whatever `MidiBuffer::addEvent` does
+        // with two events at the same timestamp. Append and the order holds;
+        // insert in front and the lift arrives behind the note offs it exists
+        // to get in front of, which latches every one of them in a conformant
+        // receiver. The bytes would be right and the sequence useless, with
+        // nothing failing anywhere.
+        //
+        // It appends: `MidiBufferHelpers::findEventAfter` skips while
+        // `getEventTime (d) <= samplePosition`, so a new event goes past
+        // everything already at its own time. Read in a mirror of JUCE's own
+        // source rather than in the 9.0.3 tree this project pins, because
+        // that tree cannot be fetched from the sandbox, so this is the
+        // dependency's shape confirmed and not its version. A 2021 forum post
+        // reports the opposite from an older revision, which is the reason
+        // this note names the comparison rather than saying it is fine: if
+        // JUCE ever reverted to `<`, nothing in this repository would notice.
+        // Somebody with a checkout can settle it in one line, and
+        // Research/BACKLOG.md asks for that.
         for (int i = 0; i < count; ++i)
             midi.addEvent (juce::MidiMessage ((int) out[i].status,
                                               (int) out[i].data1,

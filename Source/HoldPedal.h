@@ -203,6 +203,21 @@
     sits after all of this, and that is where. An inventory that is one short
     is worse than none, which is how this paragraph earned its correction.
 
+    A FOURTH THING SITS THERE AND IT IS NOT A BOOLEAN. The order these
+    messages leave in is this header's; the order they ARRIVE in is
+    `juce::MidiBuffer::addEvent`'s, because the engine hands every one of them
+    over at sample 0. Appending keeps the order. Inserting in front of what is
+    already at that timestamp would put the pedal lift behind the note offs it
+    exists to get in front of, and a conformant receiver would then latch
+    every one of them: the right bytes, in the order that makes them useless,
+    with nothing failing anywhere. JUCE appends, and the engine's comment at
+    that loop names the comparison it does it by, but it was read in a mirror
+    of JUCE's source rather than in the 9.0.3 tree this project pins, which
+    cannot be fetched from the sandbox. So that is the dependency's shape
+    confirmed and not its version, and it is written down here rather than
+    taken on trust because a 2021 forum post reports the opposite from an
+    older revision.
+
     WHAT IS NOT MODELLED, SAID RATHER THAN IMPLIED
 
     Sostenuto, controller 66, which latches only the notes already down when
