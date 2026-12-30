@@ -1662,6 +1662,24 @@ has not got on the audio thread. Every other test in the file builds a fresh
 recorder and calls `prepare` once while the latch is still at its default. There
 is a test for it now, in both orders.
 
+### Merged, and what the next release cutter has to know
+
+Squashed to `main` as the pull request's own merge after `tests`,
+`windows-latest` and `ubuntu-latest` all went green, with `macos-latest` still
+queued rather than failed, which is the condition this lane merges on. The
+release note is under a new `## Since v0.17.0` heading, since v0.16.0's section
+is what v0.17.0 shipped.
+
+**The summary paragraph at the top of `RELEASE_NOTES.md` still leads with
+v0.17.0's work and has not been touched here**, because the standing note at the
+top of this file assigns it to whoever cuts the release and prepending to it on
+every merge would stack duplicates. Whoever cuts v0.18.0: that paragraph is
+shipped text, it needs this change and #140 at the front of it, and the version
+tiers under it have to move down a step.
+
+No release was cut for this. It is user visible, but only two of the three
+platforms have built it, and the rule here is all three.
+
 ### What this does not do
 
 It does not make the take folder, the comp or the arrangement treat a one

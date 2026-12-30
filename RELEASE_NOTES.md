@@ -29,6 +29,36 @@ Not code-signed, so every operating system will complain. Nothing is wrong with 
 
 Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
+## Since v0.17.0
+
+**One microphone now records one channel, instead of the same performance
+written down twice.**
+
+Every take this studio has ever made has been a two channel file. Plug a guitar
+into input 1, or a vocal microphone, and the studio listened to that one socket
+and put it in the middle, which is right, and then wrote it into both channels
+of the file, which is not. Both sides held exactly the same thing. So every take
+you have ever recorded here is twice the size it needs to be, reads twice as
+much off the disk on every playback and every bounce, and tells anything you
+hand it to that it is a stereo recording of something that was never stereo.
+
+A mono input gives you a mono file now, which is what Live, Cubase, Pro Tools,
+Reaper, Logic and Ardour all do: the recording follows the input you chose. Pick
+a stereo pair and you still get a two channel file with the pair in it.
+
+**Nothing about what you hear changes, and that is worth saying plainly**,
+because a change to what is in a file usually means a change to the sound. It
+does not here: a one channel clip is read into both speakers at exactly the
+level it was, so an old take and a new take of the same performance play
+identically and bounce identically. What you get is half the disk, and a file
+that says what it is.
+
+Two things to know. A take already recorded is left exactly as it is, so nothing
+in a project you have open moves or needs re-saving. And the studio decides at
+the moment you press record, from the input the strip is set to, so if you clear
+or change a strip's input in the middle of a take the file keeps the shape it
+started with rather than changing under the performance.
+
 ## Since v0.16.0
 
 **The timing slider on a mixer strip moves a software instrument now, not just
