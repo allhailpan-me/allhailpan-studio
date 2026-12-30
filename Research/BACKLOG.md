@@ -1546,6 +1546,107 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2026-12-30: one microphone, one channel, and the pad byte that was waiting for it
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **A mono input recording a one channel file** | **Chosen.** Every take this studio has ever written has two channels, and `Recorder.h:199` says so in its own words: `take.audio.setSize (2, pass.frames())`. A mono source is resolved to the same device channel on both legs by `InputSource::Resolved::isCentred`, so the file holds the same performance twice. For somebody whose daily work is a guitar in socket 1 and a vocal in socket 2 that is every take he has ever recorded, at twice the size it needs, described to everything downstream as stereo. It is the only candidate tonight that is a standard behaviour this studio does not have, is entirely in free files, and reaches his work every single time he presses record. |
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the seventh night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. Nothing has merged there in three days, which is one of the two conditions, but the open pull requests do not show the directory clear, which is the other. |
+| More than two sends per insert | **Rejected on the file hold for the eighth night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Undo for a fader, a pan, a mute or a send, which the README admits is missing | **Rejected on the file hold, and it is now the clearest workflow gap in the mixer.** Checked rather than assumed: `ProjectState` holds tracks, clips, selection and groove and no mixer state at all (`Project.h:2079`), so this is a new field in that struct and not a commit point in the mixer. Every reference undoes a mixer move, and here Ctrl+Z during a mix undoes the last clip edit instead, which is worse than nothing happening. `Project.h` is held by #77 and #79. |
+| Routing a strip's output to another insert, which is what a real bus is | **Rejected on the file hold.** Needs `LatencyGraph.h`, held by #72. |
+| Clip gain, a tempo map, timeline markers, per step probability, automation write modes | **Rejected on the file hold, unchanged since 12-20.** Each needs `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`. |
+| Export to FLAC, at a chosen sample rate, or of a time range | **Rejected on the file hold, and the reason is one line.** `MainComponent.cpp:3187` forces the chosen file to `.wav` and the format is never asked about, so all three of these start in the export dialog, which #77 holds. |
+| A take landing in the project's own folder rather than one shared Recordings folder | **Rejected on the file hold, and it is a real structural difference from every reference.** Reaper, Live, Logic, Cubase and Pro Tools all keep a session's audio with the session; this studio puts every take from every song in one folder and offers Save with samples as the way back. The path is built at `MainComponent.cpp:1063`, held by #77. |
+| A hand typed `nan` in a project file silencing a strip | **Rejected on the lane rather than on merit.** It is the open question this file has carried since 12-22 and it is free on files, but it is a loader hardening job and hardening is the 7:23 session's subject, not this one's. Left where it is, with the finding intact. |
+| A MIDI footswitch for punching in, which Avid document for QuickPunch | **Rejected on the file hold, and the check is worth keeping.** Incoming MIDI arrives in `AudioEngine.cpp:119`, which is free, but starting and stopping a recording is `MainComponent::toggleRecord` and `finishAudioRecording`, so the half that matters to a player holding a guitar cannot be reached from a free file. |
+| Checked in the code before being believed | `ring.setSize (2, capacity)` at `Recorder.h:96` and `take.audio.setSize (2, pass.frames())` at `Recorder.h:199` are the whole of it. `AudioEngine.cpp:3355` already passes `nullptr` for the right channel of a mono source and the recorder answers that by writing the left samples to both sides. Downstream is ready: `SampleData.h:86` loads a one channel file as one channel, and `AudioEngine.cpp:4551` and `:6579` read a one channel buffer into both legs through `getReadPointer (std::min (1, getNumChannels() - 1))`, at unity, in playback and in the offline render alike. |
+
+### What is being built
+
+A recorder captures as many channels as its source has. The count is latched
+once, at `begin`, from the resolved input, and a mono source captures and
+stores one channel instead of two copies of one. Nothing else moves: the file
+writer already takes any channel count, the sample cache already loads one
+channel, and both mixing loops already read one channel into both legs.
+
+Latched rather than read per block, for the reason `setCaptureOffset` is
+latched: the input assignment is read in the device callback every block, so a
+figure that moved partway through a capture would change the shape of the take
+under the performance. Ardour refuses an alignment change while a `DiskWriter`
+is running for the same reason.
+
+### Where the behaviour came from
+
+Researched before anything was written, by the `dsp-researcher` agent, from
+manufacturers' own manuals and from reference implementations. The full report
+is in tonight's pull request. What it settled:
+
+- **One mono input writes one channel, and it is universal.** Ableton states it
+  outright in the Live 11 manual, 15.2.1: "When a mono signal is chosen as an
+  audio track's input, the track will record mono samples", and in the same
+  section, of the other direction, "Mono is turned into stereo simply by using
+  the identical signal for left and right channels". Steinberg's Cubase Pro
+  10.5 Operation Manual says "The channel configuration of the track determines
+  the channel configuration of the recorded audio file". Ardour enforces it in
+  source: `SndFileSource` sets `_info.channels = 1` and
+  `nondestructive_write_unlocked` calls `abort()` on a write to anything else,
+  so a two channel capture is structurally impossible there. Reaper's user
+  guide 7.26 has the input choice decide, mono input or stereo pair.
+- **No reference writes two identical channels from one input, and none
+  documents doing so.** PreSonus's own knowledge base article exists because
+  people dislike the result of putting a mono source on a stereo track.
+- **What could not be reached is named rather than filled in.** Apple does not
+  state Logic's recorded channel count anywhere reachable, Avid's record side
+  could not be reached and is inferred from its track definition plus its
+  bounce documentation, and PreSonus commits only to Broadcast Wave. The
+  "half the disk space" line this entry nearly carried is not in Ableton's
+  manual at all and is not cited.
+- **The level does not change, and that was checked rather than assumed.** In
+  this studio a clip's channel count reaches no gain stage: the pan mode and
+  its law belong to the insert, not to the clip. It is worth knowing that this
+  is a design difference and not a universal truth, because Ardour selects its
+  panner on the track's channel count and its one in two out panner attenuates
+  a centred signal by exactly 3 dB (`panner_1in2out.cc`, scale
+  `-0.831783138`), so the same change there would be audible. What would break
+  it here is somebody making the pan law depend on what a clip contains.
+- **The pad byte is already written, and was waiting for exactly this.** Two
+  channels of 24 bit samples is six bytes a frame, so the data chunk has
+  always been even and `writeWavFile`'s pad has never once fired. One channel
+  is three bytes a frame, so it fires on every odd length take, which is half
+  of them. The rule is in the Microsoft and IBM Multimedia Programming
+  Interface and Data Specifications 1.0, chapter 2: "If the chunk size is an
+  odd number of bytes, a pad byte with value zero is written after ckData",
+  and "This size value does not include the size of the ckID or ckSize fields
+  or the pad byte at the end of ckData". ITU-R BS.2088-2 section 2.4 restates
+  it and, importantly, permits metadata chunks after the data chunk, so the
+  pad is not merely decorative at the end of a file. Neither specification
+  exempts the final chunk, in either direction, and that silence is the
+  finding: anybody who says the last chunk is exempt is reading practice.
+  libsndfile logs "'data' chunk should be an even number of bytes in length"
+  and then adds the pad to its own length whether or not it was written, and
+  JUCE's reader calls such a file malformed while deliberately tolerating it,
+  with unit tests for it. So the existing code is right and the comment above
+  it, which says the branch is "Unreachable from a take", is about to become
+  untrue.
+- **The 4 GB refusal moves with the channel count.** The header says the limit
+  is "four hours and about eight minutes of 48 kHz stereo", which stays true,
+  and one channel doubles it. The boundary has to be asked of `wavSizes`
+  directly, because no test writes a file that long.
+
+### What this does not do
+
+It does not make the take folder, the comp or the arrangement treat a one
+channel take differently from a two channel one, because nothing above the
+sample cache knows or needs to know. It does not change files already
+recorded. And it does not add a mono or stereo switch of its own: the input
+choice is the switch, which is Reaper's model and Cubase's, and this studio
+already has it.
+
 ## 2026-12-29: the recompute that empties every delay line in the mixer
 
 ### Status: decided, research done, building
