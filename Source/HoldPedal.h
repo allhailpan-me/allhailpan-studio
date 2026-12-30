@@ -32,26 +32,53 @@
     Specifications, 1995, at
     https://www.lim.di.unimi.it/IEEE/MIDI/SOT5.HTM.
 
-    PROVENANCE, SAID RATHER THAN IMPLIED. The MMA printing of v4.2.1 could not
-    be opened from the sandbox, so a section heading is the citation here and
-    nowhere does this file quote a page number.
+    PROVENANCE, SAID RATHER THAN IMPLIED.
 
     Read, verbatim, on the page cited beside them: the three hold pedal
     sentences above and the "release stage of the envelope" sentence, on
     SOT5.HTM, and the receiver threshold sentence below, on SOT1.HTM.
 
-    **Not verified**, and the only one in this file that is not: "Since
-    recognition of All Notes Off is not required of the receiver, all notes
-    should first be turned off by transmitting individual Note Off messages",
-    from the Channel Mode Messages section. An audit looked for it on both
-    pages this file cites and found it on neither, and the page that carries
-    that section could not be reached from the sandbox. It is load bearing
-    twice over, since it is the reason individual note offs go out ahead of
-    All Notes Off and the reason this model does not act on an incoming All
-    Notes Off at all, so it is marked rather than left looking checked. The
-    Reset All Controllers advice below, and everything quoted from AMEI/MMA
-    M2-113-UM, came back through a research agent rather than from a page read
-    here, and is attributed to its document and section for the same reason.
+    The sentence this file's ordering rests on was carried here for a month as
+    **not verified**, because the page that holds it could not be reached and
+    an earlier audit had looked for it on both pages above and found it on
+    neither. It has now been read, and this paragraph is what replaces the
+    mark. The MMA printing opened from two mirrors, both of them scans of the
+    document rather than a transcription of it:
+
+        "Since recognition of All Notes Off is not required of the receiver,
+        all notes should first be turned off by transmitting individual
+        Note-Off messages prior to sending an All Notes Off."
+
+    MIDI 1.0 Detailed Specification, ALL NOTES OFF, in CHANNEL MODE MESSAGES,
+    printed page 24. Read in document version 4.2.1 of February 1996 at
+    ccrma.stanford.edu/~esteban/teaching/McGill_MUMT306, where the contents
+    and the page header agree on 24, and again in version 4.2 of September
+    1995 at git.circuitlocution.com, where the page sits between footers
+    numbered 23 and 25. Two versions five months apart carry it identically.
+    The text layer of a scan is not a typesetter's file and has visible
+    extraction noise elsewhere in both, so the hyphen and the full stop are
+    what two readings agreed on rather than what a publisher set.
+
+    **What the mark was hiding is that the quotation was short of its own
+    point.** The version carried here stopped at "individual Note Off
+    messages", and the sentence goes on "prior to sending an All Notes Off".
+    That clause is the order `releaseSequence` emits in, so the order was being
+    justified by the half of the sentence that does not state it. It is
+    normative text now rather than a reasonable reading of a fragment, and the
+    hyphen in "Note-Off" is restored because a quotation that has been checked
+    should look like the thing it was checked against.
+
+    Nothing follows from either half for the other thing this sentence is load
+    bearing for, which is that an incoming All Notes Off moves nothing in this
+    model: recognition not being required of a receiver is the same premise
+    whichever way the sentence ends.
+
+    The receiver threshold sentence below was read a second time in the same
+    place, under CONTROLLER NUMBERS on printed page 12 of version 4.2.1, which
+    is the section name to use for it rather than Control Change. The Reset All
+    Controllers advice, and everything quoted from AMEI/MMA M2-113-UM, still
+    came back through a research agent rather than from a page read here, and
+    is attributed to its document and section for that reason.
 
     So a note ringing on after the engine has released it is a conformant
     synth doing what it is required to do, and the engine sending a message it
@@ -78,8 +105,10 @@
       specification is explicit that the second of those is not something to
       lean on: "Since recognition of All Notes Off is not required of the
       receiver, all notes should first be turned off by transmitting individual
-      Note Off messages" (Channel Mode Messages; the one quote in this file
-      that could not be verified, see the provenance note above). The offs now
+      Note-Off messages prior to sending an All Notes Off" (ALL NOTES OFF, in
+      CHANNEL MODE MESSAGES, page 24; see the provenance note above, which is
+      where this stopped being the one quote in this file that nobody had
+      read). The offs now
       go out, which is what `needsNoteOff` asking about the pedal is for: a
       release that lifts the pedal sends one for everything sounding, and the
       wrap, which does not lift, sends nothing it would have to send again.
@@ -173,6 +202,21 @@
     Written down because an audit went looking for where the residual risk
     sits after all of this, and that is where. An inventory that is one short
     is worse than none, which is how this paragraph earned its correction.
+
+    A FOURTH THING SITS THERE AND IT IS NOT A BOOLEAN. The order these
+    messages leave in is this header's; the order they ARRIVE in is
+    `juce::MidiBuffer::addEvent`'s, because the engine hands every one of them
+    over at sample 0. Appending keeps the order. Inserting in front of what is
+    already at that timestamp would put the pedal lift behind the note offs it
+    exists to get in front of, and a conformant receiver would then latch
+    every one of them: the right bytes, in the order that makes them useless,
+    with nothing failing anywhere. JUCE appends, and the engine's comment at
+    that loop names the comparison it does it by, but it was read in a mirror
+    of JUCE's source rather than in the 9.0.3 tree this project pins, which
+    cannot be fetched from the sandbox. So that is the dependency's shape
+    confirmed and not its version, and it is written down here rather than
+    taken on trust because a 2021 forum post reports the opposite from an
+    older revision.
 
     WHAT IS NOT MODELLED, SAID RATHER THAN IMPLIED
 
@@ -469,11 +513,13 @@ struct Rows
 
     THE ORDER IS THE SPECIFICATION, not a preference. The pedal first, because
     everything behind it is latched otherwise. Then a note off for each key,
-    because "recognition of All Notes Off is not required of the receiver, all
-    notes should first be turned off by transmitting individual Note Off
-    messages" (the quote with the provenance note against it, at the top of
-    this file). Then All Notes Off last, if a backstop is wanted, for whatever
-    a hosted arpeggiator is holding that the engine never saw.
+    and then All Notes Off last if a backstop is wanted, for whatever a hosted
+    arpeggiator is holding that the engine never saw. That last pair is the
+    specification's own order and not an inference from it: "all notes should
+    first be turned off by transmitting individual Note-Off messages prior to
+    sending an All Notes Off" (ALL NOTES OFF, page 24; read, and the clause
+    that names the order recovered, in the provenance note at the top of this
+    file).
 
     `midiChannel` is one to sixteen.
 

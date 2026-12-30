@@ -10184,8 +10184,18 @@ loop wrap is not where the hanging note lives:
   the path works only because All Notes Off is behind them and the pedal lift
   is ahead of them. The specification is explicit that this is not good
   enough: "Since recognition of All Notes Off is not required of the receiver,
-  all notes should first be turned off by transmitting individual Note Off
-  messages".
+  all notes should first be turned off by transmitting individual Note-Off
+  messages prior to sending an All Notes Off" (ALL NOTES OFF, in CHANNEL MODE
+  MESSAGES, printed page 24).
+
+  **The quotation was short of its own point until 30 December**, and the
+  clause that was missing is the one that states the order: the version
+  carried here and in `HoldPedal.h` stopped at "individual Note Off messages",
+  so the ordering it is cited for was being justified by the half of the
+  sentence that does not state it. The sentence was also marked unverified in
+  the header for a month, because the page could not be reached. It has been
+  read since, in two mirrors of the MMA printing and in two document versions
+  five months apart, and the provenance is in `HoldPedal.h`.
 
   **This is the one the first implementation failed to deliver, and the way
   it failed is the most useful thing in this entry.** The lift was put in a
@@ -16020,3 +16030,42 @@ recording produces. `Recorder` keeps only the buffer copying.
   instrument recorder reads a channel's output at the playhead, so a latent
   instrument plugin bounces late by its own reported latency. Separate problem,
   separate figure.
+
+---
+
+## The one line of the hold pedal's order that nobody here can read
+
+Raised 30 December 2026 by the hold pedal audit. Not a fault, a dependency
+with no check over it, and it needs somebody with a JUCE checkout rather than
+a session in this sandbox.
+
+`HoldPedal::releaseSequence` returns the pedal lift first and All Notes Off
+last, and `AudioEngine::stopTrackedNotes` hands every message it returns to
+`juce::MidiBuffer::addEvent` at sample 0. So the order that reaches the plugin
+is whatever `addEvent` does with two events at the same timestamp. If it
+appends, the order holds. If it inserted in front, the pedal lift would arrive
+behind the note offs it exists to get in front of, and a conformant receiver
+would latch every one of them: the right bytes, in the order that makes them
+useless, with nothing failing anywhere and no test in this repository able to
+see it, because every check of the order stops at what `releaseSequence`
+wrote.
+
+It appends. `MidiBufferHelpers::findEventAfter` skips while
+`getEventTime (d) <= samplePosition`, so a new event goes past everything
+already at its own time. **That was read in a mirror of JUCE's source and not
+in the 9.0.3 tree this project pins**, which cannot be fetched from the
+sandbox: the GitHub contents API is scoped to this repository and the raw host
+needs an approval that a scheduled session cannot answer. A 2021 JUCE forum
+post reports the opposite behaviour from an older revision, quoting a
+different body of the same function, which is why this is written down instead
+of assumed.
+
+What would settle it, in one line, from a tree that has JUCE in it:
+
+```
+git show 9.0.3:modules/juce_audio_basics/midi/juce_MidiBuffer.cpp | grep -A4 findEventAfter
+```
+
+`<=` and the order holds. `<` and the release sequence needs ascending sample
+positions, or a different way of handing the lift over, and every pedalled
+note off in the studio has been arriving latched.

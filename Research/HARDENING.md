@@ -7,6 +7,255 @@ Newest first.
 
 ---
 
+## 2026-12-30: the hold pedal, which decides whether a note ever stops
+
+### What is being looked at
+
+`Source/HoldPedal.h`: the receiver model for controller 64. What a key is
+doing (`silent`, `sounding`, `latched`), what the threshold is, what arrives
+from the wire changes, and `releaseSequence`, the messages that leave a
+conformant receiver with nothing sounding plus the model updated to match.
+
+### Why this target
+
+Four things picked it, and the fourth is the one that settled it.
+
+- **No night has audited it.** It appears nowhere in this log: 0 mentions
+  across 8759 lines before this entry.
+- **It is audible, and in the worst way a studio can be.** What goes wrong
+  here is a note that never stops, or a note cut off while a foot is still
+  down. Both are things the player hears immediately and can do nothing
+  about.
+- **It has a published definition**, which is the territory CLAUDE.md's
+  research section is about: MIDI 1.0 on the hold pedal against Note Off and
+  All Notes Off, and the receiver's 0-63 / 64-127 threshold.
+- **There is no mutation harness for it in `Research/`.** Almost every other
+  header of this kind has one checked in: `meter-ballistics-mutations.py`,
+  `plugin-latency-watch-mutations.py`, `send-pan-mutations.py` and thirty
+  more. `hold-pedal-mutations.py` does not exist, and PR #87's own history
+  ("Close four gaps the hold pedal test's mutation run found") says a run
+  happened and was not kept, so the score cannot be rechecked and the gaps it
+  closed cannot be shown still closed.
+
+Targets considered and put down, recorded so the next night does not redo the
+search:
+
+- **`#141`, the mono take, merged this morning.** The obvious category 3
+  pick, and read in full first: the diff, `Recorder.h` entire, the engine's
+  record tap, `InputSource::takeChannels`, every reader of a
+  `SampleData::audio` in the tree, the WAV writer and the pad byte. It
+  already carries a researcher pass, an auditor pass and 21 mutations, and
+  nothing in this reading contradicted any of it. Re-auditing it is the
+  lowest marginal value of the four categories despite being the newest
+  thing in the tree.
+- **`Fx/Unit.h`**, for the ninth time. Still the only JUCE free header in
+  `Source` with no test, still reached by nothing, and the fault recorded
+  against `toIndex` on 2026-12-16 is still unfixed and still unreachable.
+  Nothing has changed since that entry, so its reasoning stands.
+- **`MeterBallistics.h`** and **`PluginLatencyWatch.h`**, the other two
+  never-audited headers. Both already have a mutation harness checked in.
+
+### Mutation testing: 53 breakages, 51 caught, 2 survived
+
+`Research/hold-pedal-mutations.py`, kept so the score can be rechecked, which
+is the thing PR #87's own run could not leave behind. Every broken copy
+compiled with exactly `run.sh`'s flags, sanitizers, `_GLIBCXX_ASSERTIONS` and
+`float-cast-overflow` included. The harness fails the run on a stale anchor or
+a replacement that changes nothing, because an unmutated file passes and would
+otherwise be reported as a survivor.
+
+Run against the test as it stood: **52 of 53 caught**. One survivor was a gap,
+one was a genuine no-op, and the gap is below. Both survivors are now named in
+the harness with their reasons, so a later night that closes one gets a
+`NO LONGER A SURVIVOR` line rather than silence.
+
+The threshold, the three key states, `needsNoteOff` in both directions,
+retriggering under the pedal, the deferral itself, what a lift releases on each
+row, every malformed and mode message from the wire, the order of the release,
+the room it counts against the room it uses, the row selection, the MIDI
+channel and the refusal are all covered. So is the one mistake the header's
+loudest section is about: putting the pedal back down to let a latched note off
+through, which `theReleaseNeverPressesThePedal` catches.
+
+### The gap: the same off by one, caught in two loops and invisible in a third
+
+`HoldPedal.h` has three loops over `kNotes`, two in `releaseSequence` and one
+in `setPedal`. The same mistake was written into all three.
+
+| where | what the test did |
+|---|---|
+| `releaseSequence`, the loop that counts the room | caught: a release with exactly enough room was refused |
+| `releaseSequence`, the loop that writes the offs | caught: note 0 was sent two note offs where one was owed |
+| `setPedal`, the loop that clears the latched keys | **survived** |
+
+The difference is not the mistake, it is what the mistake produces. The two in
+`releaseSequence` each produce a message somebody counts. The one in `setPedal`
+produces a byte, and nothing was looking at the bytes outside a row.
+
+**What that byte is, in the engine.** `AudioEngine::liveNotes` is one
+`std::vector<uint8>` of `kNumChannels * 16 * 128` bytes and `pedalChannel`
+hands out a pointer at a 128 byte stride into it. So the byte after one
+receiver's row is key 0 of the next MIDI channel's row on the same slot. An
+over-running clear reads that key, finds it `latched`, and records it `silent`.
+The engine has then forgotten a note that is genuinely sounding on another MIDI
+channel, so no later stop sends an off for it: a hung note on a channel nobody
+touched, caused by lifting a pedal somewhere else. That is the exact fault this
+header was written to end, arriving through a neighbour's row. On the last slot
+and the last MIDI channel it is past the end of the vector outright, and
+`clipNotes` is laid out the same way at `slot * 128`.
+
+**Neither sanitizer could see it, and the reason is the test's own data
+structure.** `Storage` in `HoldPedalTest.cpp` is
+
+```
+    unsigned char live[HoldPedal::kNotes] {};
+    unsigned char clip[HoldPedal::kNotes] {};
+    unsigned char down = 0;
+```
+
+so `live[128]` is `clip[0]` and `clip[128]` is the pedal byte: the write lands
+inside the same object's allocation and address sanitizer has nothing to say
+about it. `_GLIBCXX_ASSERTIONS` does not look either, because the access goes
+through a plain `unsigned char*` rather than through a container. CLAUDE.md
+already records this shape, under `VoiceAllocator.h`, as having fooled an audit
+here: the two halves of one mistake behave differently, which is exactly how it
+hides. Worth noting that `noteOn`'s and `noteOff`'s bounds guards, removed as
+mutations 13, 14 and 19, WERE caught by the sanitizers. So the suite is not
+blind to this class in general, only where the over-running access is a
+conditional write of a value that happens to land on a neighbour.
+
+**The fix is the rig rather than the assertion.** `GuardedRows` reproduces the
+engine's layout instead of one receiver's: a neighbouring row's worth of bytes
+either side of each row, saved and compared after every operation. The guard
+pattern starts at `latched`, because that is the one value an over-running
+clear acts on. A guard filled with something no key can hold would be read,
+found uninteresting, and left alone, which is a guard that proves nothing. The
+check is pointed at two deliberately over-running loops first, so it has to
+prove it can fail before any of its passes mean anything.
+
+`nothingIsWrittenOutsideTheRows` drives every entry point over 400 trials with
+both pedal positions, both row selections, keys at both ends of the row, and
+768 guard bytes watched per trial. It also asserts that no emitted message
+carries a data byte of 128 or more, which is what a write loop one past the row
+emits before it touches a key.
+
+### The other survivor is a genuine no-op, and is recorded as one
+
+`return needed` in place of `return count` at the end of `releaseSequence`.
+The two figures are equal in every reachable state for a structural reason:
+both loops walk the same rows in the same order under the same `needsNoteOff`
+call, the only thing the writing loop changes is the key it has just written
+for, and the two rows are never the same array, so neither loop can see the
+other's writes. `theRoomCountedIsTheRoomUsed` already asserts the equality over
+60000 releases. No input can separate the two expressions, so a check that
+caught this would be a check on which one was written rather than on what it
+answers. Kept in the harness because the equality is an invariant somebody
+could break later by putting a second condition on one loop and not the other.
+
+The expected survivor the header predicts, dropping `&& ! liftPedal` from
+`stillDown`, survived as the header says it does, which is the point of keeping
+it: that line's comment tells the next reader to remove the term and NOT the
+trailing `setPedal (c, 0)`, and mutation 36 shows what removing the call
+instead costs.
+
+### The claim that was marked unverified, read at last, and short of its point
+
+The header carried one quotation marked **not verified**, the only one in the
+file, because the page holding it could not be reached and an earlier audit had
+looked for it on the two pages the file cites and found it on neither. It is
+load bearing twice over: it is why individual note offs go out ahead of All
+Notes Off, and why this model does not act on an incoming All Notes Off at all.
+
+It has now been read, in two mirrors of the MMA printing and in two document
+versions five months apart, under ALL NOTES OFF in CHANNEL MODE MESSAGES at
+printed page 24:
+
+    "Since recognition of All Notes Off is not required of the receiver, all
+    notes should first be turned off by transmitting individual Note-Off
+    messages prior to sending an All Notes Off."
+
+- version 4.2.1, February 1996, at ccrma.stanford.edu, where the contents and
+  the page header agree on page 24
+- version 4.2, September 1995, at git.circuitlocution.com, where the page sits
+  between footers numbered 23 and 25
+
+**And the mark was hiding that the quotation was short of its own point.** The
+version carried in the header and in `BACKLOG.md` stopped at "individual Note
+Off messages". The sentence goes on "prior to sending an All Notes Off", and
+that clause is the order `releaseSequence` emits in. So the order was being
+justified by the half of the sentence that does not state it. The order was
+right; its citation was not. The hyphen in "Note-Off" is restored for the same
+reason: a quotation that has been checked should look like the thing it was
+checked against.
+
+Nothing follows from either half for the other thing the sentence is cited for.
+Recognition not being required of a receiver is the same premise whichever way
+the sentence ends, so an incoming All Notes Off still moves nothing in this
+model.
+
+The receiver threshold sentence was read a second time while that copy was
+open, under CONTROLLER NUMBERS on printed page 12, which is the section name to
+use for it rather than Control Change.
+
+### One residual risk the header's own inventory did not name
+
+`HoldPedal.h` has a section headed WHERE THE POLICY ACTUALLY LIVES, which
+names three boolean literals in `AudioEngine.cpp` and says an earlier draft of
+that list was one short. Every call site was walked again and the three are
+right: `stopTrackedNotes` is reached from exactly two places, with
+`silence.sustainUp` and with a bare `true`, and `releaseStaleClipNotes` passes
+a bare `false` to `needsNoteOff`.
+
+A fourth thing sits there and it is not a boolean. The order the messages
+leave in is the header's; the order they ARRIVE in is
+`juce::MidiBuffer::addEvent`'s, because `stopTrackedNotes` hands every one of
+them over at sample 0. Appending keeps the order. Inserting in front of what is
+already at that timestamp would put the pedal lift behind the note offs it
+exists to get in front of, and a conformant receiver would latch every one of
+them: the right bytes, in the order that makes them useless, with nothing
+failing anywhere and no check here able to see it, because every check of the
+order stops at what `releaseSequence` wrote.
+
+JUCE appends. `MidiBufferHelpers::findEventAfter` skips while
+`getEventTime (d) <= samplePosition`, so a new event goes past everything
+already at its own time. **Read in a mirror of JUCE's source and not in the
+9.0.3 tree this project pins**: the contents API is scoped to this repository
+and the raw host needs an approval a scheduled session cannot answer. A 2021
+JUCE forum post reports the opposite from an older revision, quoting a
+different body of the same function, so this is recorded with its provenance
+rather than taken on trust. `BACKLOG.md` carries the one line that settles it
+from a tree with JUCE in it, and the engine's comment at that loop names the
+comparison so the dependency is visible where it is relied on.
+
+### Nothing in the header was wrong
+
+No fault was found in `HoldPedal.h` itself. The threshold is the receiver's
+rule at both ends, the three key states transition as the specification
+describes, a latched key is reported sounding, `needsNoteOff` asks the right
+question in both directions, a retrigger clears the release it was owed, a lift
+releases both rows, the release emits the pedal first and the backstop last,
+the worst case fits the constant exactly, and nothing in it can be made to
+press the pedal.
+
+What was wrong was one gap in the test, one quotation, and one unstated
+dependency, which is the same shape as the PanOneParams night of 26 November:
+the header held and its surroundings did not.
+
+### What is now proven that was not
+
+- nothing the model does writes outside the 128 bytes of a row, over 400
+  generated trials across every entry point, with the engine's own neighbouring
+  rows either side and the check proved able to fail first
+- the same off by one in all three loops over `kNotes` is caught, where before
+  it was caught in two of them
+- no message the release emits carries a data byte of 128 or more
+- the score is 51 of 53 and can be rechecked, with both survivors named and
+  argued in the harness rather than in a pull request nobody will reread
+- the sentence the whole ordering rests on is normative text with a section, a
+  page and two document versions behind it, and reads as printed
+
+---
+
 ## 2026-12-29: the spectral repair mask, and a class of undefined behaviour the whole suite was blind to
 
 ### What is being looked at

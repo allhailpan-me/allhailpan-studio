@@ -212,6 +212,213 @@ struct Storage
 };
 
 //===========================================================================
+/** The same storage, with the neighbours the engine actually has either side
+    of each row.
+
+    `Storage` above is laid out the way one receiver's state looks, and that is
+    the right shape for every other check in this file. It is the wrong shape
+    for asking whether anything is written outside a row, and a mutation run
+    found out why: `live[128]` in that struct is `clip[0]`, and `clip[128]` is
+    the pedal byte, so an index one past the end of a row lands inside the same
+    object. Address sanitizer has nothing to say about that, and
+    `_GLIBCXX_ASSERTIONS` does not see it either, because the access goes
+    through a plain `unsigned char*` rather than through a container. CLAUDE.md
+    records exactly this shape as having fooled an audit here before.
+
+    So the engine's own layout is reproduced instead. `liveNotes` is one vector
+    of `kNumChannels * 16 * 128` bytes and `pedalChannel` hands out a pointer at
+    a 128 byte stride into it, so the byte after one receiver's row is key 0 of
+    the next MIDI channel's row on the same slot. The guard either side is a
+    neighbour's worth of bytes, saved and compared afterwards.
+
+    The pattern starts at `latched`, which is the value an off by one has to
+    meet to do its damage: a clear of the latched keys reads the byte and only
+    writes if it is `latched`, and a release only writes an off for a key that
+    `needsNoteOff` says is sounding, which `latched` is when the pedal is
+    coming up. A guard filled with something no key can hold would be read,
+    found uninteresting, and left alone, which is a guard that proves nothing.
+*/
+struct GuardedRows
+{
+    static constexpr int guard = 128;      // one neighbouring row each side
+
+    std::vector<unsigned char> liveBuf, clipBuf, downBuf;
+    std::vector<unsigned char> liveWas,  clipWas,  downWas;
+
+    GuardedRows()
+    {
+        liveBuf = pattern (guard + HoldPedal::kNotes + guard);
+        clipBuf = pattern (guard + HoldPedal::kNotes + guard);
+        downBuf = pattern (guard + 1 + guard);
+
+        for (int i = 0; i < HoldPedal::kNotes; ++i)
+        {
+            liveBuf[(size_t) (guard + i)] = HoldPedal::silent;
+            clipBuf[(size_t) (guard + i)] = HoldPedal::silent;
+        }
+        downBuf[(size_t) guard] = 0;
+
+        liveWas = liveBuf; clipWas = clipBuf; downWas = downBuf;
+    }
+
+    static std::vector<unsigned char> pattern (int length)
+    {
+        // latched first so that the byte immediately after a row is the one
+        // value an over-running clear will act on. The rest cycles through
+        // everything a byte here can be, plus one value none of them can, so
+        // that an unconditional write anywhere in the guard is visible too.
+        static const unsigned char cycle[] { HoldPedal::latched, HoldPedal::sounding,
+                                             HoldPedal::silent,  0xa5 };
+        std::vector<unsigned char> out ((size_t) length);
+        for (int i = 0; i < length; ++i)
+            out[(size_t) i] = cycle[(size_t) (i % 4)];
+        return out;
+    }
+
+    HoldPedal::Channel channel (bool withClip = true)
+    {
+        HoldPedal::Channel c;
+        c.live = liveBuf.data() + guard;
+        c.clip = withClip ? clipBuf.data() + guard : nullptr;
+        c.down = downBuf.data() + guard;
+        return c;
+    }
+
+    /** Which guard byte moved, or -1 if none did. Named so a failure says
+        where rather than only that. */
+    int firstDisturbed() const
+    {
+        const auto look = [] (const std::vector<unsigned char>& now,
+                              const std::vector<unsigned char>& was, int middle, int base)
+        {
+            for (int i = 0; i < (int) now.size(); ++i)
+            {
+                if (i >= guard && i < guard + middle)
+                    continue;
+                if (now[(size_t) i] != was[(size_t) i])
+                    return base + i;
+            }
+            return -1;
+        };
+
+        const int a = look (liveBuf, liveWas, HoldPedal::kNotes, 0);
+        if (a >= 0) return a;
+        const int b = look (clipBuf, clipWas, HoldPedal::kNotes, 1000);
+        if (b >= 0) return b;
+        return look (downBuf, downWas, 1, 2000);
+    }
+};
+
+//===========================================================================
+/** Nothing the model does writes outside the 128 bytes of a row.
+
+    This is a memory check written as a behaviour check, because in the engine
+    it is a behaviour: the rows are packed at a 128 byte stride in one vector,
+    so one byte past a row is key 0 of the next MIDI channel on the same slot.
+    An over-running clear in `setPedal` would read that key, find it `latched`,
+    and record it silent, so the engine would forget a note that is genuinely
+    sounding on another MIDI channel and no later stop would send an off for
+    it: a hung note, reached by lifting a pedal on a different channel. On the
+    last slot and the last MIDI channel it is past the end of the vector
+    outright.
+
+    Every entry point is driven, because the three loops over `kNotes` are in
+    two different functions and an off by one in any of them is the same fault.
+
+    The check is pointed at something known to be bad first. A guard that
+    cannot fail is worth less than no guard, and the two over-running helpers
+    below are the shapes this is for: a clear that visits `kNotes` and a write
+    that does.
+*/
+static void nothingIsWrittenOutsideTheRows()
+{
+    // Able to fail: the same two mistakes, by hand, against the same rig.
+    {
+        GuardedRows g;
+        auto c = g.channel();
+        for (int note = 0; note <= HoldPedal::kNotes; ++note)       // one too far
+            if (c.live[note] == HoldPedal::latched)
+                c.live[note] = HoldPedal::silent;
+
+        check (g.firstDisturbed() >= 0,
+               "the guard did not notice a clear that ran one past the row");
+    }
+
+    {
+        GuardedRows g;
+        auto c = g.channel();
+        c.clip[HoldPedal::kNotes] = HoldPedal::sounding;             // one too far
+        check (g.firstDisturbed() >= 0,
+               "the guard did not notice a write one past the arrangement row");
+    }
+
+    // And the real thing, over every entry point and both pedal positions.
+    int emitted = 0;
+    std::mt19937 rng (20261230u);
+    std::uniform_int_distribution<int> anyNote (0, HoldPedal::kNotes - 1);
+    std::uniform_int_distribution<int> anyValue (0, 127);
+
+    for (int trial = 0; trial < 400; ++trial)
+    {
+        GuardedRows g;
+        const bool withClip = (trial % 2) == 0;
+        auto c = g.channel (withClip);
+
+        // Something in every state, including the keys at either end of the
+        // row, because those are the ones an off by one reaches.
+        for (int note : { 0, 1, 126, 127, anyNote (rng), anyNote (rng) })
+        {
+            const unsigned char on[] { 0x90, (unsigned char) note, 100 };
+            HoldPedal::receive (c, on, 3);
+            HoldPedal::noteOn (c.clip, note);
+        }
+
+        const unsigned char press[] { 0xb0, 64, 127 };
+        HoldPedal::receive (c, press, 3);
+
+        for (int note : { 0, 127, anyNote (rng) })
+        {
+            const unsigned char off[] { 0x80, (unsigned char) note, 0 };
+            HoldPedal::receive (c, off, 3);
+            HoldPedal::noteOff (c.clip, note, c.pedalDown());
+        }
+
+        HoldPedal::Message out[HoldPedal::kMaxReleaseMessages];
+        const HoldPedal::Rows rows { (trial & 1) != 0, (trial & 2) != 0 };
+        const int wrote = HoldPedal::releaseSequence (c, 1 + (trial % 16), rows,
+                                                      (trial & 4) != 0, (trial & 8) != 0,
+                                                      out, HoldPedal::kMaxReleaseMessages);
+
+        check (wrote >= 0, "a release with the whole worst case of room was refused");
+
+        // A note number above 127 is not a MIDI data byte at all, and it is
+        // what a write loop that ran one past the row would emit. Checked here
+        // rather than left to the guard, because that loop writes the message
+        // before it touches the key.
+        for (int i = 0; i < wrote && i < HoldPedal::kMaxReleaseMessages; ++i)
+            check (out[(size_t) i].data1 < 128,
+                   "a message carried a data byte of 128 or more, which the wire has no room for");
+
+        const unsigned char lift[] { 0xb0, 64, (unsigned char) (anyValue (rng) & 0x3f) };
+        HoldPedal::receive (c, lift, 3);
+
+        const unsigned char reset[] { 0xb0, 121, (unsigned char) anyValue (rng) };
+        HoldPedal::receive (c, reset, 3);
+
+        const int moved = g.firstDisturbed();
+        if (moved >= 0)
+            fail ("a byte outside the rows was written, at index " + std::to_string (moved)
+                  + " (under 1000 the player's row, 1000s the arrangement's, 2000s the pedal)");
+
+        emitted += wrote > 0 ? wrote : 0;
+    }
+
+    std::printf ("       %d guarded trials, %d messages emitted, "
+                 "%d guard bytes watched per trial\n",
+                 400, emitted, 2 * (2 * GuardedRows::guard) + 2 * GuardedRows::guard);
+}
+
+//===========================================================================
 /** A note off while the pedal is down is remembered and not acted on.
 
     The normative sentence, as a case, so that the file says plainly what it
@@ -1940,6 +2147,7 @@ int main()
     theModelAgreesWithAConformantReceiver();
     theArrangementRowObeysTheSamePedal();
     aNoteFromTheWireNeverTouchesTheArrangement();
+    nothingIsWrittenOutsideTheRows();
 
     if (failures == 0)
         std::printf ("  ok\n");
