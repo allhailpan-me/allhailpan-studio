@@ -1546,6 +1546,153 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2026-12-31: a hardware knob reaching the mixer, and the four takeover rules only three studios publish
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Verdict |
+|---|---|
+| **MIDI remote control of the mixer: a hardware knob, fader or footswitch mapped to a strip** | **Chosen.** The studio has no MIDI remote control of any kind. Checked rather than assumed: hardware MIDI reaches exactly one place, `deviceManager.addMidiInputDeviceCallback ({}, &midiCollector)` at `AudioEngine.cpp:119`, and the collector is drained once a block at `:3224` into notes for the instrument and nothing else. No controller message has ever moved a fader, a pan, a mute or a solo. Every reference studio has had this for twenty years. It is the only candidate tonight that is a standard behaviour this studio does not have at all, and every file it needs is free of the open pull requests. |
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the eighth night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. Nothing has merged there in six days, which is one of the two conditions, but the open pull requests do not show the directory clear, which is the other. |
+| More than two sends per insert, which `InsertControls` itself calls "the next job on this mixer" | **Rejected on the file hold for the ninth night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Undo for a fader, a pan, a mute or a send | **Rejected on the file hold, and it is still the clearest workflow gap in the mixer.** Needs a new field in `ProjectState`, `Project.h:2079`, held by #77 and #79. |
+| Loudness normalised export to a target LUFS with a true peak ceiling | **Rejected on the file hold, and worth keeping for a night when `MainComponent.cpp` is free.** `ExportJob.h`, `AudioEngine.cpp`, `Preferences.h` and `PreferencesWindow.h` are all free, and the studio already measures integrated loudness to BS.1770-4 and true peak to its Annex 2. But `ExportJob` is constructed in exactly one place, `MainComponent.cpp:3205`, so a job that takes a target cannot be given one. Held by #77. |
+| A take streamed to disk while it is being recorded, rather than held whole in RAM | **Rejected on the file hold, and it is the most dangerous structural difference from every reference found tonight.** `Recorder.h` says it outright: the audio thread writes a ring and a background thread "moves that audio into growing memory", and `writeWavFile` is called once at the end from `MainComponent.cpp:1065`. So a performance exists only in memory until the stop, and eight armed inputs at 48 kHz cost about 11 GB an hour of it. Ardour, Reaper and Pro Tools all leave a recoverable file on disk as they go. `Recorder.h` and `writeWavFile` are both free, but the destination is named and the writer is called in `MainComponent.cpp`, held by #77, so the streaming half cannot be reached. **Written down as the next structural job rather than left to be rediscovered.** |
+| Retrospective record, which Logic calls Capture Recording and Cubase calls Retrospective Record | **Rejected on the file hold.** The buffer would be engine side and free, but turning it into a clip is `Project.h`, held. |
+| A clip's own gain, a tempo map, timeline markers, export of a time range or to FLAC, a take landing in the project's folder, a MIDI footswitch for punching in | **Rejected on the file hold, unchanged.** Each needs `Project.h`, `PlaylistComponent.cpp` or `MainComponent.cpp`. |
+| A hand typed `nan` in a project file silencing a strip | **Rejected on the lane rather than on merit**, as on 12-22 and every night since. It is a loader hardening job and hardening is the 7:23 session's subject. |
+
+### What is being built
+
+A mapping from an incoming Control Change to a mixer control: an insert's
+fader, its pan, its mute or its solo. Learned by pointing at the control and
+moving the knob, saved in the project, and applied with a takeover rule so a
+knob that disagrees with the fader does not throw the fader to wherever the
+knob happens to be sitting.
+
+The arithmetic is in a new `Source/MidiRemote.h` with no JUCE in it: the
+mapping table, the lookup, the 7 bit value conversions and all three takeover
+rules. The engine keeps only what genuinely needs JUCE, which is reading the
+controller messages out of the block and handing the mute and solo requests to
+the message thread.
+
+### Where the behaviour came from
+
+Researched before anything was written, by the `dsp-researcher` agent, from
+reference implementations and manufacturers' own documentation. The full
+report is in tonight's pull request, including the eight things it could not
+verify and the URLs that refused. What it settled, and what it did not:
+
+- **There are five distinct takeover strategies in the references, not three,
+  and only three of them are published as arithmetic.** This is the whole
+  reason this feature needed research: all five look plausible and each is a
+  different formula.
+  - **Jump.** Apply the incoming value immediately. Live calls it None;
+    Ardour's equivalent is its Motorised checkbox, whose header says it
+    assumes "the surface's controls are never out of sync with Ardour's
+    state, so we don't have to take steps to avoid values jumping around"
+    (`generic_midi_control_protocol.h:206-211`). Ardour's default is
+    `_motorised (false)`, so Ardour does **not** jump by default.
+  - **Pick-up.** Live 35.1.3: "Moving the physical control has no effect
+    until it reaches the value of its destination parameter."
+  - **Crossover with a smoothing threshold.** Ardour's non-motorised path,
+    read off `midicontrollable.cc:344-368`: apply only when the incoming
+    value has moved less than the threshold since the last one **and** the
+    software value lies between the last incoming value and this one, which
+    is to say the knob has just crossed the fader. Default threshold 10 of
+    127, exposed as "Smoothing:" in its own GUI. Both halves matter and a
+    naive reading gets one of them wrong, which is why this is implemented
+    from the code and not from a description of it.
+  - **Soft takeover with a time window.** Mixxx, which is the only project
+    that publishes a complete algorithm: a threshold of 3/128 in normalised
+    units, plus a 50 ms rule that accepts anything arriving soon after an
+    accepted value "regardless", so a knob whipped quickly still works.
+  - **Value scaling.** Live documents the behaviour, "This option ensures
+    smooth value transitions", and **publishes no arithmetic anywhere
+    reachable**. **Deliberately not implemented.** Guessing a convergence
+    formula and attributing it to Live is exactly the failure the research
+    section of CLAUDE.md is about: it would be present, plausible and
+    unverifiable.
+  So three rules ship: jump, pick-up and crossover, each from a source.
+  Crossover is the default, which is Ardour's own default, because a knob and
+  a fader are out of agreement every time a project is loaded.
+- **A 7 bit controller has no centre, and both readable references fake one at
+  64 rather than living without it.** Mixxx says it in a comment: "7-bit MIDI
+  has 128 values [0, 127]. This means there is no such thing as center. The
+  industry convention is that 64 is center." The two solve it differently.
+  Mixxx uses two linear segments, `v/128` below 64 and `(v-1)/126` above, so
+  every value is live and the upper half is 1.6 per cent coarser. Ardour
+  sacrifices one value instead: `(v == 0 ? 0 : (v - 1) / 126)`, with its own
+  comment saying this gives "an odd number of integer steps and can thus
+  represent 'middle' precisely as 0.5". **Ardour's rule is the one taken
+  here**, because a pan wants symmetry more than it wants its 128th step: 63
+  steps each side, exactly -1 at CC 1, exactly 0 at CC 64, exactly +1 at CC
+  127, with CC 0 folded onto CC 1. What is not defensible, and is what this
+  would have been written as from intuition, is `v / 127 * 2 - 1`, which puts
+  the centre at 63.5 and so has no centre at all.
+- **A mapping binds to one MIDI channel, captured from the status byte when
+  it is learned.** Both readable references do this and neither offers an
+  omni mode. Ardour makes the channel mandatory in a binding file and refuses
+  a binding without one; Mixxx keys a mapping by the status byte, which
+  carries the channel nibble. Omni silently merges two controllers sending
+  CC 7 on different channels, which is the ordinary case for a multi port
+  surface.
+- **Where a learned mapping is stored: with the song.** Ardour writes learned
+  bindings into the session file and keeps only its device binding maps
+  installation wide, with the split visible in its own source. Live's
+  reachable statement is that mappings can be saved as part of the default
+  template Set. A learned mapping here names insert 7's fader, which means
+  nothing in another project, so it is project data: saved in
+  `ProjectIO::save`, restored in `load`, reset in the clear path.
+- **Not undoable, deliberately.** Ardour does not make control bindings part
+  of its undo history, and a mapping is a statement about the hardware rather
+  than an edit to the music. Said out loud rather than left as an omission,
+  because CLAUDE.md's four things include a decision about `capture` and
+  `restore` and this is that decision.
+- **What is deferred, named rather than half built.** 14 bit Control Change
+  (controllers 0 to 31 paired with 32 to 63), relative and endless encoder
+  encodings, and installation wide device maps. The research has the
+  specification for all three and each is a night of its own. The encoder
+  encodings in particular are not optional detail: there are four conventions,
+  Ardour and Mixxx disagree about what value 64 means in two's complement, and
+  the Ardour manual states that the type cannot be auto detected. Shipping a
+  guess at that would be worse than not having it.
+- **One thing the specification could not supply.** The MIDI 1.0 pairing of
+  controllers 0 to 31 with 32 to 63 as MSB and LSB could not be confirmed
+  from the MMA's own normative text, which is behind membership; the free
+  summary does not contain it. Two reference implementations and a Roland
+  implementation chart support the convention. Since 14 bit is deferred, this
+  does not bite tonight, and it is recorded so the night that does it does not
+  quote a sentence nobody here has read.
+- **Reaper and Bitwig are gaps.** Reaper's user guide section on MIDI learn is
+  past the fetch tool's truncation point and the Cockos wiki page for it no
+  longer exists; what is provable from Cockos' own changelog is that soft
+  takeover exists and applies to MIDI CC bindings, and nothing more. Both
+  Bitwig user guide URLs failed at the site. Neither is cited for any
+  behaviour here.
+
+### What was found in the code before anything was written
+
+- **Volume and pan have no engine setter at all** and are stored directly into
+  the atomics by the interface at `MixerComponent.h:1211` and `:1226`. They
+  are already written from the audio thread by automation
+  (`AudioEngine.cpp:4305-4323`), which is what makes a store from the remote
+  safe, but nothing on the interface path clamps them.
+- **Mute and solo must not be touched from the audio thread.** `setMute`,
+  `setSolo` and `applySoloGesture` each take `graphLock` and call
+  `updateSolo()`, which walks the whole mixer and recomputes `SoloGraph`. The
+  audio thread only ever tries that lock. So the remote resolves them and
+  hands them over rather than applying them.
+- **Nothing polls a control value into the interface.** The 60 Hz timer in
+  `MainComponent` calls `mixer.updateMeters()`, which repaints meter areas and
+  touches no fader, and `Strip::refresh()` is only called from explicit edit
+  paths. A fader moved by hardware would therefore sit still on screen until
+  something else refreshed it. That is a pre-existing hole, named in the VCA
+  comment at `MixerComponent.h:2574-2600`, and automation already falls into
+  it.
+
 ## 2026-12-30: one microphone, one channel, and the pad byte that was waiting for it
 
 ### Status: decided, research done, building
