@@ -1486,11 +1486,9 @@ void AudioEngine::applyMidiRemote()
     if (! lock.isLocked())
         return;
 
-    const int learning = remoteLearn.load();
-
     // Nothing mapped and nothing being learned is the ordinary case for a
     // project that has never used this, so it costs one comparison.
-    if (remoteMap.count == 0 && learning < 0)
+    if (remoteMap.count == 0 && remoteLearn.load() < 0)
         return;
 
     bool tookAny = false;
@@ -1543,6 +1541,24 @@ void AudioEngine::applyMidiRemote()
             const int controller = meta.data[1] & 0x7f;
             const int value      = meta.data[2] & 0x7f;
 
+            // Read per message and not once before the loop, which is how
+            // this was first written and is a fault an audit caught. A block
+            // is up to twenty messages: three byte messages are 960
+            // microseconds apart and a 1024 sample block is 21 milliseconds
+            // at 48 kHz, so an encoder sending a pair of controllers lands
+            // both of them inside one. With the flag read once, the store
+            // that disarms it a few lines below moved the atomic and left the
+            // local saying "still learning", so the second controller was
+            // learned as well. `find` keys on the channel and the controller,
+            // so it was not a replacement: the fader ended up driven by two
+            // knobs, the strip's menu showed only the first of them, and
+            // under pick-up or jump the second one threw the fader across
+            // most of its travel. Two smaller faults went with it: every
+            // later message in that block took this branch instead of being
+            // applied, and the mapping was seeded from the last value in the
+            // block rather than the one that made it.
+            const int learning = remoteLearn.load();
+
             if (learning >= 0)
             {
                 const int insert = learning / MidiRemote::numTargets;
@@ -1557,6 +1573,13 @@ void AudioEngine::applyMidiRemote()
                     // Disarmed here rather than by the interface, so a second
                     // controller moved straight afterwards does not bind over
                     // the one just learned.
+                    // Published from the audio thread, which is allowed:
+                    // the lock is held, tried rather than taken, and these
+                    // are plain atomic stores. Sixty eight of them is the
+                    // price of a learn, which happens when somebody clicks a
+                    // menu item, not once a block.
+                    republishRemoteBindings();
+
                     remoteLearn.store (-1);
                     remoteMoved.fetch_add (1);
                     taken = true;
@@ -1582,6 +1605,21 @@ void AudioEngine::applyMidiRemote()
                     // the other end of this file clamps: the header promises
                     // the range and a clamp here costs nothing, and the
                     // alternative is trusting two files to agree forever.
+                    //
+                    // AND AN AUTOMATION LANE STILL WINS, in this same block.
+                    // `applyAutomation` runs later in the callback and writes
+                    // these same two atomics from a curve, so on a strip with
+                    // a volume lane under the play head a hardware fader move
+                    // is applied here and reverted a few hundred lines down,
+                    // and the knob does nothing while the transport is inside
+                    // the curve. That is the hazard the VCA bake-in in
+                    // MixerComponent.h documents at length for the same
+                    // atomics, it is not introduced here, and an audit found
+                    // that this path had no note about it. Written down
+                    // rather than worked around: a remote that beat an
+                    // automation lane would be a second answer to what a lane
+                    // means, and the right fix is the write mode this studio
+                    // does not have yet. See Research/BACKLOG.md.
                     if (action.target == MidiRemote::Target::pan)
                         ctl.pan.store ((float) juce::jlimit (-1.0, 1.0, action.value));
                     else
@@ -1683,19 +1721,46 @@ void AudioEngine::forgetRemote (MidiRemote::Target target, int insert)
 {
     const juce::SpinLock::ScopedLockType lock (graphLock);
     remoteMap.forgetTarget (target, insert);
+    republishRemoteBindings();
+}
+
+void AudioEngine::republishRemoteBindings() noexcept
+{
+    for (auto& entry : remoteBinding)
+        entry.store (0);
+
+    for (int i = 0; i < remoteMap.count; ++i)
+    {
+        const auto& m = remoteMap.mappings[(size_t) i];
+
+        if (! juce::isPositiveAndBelow (m.insert, kNumInserts))
+            continue;
+
+        const auto slot = (size_t) (m.insert * MidiRemote::numTargets + (int) m.target);
+
+        // The FIRST mapping pointing at a control wins the published entry,
+        // because that is what the strip has always shown and because a
+        // control can be reached from more than one controller. The strip
+        // says so in its own words rather than pretending there is only one.
+        if (remoteBinding[slot].load() == 0)
+            remoteBinding[slot].store (1 + m.channel * 128 + m.controller);
+    }
 }
 
 bool AudioEngine::remoteMappingFor (MidiRemote::Target target, int insert,
-                                    int& channel, int& controller)
+                                    int& channel, int& controller) const noexcept
 {
-    const juce::SpinLock::ScopedLockType lock (graphLock);
-    const int index = remoteMap.findTarget (target, insert);
-
-    if (index < 0)
+    if (! juce::isPositiveAndBelow (insert, kNumInserts))
         return false;
 
-    channel    = remoteMap.mappings[(size_t) index].channel;
-    controller = remoteMap.mappings[(size_t) index].controller;
+    const int stored = remoteBinding[(size_t) (insert * MidiRemote::numTargets
+                                                 + (int) target)].load();
+
+    if (stored == 0)
+        return false;
+
+    channel    = (stored - 1) / 128;
+    controller = (stored - 1) % 128;
     return true;
 }
 
@@ -1725,15 +1790,40 @@ bool AudioEngine::addRemoteMapping (int channel, int controller,
                                     MidiRemote::Target target, int insert)
 {
     const juce::SpinLock::ScopedLockType lock (graphLock);
-    return remoteMap.add (channel, controller, target, insert, kNumInserts);
+    const bool added = remoteMap.add (channel, controller, target, insert, kNumInserts);
+    republishRemoteBindings();
+    return added;
 }
 
 void AudioEngine::clearRemoteMappings()
 {
     remoteLearn.store (-1);
 
-    const juce::SpinLock::ScopedLockType lock (graphLock);
-    remoteMap.clear();
+    {
+        const juce::SpinLock::ScopedLockType lock (graphLock);
+        remoteMap.clear();
+        republishRemoteBindings();
+    }
+
+    // The table first and the queue second, and the order is the whole of it:
+    // with no mappings left the audio thread cannot queue another toggle, so
+    // what is drained here is everything there will ever be. The other way
+    // round, a message matched between the drain and the clear would survive.
+    //
+    // An audit found what this is for. A footswitch pressed within twenty
+    // milliseconds of opening another project had its mute applied after the
+    // new project's own mutes had been set from its file, so the song opened
+    // with a strip muted that its file did not say was muted and nothing on
+    // screen to say why. `serviceRemote` runs on a timer and `resetEngine`
+    // runs on the message thread between two of its ticks, which is what
+    // leaves the gap.
+    //
+    // Drained by reading rather than by `reset`, which is the same choice
+    // `startMidiRecording` makes a few hundred lines up and for the same
+    // reason: AbstractFifo's reset is not safe against a writer, and reading
+    // is what a consumer is allowed to do.
+    const auto scope = remoteToggleFifo.read (remoteToggleFifo.getNumReady());
+    (void) scope;
 }
 
 void AudioEngine::setRemoteTakeover (MidiRemote::Takeover rule, int threshold)

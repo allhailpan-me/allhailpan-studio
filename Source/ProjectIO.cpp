@@ -338,13 +338,25 @@ namespace
     // other, which is a hole in the middle of a guitar. That is audible and it
     // is not a preference, so the bump is what stops the previous release
     // opening the file and sounding plausible.
-    // 22 adds the MIDI remote mappings and the takeover rule. The bump is
-    // not about sound, which is what every bump above it is about: a project
-    // written by this version and opened by the previous one keeps its whole
-    // mix and simply has no mappings, which is what that version means. It is
-    // bumped because a reader that does not know the element is a reader that
-    // silently drops a player's control surface, and the version is what lets
-    // anybody tell that apart from a project that never had one.
+    // 22 adds the MIDI remote mappings and the takeover rule.
+    //
+    // **A bump here refuses the file in the previous release**, it does not
+    // degrade it: `load` fails outright on a version above its own, a few
+    // hundred lines down, with "made with a newer version". An audit caught
+    // this note saying the opposite, that such a project would open with its
+    // mix intact and simply no mappings, which is the behaviour this list
+    // does not have and the entry for 21 just above says so in as many words.
+    // Worth correcting rather than softening, because the next person reading
+    // the list would otherwise take a bump for a soft signal and add one
+    // casually.
+    //
+    // So the cost of this bump is real and is stated: a song saved after this
+    // change cannot be opened by the release before it. It is taken anyway,
+    // for the reason every bump in this list is taken. A v21 reader does not
+    // know the REMOTE element and would drop every mapping in the file, then
+    // save the project back without them, so a control surface would be gone
+    // and the file would carry no sign it had ever been there. Refusing the
+    // file says that; opening it and quietly discarding half of it does not.
     constexpr int formatVersion = 22;
 
     juce::String num (double v) { return juce::String (v, 9); }

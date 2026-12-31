@@ -580,10 +580,21 @@ public:
     /** Every mapping pointing at one control, forgotten. Message thread. */
     void forgetRemote (MidiRemote::Target target, int insert);
 
-    /** The controller bound to a control, for the strip to put in its own
-        menu. False when nothing is bound. Message thread. */
+    /** The controller bound to a control, for the strip to put on the control
+        and in its own menu. False when nothing is bound.
+        **Lock free**, and that is not an optimisation. The mixer asks this
+        four times per strip inside `Strip::refresh`, which is seventeen
+        strips, and its own timer runs that refresh at 50 Hz while a hand is
+        on a knob. Taking the graph lock here, which is what this did until an
+        audit counted the acquisitions, was 68 blocking takes of it per
+        refresh and about 3400 a second, against an audio thread that only
+        tries that lock and outputs a block of silence when the try fails.
+        CLAUDE.md's rule for this lock is that the message thread holds it
+        "just long enough to swap pointers", and a repaint is not that. Every
+        other getter the same refresh reaches is a plain atomic read, and this
+        one is now too. */
     bool remoteMappingFor (MidiRemote::Target target, int insert,
-                           int& channel, int& controller);
+                           int& channel, int& controller) const noexcept;
 
     /** How many mappings there are, which is what says whether this project
         has any at all. Message thread. */
@@ -1989,10 +2000,37 @@ private:
     // water mark and nothing allocates again.
     juce::MidiBuffer           remoteFiltered;
 
-    // The mapping table. Written by the message thread with the graph lock
-    // held properly, read and its takeover state advanced by the audio thread
-    // with the lock tried. See the note on the remote API above.
+    // The mapping table. Written by BOTH threads: the message thread with the
+    // graph lock held properly, and the audio thread with it tried, which
+    // advances every mapping's takeover state and inserts one when a learn is
+    // armed. An audit corrected this sentence, which used to say the audio
+    // thread only read it, and the correction matters to anybody reasoning
+    // about whether `numRemoteMappings()` can change underneath them: it can,
+    // which is why `ProjectIO::save` reads each mapping back through
+    // `remoteMappingAt` under the lock rather than iterating the table.
     MidiRemote::Table          remoteMap;
+
+    /** The bindings, published for a reader that must not take the lock.
+        One entry per control, `insert * numTargets + target`, holding
+        `1 + channel * 128 + controller`.
+
+        Offset by one so that **zero means nothing is bound**, which is what a
+        value initialised array of atomics comes out as and therefore what a
+        fresh engine and a cleared mixer both have to mean. Stored as the
+        binding plus one rather than as the binding, for the same reason
+        `sendOff` stores the inverse of the switch it shows: the default has
+        to be the state everything starts in. Channel 0 controller 0 is a real
+        binding and would otherwise be indistinguishable from none.
+
+        Republished from the table, in one place, after every change to it, so
+        there is one source of truth and a derived copy rather than two
+        answers that can disagree. That is the shape `updateSolo` already uses
+        for `soloGain` and `soloedByOthers`. */
+    std::array<std::atomic<int>, (size_t) kNumInserts * MidiRemote::numTargets> remoteBinding {};
+
+    /** Rebuilds the published bindings from the table. Call with the graph
+        lock held, immediately after changing the table. */
+    void republishRemoteBindings() noexcept;
 
     // What learning is armed at, packed as insert * numTargets + target, or
     // -1 for nothing. Written by the message thread, taken by the audio
@@ -2009,10 +2047,17 @@ private:
         bool solo   = false;
     };
 
-    // Sixty four, which is the size of the mapping table: every mapping in
-    // the project could toggle in one block and still fit. One writer, the
-    // audio thread, and one reader, the service timer, which is what
-    // AbstractFifo is for.
+    // Sized from the mapping table, so a block in which every mapping in the
+    // project toggled would all but fit: AbstractFifo's own header says "the
+    // maximum number of items managed by the FIFO is 1 less than the buffer
+    // size", so this holds 63 of the 64 and the 64th press in one block is
+    // dropped. Written down to the item because an audit found the sentence
+    // here claiming all 64, and a capacity that is right to within one is the
+    // kind of figure this project has been wrong about before. Nothing
+    // reaches it: 64 presses inside twenty milliseconds is not a hand.
+    //
+    // One writer, the audio thread, and one reader, the service timer, which
+    // is what AbstractFifo is for.
     static constexpr int       remoteToggleCapacity = MidiRemote::maxMappings;
     std::vector<RemoteToggle>  remoteToggleRing = std::vector<RemoteToggle> (remoteToggleCapacity);
     juce::AbstractFifo         remoteToggleFifo { remoteToggleCapacity };

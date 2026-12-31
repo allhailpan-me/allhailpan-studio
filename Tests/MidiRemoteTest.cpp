@@ -104,7 +104,7 @@
 //
 // Figures this prints, for the record:
 //
-//   the naive map's centre error          -0.00787402 at CC 64
+//   the naive map's centre error          +0.00787402 at CC 64, which is 1/127
 //   distinct bipolar positions            127 of 128 inputs, CC 0 folded
 //   distinct unipolar positions           128
 //   pick-up, first accepted message       exactly the control's own CC, 128 of 128

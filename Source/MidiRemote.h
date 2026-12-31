@@ -81,9 +81,12 @@ namespace MidiRemote
     /** How many mappings a project may hold.
 
         Fixed, because the audio thread reads this table and an allocation on
-        it is a chance of a dropped block. Sixty four is four times the number
-        of inserts, which is more faders, pans, mutes and solos than any
-        controller this studio could be driven from has knobs. */
+        it is a chance of a dropped block. Sixty four is not every control in
+        the studio: seventeen inserts with four controls each, less the
+        master's solo, is 67. It is more knobs than any controller this studio
+        is likely to be driven from has, and a surface with more of them can
+        map 64 of the 67. Said as a number rather than as "four times the
+        inserts", which is what this read until an audit did the arithmetic. */
     inline constexpr int maxMappings = 64;
 
     /** What a mapping points at.

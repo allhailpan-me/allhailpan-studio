@@ -1458,6 +1458,20 @@ private:
             }
 
             mute.setClickingTogglesState (false);
+
+            // It had none at all until an audit noticed that the only
+            // setTooltip for this button in the whole file was the one in
+            // refreshRemoteTooltips, so with nothing mapped the mute's
+            // tooltip was the empty string and with something mapped it was
+            // the MIDI line alone. Said here, where the other three say
+            // theirs, so there is a base for that line to be appended to.
+            mute.setTooltip (index > 0
+                                 ? "Silence this strip. What it sends to goes quiet with it.\n"
+                                   "A strip dimmed with an outline is being held down by "
+                                   "somebody else's solo rather than by this button."
+                                 : "Silence the whole mix. The master is what every strip is "
+                                   "summed into, so this is everything at once.");
+
             mute.onClick = [this]
             {
                 // Through the engine, because what this strip is multiplied by
@@ -1670,7 +1684,7 @@ private:
             Written as "take the tooltip back to the marker, then append"
             rather than as "append", because these four tooltips are not all
             built in the same place. The fader's and the pan's are rebuilt by
-            `refresh` a few lines above this call and the mute's and the
+            `refresh` a few lines above this call, and the mute's and the
             solo's are set once in the constructor, so a plain append would
             stack a line onto the two static ones at every tick of the
             mixer's timer until the tooltip was a wall. The marker is what

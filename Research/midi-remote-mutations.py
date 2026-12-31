@@ -65,9 +65,12 @@ FLAGS = [
 ]
 
 # Pulled out because several mutations share them and they are long.
-BIPOLAR = """        const double v = (double) std::max (1, clampCc (cc));
-
-        return (v - 64.0) / 63.0;"""
+# The return line alone, and not the two statements of the map together.
+# Anchored that way because the pair had an eleven line comment inserted
+# between them when the symmetry fault was fixed, which left three of these
+# mutations matching nothing at all and the harness reporting a score it had
+# not measured. An anchor that spans a comment is an anchor that rots.
+BIPOLAR = """        return (v - 64.0) / 63.0;"""
 
 CROSSED = """        const bool crossed = here >= std::min (from, to) && here <= std::max (from, to);"""
 
@@ -109,7 +112,11 @@ MUTATIONS = [
     ("the bipolar map is written from intuition",
      "cc/127*2-1, which puts the centre at 63.5 so a pan can never be returned to the middle",
      BIPOLAR,
-     "        return (double) clampCc (cc) / 127.0 * 2.0 - 1.0;"),
+     # Written through `v` so the fold's local is still used and the mutant
+     # compiles without a warning about it. For every CC the test's centre and
+     # symmetry checks look at, this is cc/127*2-1 exactly: at CC 64 it reads
+     # +0.00787402, which is the figure the test prints.
+     "        return v / 127.0 * 2.0 - 1.0;"),
 
     ("the fold is dropped",
      "CC 0 reading below hard left, and 128 positions where the symmetry argument buys 127",
@@ -119,9 +126,7 @@ MUTATIONS = [
     ("the bipolar map divides by 64",
      "the obvious denominator: 128 values means 64 either side, and then nothing lands on the centre",
      BIPOLAR,
-     """        const double v = (double) std::max (1, clampCc (cc));
-
-        return (v - 64.0) / 64.0;"""),
+     "        return (v - 64.0) / 64.0;"),
 
     # The map as it was first written, which is the fault this test found
     # before the change merged: algebraically the same number, and one extra
@@ -132,9 +137,7 @@ MUTATIONS = [
     ("the bipolar map is written from the bottom of the travel rather than the centre",
      "algebraically identical, one more rounding, and 24 of 63 mirror pairs disagree",
      BIPOLAR,
-     """        const double v = (double) std::max (1, clampCc (cc));
-
-        return (v - 1.0) / 63.0 - 1.0;"""),
+     "        return (v - 1.0) / 63.0 - 1.0;"),
 
     ("the bipolar inverse divides by 64",
      "the same mistake in the inverse alone, so the pair stop being inverses",
