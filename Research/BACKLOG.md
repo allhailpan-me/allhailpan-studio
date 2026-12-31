@@ -1757,8 +1757,21 @@ release. Whoever cuts v0.18.0: that paragraph needs this change, the mono take
 and #140 at the front of it, and the version tiers under it have to move down a
 step.
 
-No release was cut. It is user visible, but macOS had not finished building when
-this merged, and the rule here is all three.
+**All three platforms are proved on this exact tree.** Branch run
+**52954684681** on `dab268a8`, whose tree is `6621813` and is byte identical to
+the tree squashed into main as `e41bb5a`, checked with `git rev-parse` rather
+than assumed: `tests`, `windows-latest` and `ubuntu-latest` all green with real
+runners, and `macos-latest` green at 11:48Z on runner 1000003068, 28 minutes
+after it started, which is the pattern every entry here records. Written down
+because the engine half of this change cannot be compiled in the sandbox at all:
+`MidiRemote.h` is covered by `./Tests/run.sh` and `AudioEngine.cpp`,
+`MixerComponent.h` and `ProjectIO.cpp` are covered by nothing else.
+
+That green macOS job is also the first one to compile the mono take from 12-30,
+since this tree contains it and that night's own run never reached a runner. So
+the two user visible changes waiting since v0.17.0 are both proved on all three
+platforms by one run, which is what the 12-30 entry said the next cutter would
+need.
 
 ### What is deferred, and the two structural jobs found while looking
 
