@@ -5,6 +5,7 @@
 #include "LatencyCalibration.h"
 #include "Preferences.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <utility>
@@ -744,8 +745,16 @@ private:
         // What the driver reports, not what the buffer size implies. The two
         // differ: a driver adds its own buffering either side of ours, and on
         // some of them by a lot more than the buffer accounts for.
-        const int inSamples  = device->getInputLatencyInSamples();
-        const int outSamples = device->getOutputLatencyInSamples();
+        // Bounded here rather than where they are printed, so that the two
+        // halves shown in brackets add up to the total beside them. An audit
+        // found them diverging: roundTripMs discards a figure below zero,
+        // since a latency is a duration and a negative one is not a report,
+        // so a raw breakdown printed "in -10.0 ms" against a total that had
+        // already dropped it.
+        const int inSamples  = std::clamp (device->getInputLatencyInSamples(),
+                                           0, AudioDefaults::maxLatencySamples);
+        const int outSamples = std::clamp (device->getOutputLatencyInSamples(),
+                                           0, AudioDefaults::maxLatencySamples);
         const double roundTripMs = AudioDefaults::roundTripMs (inSamples, outSamples, rate);
 
         const juce::String driver = devices.getCurrentAudioDeviceType();

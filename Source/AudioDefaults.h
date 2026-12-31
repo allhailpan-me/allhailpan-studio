@@ -252,10 +252,22 @@ namespace AudioDefaults
         it. Measured before this was changed: an input reporting -480 against
         an output reporting 1000 gave 520 samples rather than 1000, and record
         alignment places a take by exactly this figure, so the take would land
-        ten milliseconds late at 48 kHz with nothing to say why.
+        ten milliseconds late at 48 kHz with nothing to say why. Worse at
+        2000 against -3000, where the readout gave 5.33 ms, which `playable`
+        accepts: a driver reporting nonsense read as a perfect device, which
+        is the same shape as the reported-zero fault an audit caught here
+        before it shipped.
 
-        All-negative is unchanged by that and always was: the sum is not above
-        zero either way, so the caller falls through to the buffer.
+        What moved, stated per caller rather than generally, because the two
+        did not start from the same place. `roundTripSamples` clamped before
+        it added, so for it only the mixed sign case moves: all-positive was
+        already bounded and all-negative still falls through to the buffer,
+        the sum not being above zero either way. `roundTripMs` had no bound at
+        all, so for it the all-negative case moves too, from a negative number
+        of milliseconds to zero, and so does every reported figure above the
+        bound. Neither of those changes a `playable` or `tooSlowToPlay`
+        branch, but saying "only the mixed case moves" of this function would
+        be true of one of its callers and not the other.
     */
     inline int reportedLatencySamples (int inputLatencySamples,
                                        int outputLatencySamples) noexcept
