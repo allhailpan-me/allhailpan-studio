@@ -438,6 +438,119 @@ static void roundTrip()
            "output latency is being ignored");
 }
 
+//==============================================================================
+// The bound on what a driver may claim.
+//
+// Every one of these was written because a mutation survived without it. The
+// bound was the one thing in this header that nothing checked beyond its
+// existence: three deliberate breakages of it passed the whole suite, and the
+// function it was supposed to protect was not using it at all.
+//
+// Values are laundered through `volatile` before they are handed over. That is
+// not decoration. A signed overflow written out of literals is folded by the
+// compiler, which saturates and arrives at a sensible answer, so the check
+// passes against code that is undefined at run time. CLAUDE.md records the
+// same trap closing over SpectralEdit.h, where the test passed literals and the
+// deliberate breakage it was written to catch walked straight through it.
+
+/** Stops the compiler evaluating a conversion or an addition on our behalf. */
+static int runtimeInt (int value)
+{
+    volatile int laundered = value;
+    return laundered;
+}
+
+static void nothingADriverClaimsMayOverflow()
+{
+    const int absurd = runtimeInt (2147483647);
+
+    // The milliseconds figure. This is the one that was wrong: it added the
+    // two raw ints, so the bound beside it protected its sibling and not it.
+    // Under the sanitizers the addition aborts the program, so reaching the
+    // comparison at all is half of what is being checked here.
+    const double ms = AudioDefaults::roundTripMs (absurd, absurd, 48000.0);
+
+    check (ms > 0.0, "an absurd report came out of the readout as zero or less");
+    check (ms == AudioDefaults::roundTripMs (AudioDefaults::maxLatencySamples,
+                                             AudioDefaults::maxLatencySamples, 48000.0),
+           "the readout and the bound disagree about what a driver may claim");
+
+    // And in samples, which is the figure a recorded take is placed by.
+    const int samples = AudioDefaults::roundTripSamples (absurd, absurd, runtimeInt (128));
+
+    check (samples > 0 && samples <= 2 * AudioDefaults::maxLatencySamples,
+           "an absurd report was not bounded in samples");
+
+    // The buffer the estimate is built from is a third thing a settings file
+    // can carry, and it is doubled. The reported branch returns before this
+    // one whenever anything at all was reported, so it is only reachable with
+    // both figures at zero, which is why no earlier check came near it.
+    const int fromBuffer = AudioDefaults::roundTripSamples (0, 0, absurd);
+
+    check (fromBuffer > 0 && fromBuffer <= 2 * AudioDefaults::maxLatencySamples,
+           "an absurd buffer size was not bounded before being doubled");
+
+    // The two have to agree, or the search ranks on one figure while the
+    // readout shows another.
+    const double both = AudioDefaults::roundTripOrEstimate (absurd, absurd, 128, 48000.0);
+    check (std::abs (both - ms) < 1.0e-9,
+           "the ranked figure and the readout disagree on an absurd report");
+}
+
+static void theBoundIsTheSizeItClaims()
+{
+    // Asserted in seconds rather than against the constant itself. The check
+    // that was here compared the result against `2 * maxLatencySamples`, so it
+    // scaled with the bound and a mutation shrinking it by a factor of a
+    // thousand passed: 4096 samples is 85 ms at 48 kHz, which clips what a
+    // genuinely slow driver legitimately reports and makes it look fine.
+    const double seconds = AudioDefaults::maxLatencySamples / 48000.0;
+
+    check (seconds > 60.0,
+           "the bound is tight enough to clip what a slow driver legitimately reports");
+    check (seconds < 600.0,
+           "the bound is so wide it no longer bounds anything");
+
+    // Nothing a real device reports may be touched by it. The slowest thing
+    // in the header's own survey is DirectSound at one and a half buffers
+    // each way, and the largest buffer any of these drivers offers is 2048.
+    for (const int reported : { 1024, 2048, 4096, 48000, 480000 })
+        checkEqual (AudioDefaults::reportedLatencySamples (reported, reported),
+                    2 * reported,
+                    "a legitimate figure from a slow driver is being clipped");
+}
+
+static void nonsenseFromOneSideDoesNotEatTheOther()
+{
+    // A latency in samples is a duration, so a negative figure is not a
+    // report. It used to be clamped into a symmetric range and added, so it
+    // subtracted from whatever the other side said honestly.
+    checkEqual (AudioDefaults::roundTripSamples (runtimeInt (-480), 1000, 128),
+                AudioDefaults::roundTripSamples (0, 1000, 128),
+                "a negative input report is being subtracted from an honest output report");
+
+    checkEqual (AudioDefaults::roundTripSamples (1000, runtimeInt (-480), 128),
+                AudioDefaults::roundTripSamples (1000, 0, 128),
+                "a negative output report is being subtracted from an honest input report");
+
+    // The figure a take is placed by, stated as the thing that goes wrong
+    // rather than as an equality: ten milliseconds at 48 kHz is a take
+    // visibly off the grid.
+    checkEqual (AudioDefaults::roundTripSamples (runtimeInt (-480), 1000, 128), 1000,
+                "the round trip understates what the driver actually reported");
+
+    // Both sides nonsense is unchanged and always was: nothing was reported,
+    // so the buffer stands in for it.
+    checkEqual (AudioDefaults::roundTripSamples (runtimeInt (-480), runtimeInt (-480), 128), 256,
+                "a pair of nonsense reports should fall through to the buffer");
+
+    // And the readout agrees with it, which is the property that was missing
+    // when one of the two did the addition itself.
+    check (AudioDefaults::roundTripMs (runtimeInt (-480), 1000, 48000.0)
+             == AudioDefaults::roundTripMs (0, 1000, 48000.0),
+           "the readout is still subtracting a negative report");
+}
+
 static void thresholds()
 {
     // The two judgements have to agree with each other. Anything playable is
@@ -546,6 +659,9 @@ int main()
     roundTrip();
     roundTripInSamples();
     estimatingWhenTheDriverWillNotSay();
+    nothingADriverClaimsMayOverflow();
+    theBoundIsTheSizeItClaims();
+    nonsenseFromOneSideDoesNotEatTheOther();
     thresholds();
     randomised();
 

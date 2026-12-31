@@ -221,6 +221,50 @@ namespace AudioDefaults
         return chosen != 0 ? chosen : largest;
     }
 
+    /** The widest latency figure worth believing from a driver, as a bound
+        rather than as a judgement.
+
+        Nothing legitimate comes near it: a minute and a half of latency at
+        48 kHz. It is here so that a driver reporting something absurd, or a
+        settings file edited by hand, cannot overflow an addition rather than
+        merely give a wrong answer.
+
+        Declared above the two functions that need it rather than between
+        them, which is where it used to sit, because that is how only one of
+        them came to use it.
+    */
+    inline constexpr int maxLatencySamples = 1 << 22;
+
+    /** What a driver's two reported figures add up to, bounded.
+
+        Both functions that turn a driver's report into a round trip go
+        through here, because a bound is worth nothing if only one of them
+        applies it. `roundTripMs` added the two raw ints for as long as it
+        existed, which is the overflow this bound is for rather than a wrong
+        answer: at two reported figures of INT_MAX the addition is undefined
+        behaviour, and the sanitizers report it at the line that does it.
+        One function, so the two cannot drift apart again.
+
+        A figure below zero is discarded rather than subtracted. A latency in
+        samples is a duration, so a negative one is not a report at all, and
+        letting it cancel an honest figure from the other side produces a
+        number that is neither what the driver said nor the floor stood in for
+        it. Measured before this was changed: an input reporting -480 against
+        an output reporting 1000 gave 520 samples rather than 1000, and record
+        alignment places a take by exactly this figure, so the take would land
+        ten milliseconds late at 48 kHz with nothing to say why.
+
+        All-negative is unchanged by that and always was: the sum is not above
+        zero either way, so the caller falls through to the buffer.
+    */
+    inline int reportedLatencySamples (int inputLatencySamples,
+                                       int outputLatencySamples) noexcept
+    {
+        auto believable = [] (int v) { return std::clamp (v, 0, maxLatencySamples); };
+
+        return believable (inputLatencySamples) + believable (outputLatencySamples);
+    }
+
     /** Round trip in milliseconds, from what the driver reports. Zero when it
         reports nothing, which the caller has to handle. */
     inline double roundTripMs (int inputLatencySamples, int outputLatencySamples, double sampleRate)
@@ -228,18 +272,9 @@ namespace AudioDefaults
         if (sampleRate <= 0.0)
             return 0.0;
 
-        return 1000.0 * (inputLatencySamples + outputLatencySamples) / sampleRate;
+        return 1000.0 * reportedLatencySamples (inputLatencySamples, outputLatencySamples)
+                 / sampleRate;
     }
-
-    /** The widest latency figure worth believing from a driver, as a bound
-        rather than as a judgement.
-
-        Nothing legitimate comes near it: a minute and a half of latency at
-        48 kHz. It is here so that a driver reporting something absurd, or a
-        settings file edited by hand, cannot overflow an addition further down
-        rather than merely give a wrong answer.
-    */
-    inline constexpr int maxLatencySamples = 1 << 22;
 
     /** The round trip in samples: what the driver reported, or two buffers
         when it reported nothing.
@@ -256,9 +291,7 @@ namespace AudioDefaults
     inline int roundTripSamples (int inputLatencySamples, int outputLatencySamples,
                                  int bufferSizeSamples) noexcept
     {
-        auto believable = [] (int v) { return std::clamp (v, -maxLatencySamples, maxLatencySamples); };
-
-        const int reported = believable (inputLatencySamples) + believable (outputLatencySamples);
+        const int reported = reportedLatencySamples (inputLatencySamples, outputLatencySamples);
 
         if (reported > 0)
             return reported;
