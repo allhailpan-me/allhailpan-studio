@@ -1,5 +1,61 @@
 # Hardening log
 
+## 2026-12-31: the driver search and the buffer the studio opens with
+
+### Status: in progress
+
+### What is being looked at
+
+`Source/AudioDefaults.h`, 332 lines, and `Tests/AudioDefaultsTest.cpp`, 560 of
+them. It has never been audited here. It appears in this log twice and both
+times only as the home of a constant somebody else was clamping with, never as
+a target.
+
+What it is: the driver preference order, the buffer size chosen on first run,
+and the arithmetic that turns what a driver reports about its own latency into
+a number the search can rank. It decides whether somebody who plugs an
+interface in and presses a key can play through the result, before they have
+opened a settings panel.
+
+Why it is worth a night. It is the file that answers the complaint the whole
+feature exists for, and two of the rules in it are load bearing in a way that
+does not announce itself:
+
+- `playable` has to refuse a reported zero, because a driver that does not
+  answer scores zero and zero is the best possible score. An audit caught that
+  before it shipped and CLAUDE.md records that the whole ASIO fix would have
+  been defeated by it. Nothing has re-checked it since.
+- `maxLatencySamples` exists so that a driver reporting something absurd
+  cannot overflow an addition rather than merely give a wrong answer.
+
+### What is left to do
+
+- Mutation test `Tests/AudioDefaultsTest.cpp` against the header, with the
+  sanitizers, as `Tests/run.sh` has them.
+- Settle the one fault already found, below.
+- Check every measured claim in the header against something that still runs.
+
+### Found already, before any mutation testing
+
+**`roundTripMs` performs the unclamped addition that `maxLatencySamples`
+exists to prevent.** Its sibling `roundTripSamples` clamps each reported figure
+into the believable range before adding them, and the constant's own comment
+says it is there so an absurd figure "cannot overflow an addition further down
+rather than merely give a wrong answer". `roundTripMs` adds the two raw ints.
+
+Measured, with the values laundered through `volatile` and compiled with
+exactly `run.sh`'s flags:
+
+```
+roundTripSamples(INT_MAX, INT_MAX, 128) = 8388608
+AudioDefaults.h:231:46: runtime error: signed integer overflow:
+    2147483647 + 2147483647 cannot be represented in type 'int'
+```
+
+The existing test passes `roundTripMs` nothing larger than 480, and the one
+case it does build out of `maxLatencySamples` is pointed at `roundTripSamples`.
+
+
 What each night audited, how hard it tried to break it, what it found, and
 what it judged to be a genuine no-op rather than a gap. A target recorded as
 clean here does not need re-auditing unless the code has changed since.
