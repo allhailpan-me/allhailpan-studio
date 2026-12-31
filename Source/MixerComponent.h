@@ -7,10 +7,49 @@
 #include <map>
 #include <set>
 
+// What a MIDI remote mapping is called on screen. Here rather than in
+// MidiRemote.h because that header carries no JUCE and no words for a person:
+// it is the arithmetic, and these are the names this interface gives it.
+inline const char* describeRemoteTarget (MidiRemote::Target t)
+{
+    switch (t)
+    {
+        case MidiRemote::Target::pan:   return "pan";
+        case MidiRemote::Target::mute:  return "mute";
+        case MidiRemote::Target::solo:  return "solo";
+        case MidiRemote::Target::fader:
+        default:                        return "fader";
+    }
+}
+
+/** The channel counted from one, which is how every controller's own manual
+    numbers it, while the table stores the nibble the status byte carries. */
+inline juce::String describeRemoteController (int channel, int controller)
+{
+    return "CC " + juce::String (controller) + " on channel " + juce::String (channel + 1);
+}
+
+inline juce::String describeRemoteTakeover (MidiRemote::Takeover t)
+{
+    switch (t)
+    {
+        case MidiRemote::Takeover::jump:
+            return "Move the control to the knob at once";
+
+        case MidiRemote::Takeover::pickUp:
+            return "Wait until the knob reaches the control";
+
+        case MidiRemote::Takeover::crossover:
+        default:
+            return "Wait until the knob passes the control, slowly";
+    }
+}
+
 // The mixer: the master on the left, the 16 inserts in a compact grid that
 // wraps instead of stretching across the screen, and the effect rack for the
 // selected insert on the right.
-class MixerComponent : public juce::Component
+class MixerComponent : public juce::Component,
+                       private juce::Timer
 {
 public:
     std::function<void (int insert, int slot)> onSlotClicked;   // add / open / replace / remove
@@ -35,6 +74,22 @@ public:
     {
         master.reset (new Strip (*this, 0));
         addAndMakeVisible (master.get());
+
+        // The only thing in this studio that polls a control value into the
+        // mixer, and it exists because nothing else does: the window's 60 Hz
+        // timer repaints meters, and `Strip::refresh` runs only from an
+        // explicit edit, so a fader moved by a hardware knob would sit still
+        // on screen with the mix changing underneath it. A counter rather
+        // than a flag is what the engine publishes, so a move that happened
+        // between two of these ticks cannot be missed and two moves cannot be
+        // read as one.
+        //
+        // Fifty hertz, and it does nothing at all unless the count moved,
+        // which it only does while a hand is on a knob. The refresh itself is
+        // the whole mixer rather than one strip, because a solo arriving from
+        // a footswitch changes what every other strip is multiplied by.
+        startTimerHz (50);
+        remoteSeen = engine.remoteMoveCount();
 
         controlRoom.reset (new ControlRoomPanel (*this));
         addAndMakeVisible (controlRoom.get());
@@ -860,6 +915,25 @@ public:
             onEdited();
     }
 
+    /** What the engine has moved from a controller since the last tick.
+
+        `edited()` as well as `refresh()`, because a fader moved by hardware
+        is a change to the mix exactly as a fader moved by hand is, and a
+        project that closed without being told would lose it. */
+    void timerCallback() override
+    {
+        const int moved = engine.remoteMoveCount();
+
+        if (moved == remoteSeen)
+            return;
+
+        remoteSeen = moved;
+        refresh();
+        edited();
+    }
+
+    int remoteSeen = 0;
+
     void updateMeters()
     {
         master->repaintMeter();
@@ -1581,6 +1655,60 @@ private:
         // one chosen. Saying only the live one would look like the choice had
         // been forgotten, and saying only the choice is the thing that makes a
         // meter untrustworthy in the first place.
+        /** Says on each control which controller is driving it, and which
+            control is waiting for one.
+
+            This is the whole of what the interface shows about a mapping, and
+            it is thin on purpose rather than by accident: the studio's own
+            status line is where an armed learn belongs as well, and reaching
+            it is not this change's to make. So the assignment is on the
+            control it belongs to, where somebody looking for it will hover,
+            and the menu that made it says the same thing. Whoever adds the
+            status line: `pendingRemoteLearn` is the figure to read and it is
+            already published.
+
+            Written as "take the tooltip back to the marker, then append"
+            rather than as "append", because these four tooltips are not all
+            built in the same place. The fader's and the pan's are rebuilt by
+            `refresh` a few lines above this call and the mute's and the
+            solo's are set once in the constructor, so a plain append would
+            stack a line onto the two static ones at every tick of the
+            mixer's timer until the tooltip was a wall. The marker is what
+            makes one function right for both kinds without caring which is
+            which. */
+        void refreshRemoteTooltips()
+        {
+            static constexpr const char* marker = "\n\nMIDI: ";
+
+            const int waiting = owner.engine.pendingRemoteLearn();
+
+            const auto describe = [&] (MidiRemote::Target target, const juce::String& tip)
+            {
+                const auto base = tip.upToFirstOccurrenceOf (marker, false, false);
+
+                if (! MidiRemote::isValidTarget (target, index, kNumInserts))
+                    return base;
+
+                if (waiting == index * MidiRemote::numTargets + (int) target)
+                    return base + marker + "waiting for a controller. Move a knob on your "
+                                           "keyboard or surface to bind it, or right click the "
+                                           "strip to stop waiting.";
+
+                int channel = 0, controller = 0;
+
+                if (owner.engine.remoteMappingFor (target, index, channel, controller))
+                    return base + marker + describeRemoteController (channel, controller)
+                                + ". Right click the strip to change it.";
+
+                return base;
+            };
+
+            fader.setTooltip (describe (MidiRemote::Target::fader, fader.getTooltip()));
+            pan.setTooltip (describe (MidiRemote::Target::pan, pan.getTooltip()));
+            mute.setTooltip (describe (MidiRemote::Target::mute, mute.getTooltip()));
+            solo.setTooltip (describe (MidiRemote::Target::solo, solo.getTooltip()));
+        }
+
         void refreshMeterTooltip()
         {
             const auto chosen = owner.engine.getInsertMeterPoint (index);
@@ -1739,6 +1867,7 @@ private:
             // gesture worked there all along, since mouseDown has no index
             // guard, and only the words were missing.
             refreshMeterTooltip();
+            refreshRemoteTooltips();
 
             mute.setButtonText (ctl.mute.load() ? "muted" : "on");
             mute.setToggleState (! ctl.mute.load(), juce::dontSendNotification);
@@ -2542,6 +2671,63 @@ private:
                     m.addItem (101 + v, "VCA " + juce::String (v + 1), true, assigned == v);
             }
 
+            // ---- MIDI remote control ----
+            //
+            // On the strip's own menu rather than in a window of its own,
+            // because a mapping is a property of one control on one strip and
+            // this is where every other property of one control on one strip
+            // already lives. Learning is armed here and taken by the next
+            // controller message to arrive, which is what "move the knob"
+            // means and is how both readable references do it.
+            {
+                m.addSeparator();
+                m.addSectionHeader ("MIDI control");
+
+                const int waiting = owner.engine.pendingRemoteLearn();
+
+                for (int t = 0; t < MidiRemote::numTargets; ++t)
+                {
+                    const auto target = MidiRemote::targetAt (t);
+
+                    if (! MidiRemote::isValidTarget (target, index, kNumInserts))
+                        continue;
+
+                    const bool armed = waiting == index * MidiRemote::numTargets + t;
+                    int channel = 0, controller = 0;
+                    const bool mapped = owner.engine.remoteMappingFor (target, index,
+                                                                       channel, controller);
+
+                    juce::String text = juce::String ("Learn ") + describeRemoteTarget (target);
+
+                    if (armed)
+                        text = "Waiting for a controller for the "
+                                 + juce::String (describeRemoteTarget (target)) + "...";
+                    else if (mapped)
+                        text << ": " << describeRemoteController (channel, controller);
+
+                    m.addItem (200 + t, text, true, armed);
+
+                    if (mapped)
+                        m.addItem (210 + t, juce::String ("Forget the ")
+                                               + describeRemoteTarget (target) + "'s controller");
+                }
+
+                if (waiting >= 0)
+                    m.addItem (220, "Stop waiting for a controller");
+
+                juce::PopupMenu takeover;
+
+                for (int r = 0; r < MidiRemote::numTakeovers; ++r)
+                    takeover.addItem (230 + r, describeRemoteTakeover (MidiRemote::takeoverAt (r)),
+                                      true,
+                                      owner.engine.getRemoteTakeover() == MidiRemote::takeoverAt (r));
+
+                m.addSubMenu ("When a knob and a control disagree, for the whole project", takeover);
+
+                if (owner.engine.numRemoteMappings() > 0)
+                    m.addItem (221, "Forget every controller in this project");
+            }
+
             if (index > 0 && channels > 0)
             {
                 m.addSeparator();
@@ -2926,6 +3112,29 @@ private:
                     for (int k = 0; k < kNumFxSlots; ++k)
                         if (safe->owner.engine.getFx (safe->index, k) != nullptr)
                             safe->owner.removeFx (safe->index, k);
+                }
+                else if (result >= 200 && result < 200 + MidiRemote::numTargets)
+                {
+                    safe->owner.engine.learnRemote (MidiRemote::targetAt (result - 200),
+                                                    safe->index);
+                }
+                else if (result >= 210 && result < 210 + MidiRemote::numTargets)
+                {
+                    safe->owner.engine.forgetRemote (MidiRemote::targetAt (result - 210),
+                                                     safe->index);
+                }
+                else if (result == 220)
+                {
+                    safe->owner.engine.cancelRemoteLearn();
+                }
+                else if (result == 221)
+                {
+                    safe->owner.engine.clearRemoteMappings();
+                }
+                else if (result >= 230 && result < 230 + MidiRemote::numTakeovers)
+                {
+                    safe->owner.engine.setRemoteTakeover (MidiRemote::takeoverAt (result - 230),
+                                                          safe->owner.engine.getRemoteThreshold());
                 }
                 safe->owner.refresh();
                 safe->owner.edited();

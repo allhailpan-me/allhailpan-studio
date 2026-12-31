@@ -338,7 +338,14 @@ namespace
     // other, which is a hole in the middle of a guitar. That is audible and it
     // is not a preference, so the bump is what stops the previous release
     // opening the file and sounding plausible.
-    constexpr int formatVersion = 21;
+    // 22 adds the MIDI remote mappings and the takeover rule. The bump is
+    // not about sound, which is what every bump above it is about: a project
+    // written by this version and opened by the previous one keeps its whole
+    // mix and simply has no mappings, which is what that version means. It is
+    // bumped because a reader that does not know the element is a reader that
+    // silently drops a player's control surface, and the version is what lets
+    // anybody tell that apart from a project that never had one.
+    constexpr int formatVersion = 22;
 
     juce::String num (double v) { return juce::String (v, 9); }
 
@@ -706,6 +713,13 @@ void ProjectIO::resetEngine (AudioEngine& engine)
     for (int v = 0; v < Vca::numVcas; ++v)
         engine.setVcaPosition (v, Vca::unityPosition);
 
+    // The mappings, gone, and the rule back to its default. This is the reset
+    // CLAUDE.md names as the one that survives testing and then leaks between
+    // projects: without it, a new song would open with the last song's knobs
+    // still wired to its strips, and the first thing a hand did would move a
+    // control nobody had asked it to.
+    engine.clearRemoteMappings();
+
     for (int c = 0; c < kNumChannels; ++c)
     {
         engine.setChannelPlugin (c, nullptr);
@@ -1020,6 +1034,48 @@ juce::Result ProjectIO::save (const juce::File& file, Project& project, AudioEng
     // Reaper both keep it, so it is written once here rather than sixteen
     // times below.
     mixerXml->setAttribute ("panLaw", PanLaw::lawToStored (engine.getPanLaw()));
+
+    // ---- MIDI remote control ----
+    //
+    // In the project and not beside the preferences, which is the split
+    // Ardour makes and the only one of the references whose reasoning is
+    // visible: it writes a *learned* binding into the session file and keeps
+    // only its device binding maps installation wide. A mapping here names
+    // insert 7's fader, which means nothing in another song, so it is project
+    // data. The other half of Ardour's split, a map describing what a given
+    // controller's knobs send, is not implemented and is recorded as deferred
+    // in Research/BACKLOG.md rather than half built.
+    //
+    // Deliberately not part of `Project::capture` and `restore`, so Ctrl+Z
+    // does not undo a mapping. Ardour does not make its bindings undoable
+    // either, and a mapping is a statement about the hardware on the desk
+    // rather than an edit to the music. Said out loud because CLAUDE.md's
+    // four things for new state include a decision about the history, and
+    // this is that decision rather than an omission.
+    mixerXml->setAttribute ("remoteTakeover",
+                            MidiRemote::takeoverToStored (engine.getRemoteTakeover()));
+    mixerXml->setAttribute ("remoteThreshold", engine.getRemoteThreshold());
+
+    for (int i = 0, n = engine.numRemoteMappings(); i < n; ++i)
+    {
+        int channel = 0, controller = 0, insert = 0;
+        auto target = MidiRemote::Target::fader;
+
+        if (! engine.remoteMappingAt (i, channel, controller, target, insert))
+            continue;
+
+        auto* remote = mixerXml->createNewChildElement ("REMOTE");
+        remote->setAttribute ("channel", channel);
+        remote->setAttribute ("cc", controller);
+
+        // By name, never by number. An enumerator inserted in the middle would
+        // leave every mapping anybody had saved pointing at the control next
+        // door, and the project would still open and the knob would still
+        // work, which is what makes it the worse failure. The same discipline
+        // Synth/ModMatrix.h states for a modulation routing.
+        remote->setAttribute ("target", MidiRemote::targetToStored (target));
+        remote->setAttribute ("insert", insert);
+    }
 
     // Ardour's mute point for the pre fader tap, and here for the same reason
     // the law is: it is one answer for the whole project rather than one per
@@ -1555,6 +1611,37 @@ juce::Result ProjectIO::load (const juce::File& file, Project& project, AudioEng
         engine.setMonitorRule (MonitorRule::ruleFromStored (
             mixerXml->getIntAttribute ("monitorRule",
                                        MonitorRule::ruleToStored (MonitorRule::defaultRule))));
+
+        // A project written before version 22 has no rule in it, and
+        // takeoverFromStored resolves anything it does not recognise onto the
+        // default, which is the rule that cannot throw a fader. There is
+        // nothing for it to act on in such a project anyway, since it has no
+        // mappings either.
+        engine.setRemoteTakeover (MidiRemote::takeoverFromStored (
+                                      mixerXml->getStringAttribute ("remoteTakeover").toRawUTF8()),
+                                  mixerXml->getIntAttribute ("remoteThreshold",
+                                                             MidiRemote::defaultThreshold));
+
+        for (auto* remote : mixerXml->getChildWithTagNameIterator ("REMOTE"))
+        {
+            auto target = MidiRemote::Target::fader;
+
+            // An id nobody recognises drops the mapping rather than resolving
+            // it to whatever happens to be first. Losing a mapping is a knob
+            // that has stopped working, which is obvious and is one gesture to
+            // put back; resolving it is a knob that silently moves the wrong
+            // control. addRemoteMapping drops it again if the insert or the
+            // controller is out of range, or if it is a solo on the master,
+            // which has none.
+            if (! MidiRemote::targetFromStored (remote->getStringAttribute ("target").toRawUTF8(),
+                                                target))
+                continue;
+
+            engine.addRemoteMapping (remote->getIntAttribute ("channel", -1),
+                                     remote->getIntAttribute ("cc", -1),
+                                     target,
+                                     remote->getIntAttribute ("insert", -1));
+        }
 
         for (auto* e : mixerXml->getChildWithTagNameIterator ("INSERT"))
         {

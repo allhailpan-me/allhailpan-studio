@@ -67,7 +67,7 @@ FLAGS = [
 # Pulled out because several mutations share them and they are long.
 BIPOLAR = """        const double v = (double) std::max (1, clampCc (cc));
 
-        return (v - 1.0) / 63.0 - 1.0;"""
+        return (v - 64.0) / 63.0;"""
 
 CROSSED = """        const bool crossed = here >= std::min (from, to) && here <= std::max (from, to);"""
 
@@ -121,7 +121,20 @@ MUTATIONS = [
      BIPOLAR,
      """        const double v = (double) std::max (1, clampCc (cc));
 
-        return (v - 1.0) / 64.0 - 1.0;"""),
+        return (v - 64.0) / 64.0;"""),
+
+    # The map as it was first written, which is the fault this test found
+    # before the change merged: algebraically the same number, and one extra
+    # rounding, so 24 of the 63 pairs stop mirroring each other by up to half
+    # an ulp of one. Kept as a mutation because it is the form anybody would
+    # write from the sentence "CC 1 is hard left", and because an exact
+    # symmetry assertion is the only thing between the two.
+    ("the bipolar map is written from the bottom of the travel rather than the centre",
+     "algebraically identical, one more rounding, and 24 of 63 mirror pairs disagree",
+     BIPOLAR,
+     """        const double v = (double) std::max (1, clampCc (cc));
+
+        return (v - 1.0) / 63.0 - 1.0;"""),
 
     ("the bipolar inverse divides by 64",
      "the same mistake in the inverse alone, so the pair stop being inverses",

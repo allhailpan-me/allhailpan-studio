@@ -37,6 +37,7 @@
 #include "ClipResampler.h"
 #include "PluginLatencyWatch.h"
 #include "SpectrumAnalyser.h"
+#include "MidiRemote.h"
 
 // ---------------------------------------------------------------------------
 // The audio engine.
@@ -521,6 +522,103 @@ public:
     void setMute (int insert, bool shouldMute);
     void setSolo (int insert, bool shouldSolo);
     void setSoloIsolate (int insert, bool shouldIsolate);
+
+    // ---- MIDI remote control ----
+    //
+    // A hardware knob, fader or footswitch reaching a strip. MidiRemote.h has
+    // the mapping table, the conversions, the three takeover rules and all of
+    // the sourcing; what is here is the part that needs JUCE.
+    //
+    // WHICH THREAD DOES WHAT, because this is the whole of the design:
+    //
+    // The matching happens on the audio thread, where the messages already
+    // are, under a **tried** graph lock. A block that cannot get the lock
+    // leaves its controller messages alone rather than waiting, which is
+    // CLAUDE.md's rule for that lock, and the cost of it is one lost message
+    // in the microseconds while somebody is learning or loading a mapping.
+    // The alternative was a second MidiInputCallback on the MIDI thread, and
+    // it was rejected because a matched message has to be removed from the
+    // block, which can only be done where the block is.
+    //
+    // A fader or a pan is then applied there and then: both are plain atomics
+    // that the automation already writes from this same thread.
+    //
+    // A mute or a solo is not. `setMute` and `applySoloGesture` take the
+    // graph lock properly and recompute the whole solo closure, so the audio
+    // thread hands them over through a lock free queue and `serviceRemote`
+    // applies them on the message thread, through the very same calls the
+    // button on the strip makes. That is deliberate: a solo from a footswitch
+    // then honours the exclusive solo setting and the isolation exemptions
+    // exactly as a clicked one does, rather than growing a second answer to
+    // what solo means.
+    //
+    // A MATCHED MESSAGE IS CONSUMED and does not reach the instrument. Both
+    // readable references keep the two streams apart, Ardour by registering
+    // its own ports and Live by a per port Remote switch, and this studio has
+    // one stream, so the choice is consume or deliver and nothing else. It is
+    // consumed because the mapping is a statement that this controller
+    // belongs to the mixer: a mod wheel wired to a fader should move the
+    // fader, not move the fader and bend the synth. It is consumed even when
+    // the takeover rule refuses to act on it, because a refused message is
+    // still the mixer's.
+
+    /** Arms learning: the next controller message on any channel is bound to
+        this control. Message thread. Returns false if the control does not
+        exist. One arming at a time, so a second call replaces the first. */
+    bool learnRemote (MidiRemote::Target target, int insert);
+
+    /** Disarms it, changing no mapping. Message thread. */
+    void cancelRemoteLearn();
+
+    /** What is armed, packed as `insert * numTargets + target`, or -1.
+
+        Packed into one atomic so the audio thread reads the whole answer at
+        once and cannot catch an arming half made, which is the same reason
+        `vca` and `polarity` are packed. */
+    int pendingRemoteLearn() const noexcept { return remoteLearn.load(); }
+
+    /** Every mapping pointing at one control, forgotten. Message thread. */
+    void forgetRemote (MidiRemote::Target target, int insert);
+
+    /** The controller bound to a control, for the strip to put in its own
+        menu. False when nothing is bound. Message thread. */
+    bool remoteMappingFor (MidiRemote::Target target, int insert,
+                           int& channel, int& controller);
+
+    /** How many mappings there are, which is what says whether this project
+        has any at all. Message thread. */
+    int numRemoteMappings();
+
+    /** Reads one out for saving. False when `index` is past the end. */
+    bool remoteMappingAt (int index, int& channel, int& controller,
+                          MidiRemote::Target& target, int& insert);
+
+    /** Puts one back, loading. Returns false and changes nothing when the
+        mapping does not describe a control that exists, which is what drops
+        a mapping whose target id nobody recognises. Message thread. */
+    bool addRemoteMapping (int channel, int controller, MidiRemote::Target target, int insert);
+
+    /** Every mapping gone, and the rule back to its default. This is the
+        reset CLAUDE.md names as the one that survives testing and then leaks
+        between projects: without it the mappings from the last song would
+        still be live in a new one. Message thread. */
+    void clearRemoteMappings();
+
+    void setRemoteTakeover (MidiRemote::Takeover rule, int threshold);
+    MidiRemote::Takeover getRemoteTakeover();
+    int getRemoteThreshold();
+
+    /** Bumped every time the remote moves anything, and every time an arming
+        is taken.
+
+        The interface has nothing else to go on. Nothing in this studio polls
+        a control value into the mixer: the 60 Hz timer repaints meters and
+        `Strip::refresh` only runs from an explicit edit, so a fader moved by
+        hardware would sit still on screen with the mix changing underneath
+        it. A counter rather than a flag, so the mixer cannot miss a move that
+        happened between two of its own ticks and cannot mistake two moves for
+        one. */
+    int remoteMoveCount() const noexcept { return remoteMoved.load(); }
 
     /** The input stage of one strip: the trim in decibels, and the polarity of
         one channel of it.
@@ -1883,6 +1981,56 @@ private:
     juce::MidiKeyboardState    keyboardState;
     juce::MidiMessageCollector midiCollector;
     juce::MidiBuffer           liveMidi, fxMidi;
+
+    // The block with the mapped controller messages taken out of it, swapped
+    // into liveMidi when there were any. A member rather than a local because
+    // this happens on the audio thread: the two buffers exchange their
+    // storage on the swap, so after the first few blocks both are at the high
+    // water mark and nothing allocates again.
+    juce::MidiBuffer           remoteFiltered;
+
+    // The mapping table. Written by the message thread with the graph lock
+    // held properly, read and its takeover state advanced by the audio thread
+    // with the lock tried. See the note on the remote API above.
+    MidiRemote::Table          remoteMap;
+
+    // What learning is armed at, packed as insert * numTargets + target, or
+    // -1 for nothing. Written by the message thread, taken by the audio
+    // thread when a controller message arrives.
+    std::atomic<int>           remoteLearn { -1 };
+
+    std::atomic<int>           remoteMoved { 0 };
+
+    /** A mute or a solo the audio thread matched and the message thread has
+        to apply. */
+    struct RemoteToggle
+    {
+        int  insert = 0;
+        bool solo   = false;
+    };
+
+    // Sixty four, which is the size of the mapping table: every mapping in
+    // the project could toggle in one block and still fit. One writer, the
+    // audio thread, and one reader, the service timer, which is what
+    // AbstractFifo is for.
+    static constexpr int       remoteToggleCapacity = MidiRemote::maxMappings;
+    std::vector<RemoteToggle>  remoteToggleRing = std::vector<RemoteToggle> (remoteToggleCapacity);
+    juce::AbstractFifo         remoteToggleFifo { remoteToggleCapacity };
+
+    /** Audio thread. Matches the block's controller messages against the
+        table, applies what it can, queues what it cannot, and takes the
+        matched messages out of the block. */
+    void applyMidiRemote();
+
+    /** Message thread. Applies the queued mutes and solos. */
+    void serviceRemote();
+
+    /** What a control reads now, in its own units, which is what a takeover
+        rule has to be told. Read rather than remembered: a copy would go
+        stale the moment somebody moved the fader with the mouse, and a
+        takeover rule working from a stale copy lets the knob through at the
+        wrong moment. */
+    double remoteControlValue (MidiRemote::Target target, int insert) const noexcept;
     PlayHead                   playHead;
 
     juce::SpinLock graphLock;
@@ -2592,6 +2740,37 @@ private:
         static constexpr int intervalMs = 250;
     };
 
+    /** The hop that carries a mute or a solo from the audio thread to the
+        thread allowed to apply it.
+
+        A timer and not an AsyncUpdater, for the first of the two reasons
+        written out above the latency watcher: `triggerAsyncUpdate` posts to
+        the message queue and takes that queue's lock, and the audio thread
+        must not lock. Here that reason is the whole of it, with no second
+        one, because this notification really does come from the audio thread
+        every time.
+
+        Twenty milliseconds, which is a quarter of the latency watcher's
+        interval and for a different reason: this one is under a finger. A
+        mute pressed on a footswitch has to feel like a mute pressed on a
+        button, and a quarter of a second does not. A fader and a pan do not
+        come through here at all, so nothing continuous is waiting on it. */
+    struct RemoteService : private juce::Timer
+    {
+        explicit RemoteService (AudioEngine& e) : engine (e) {}
+
+        ~RemoteService() override { stopTimer(); }
+
+        /** Message thread, once, from the engine. */
+        void begin() { startTimer (intervalMs); }
+
+        void timerCallback() override { engine.serviceRemote(); }
+
+        AudioEngine& engine;
+
+        static constexpr int intervalMs = 20;
+    };
+
     PluginLatency::Watch latencyWatch;
 
     // Sized once in the constructor, because the comparison happens with the
@@ -2602,6 +2781,10 @@ private:
     // this one's destructor stops the timer before anything the timer would
     // have reached has gone.
     LatencyWatcher latencyWatcher { *this };
+
+    // Declared here for the reason the line above gives: its destructor has to
+    // stop its timer before anything the timer reaches has gone.
+    RemoteService remoteService { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioEngine)
 };

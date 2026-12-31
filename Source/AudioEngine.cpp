@@ -25,6 +25,10 @@ AudioEngine::AudioEngine()
     // started from.
     latencyWatcher.begin();
 
+    // Same reason, same place: a timer is started from the message thread and
+    // this is the one line of the construction that is unambiguously on it.
+    remoteService.begin();
+
     // An atomic<float> default constructs to zero and zero here is silence,
     // so this is not tidiness: without it the mixer would be mute until the
     // first graph update, and the first graph update happens when the device
@@ -1446,6 +1450,311 @@ void AudioEngine::setSoloIsolate (int insert, bool shouldIsolate)
     const juce::SpinLock::ScopedLockType lock (graphLock);
     updateSolo();
 }
+
+//==============================================================================
+// ---- MIDI remote control ----------------------------------------------------
+
+double AudioEngine::remoteControlValue (MidiRemote::Target target, int insert) const noexcept
+{
+    if (! juce::isPositiveAndBelow (insert, kNumInserts))
+        return 0.0;
+
+    const auto& ctl = controls[(size_t) insert];
+
+    switch (target)
+    {
+        case MidiRemote::Target::pan:   return (double) ctl.pan.load();
+        case MidiRemote::Target::fader: return (double) ctl.volume.load();
+
+        // A button has nothing to take over, so nothing asks for its value.
+        // Answering with the control's own state would be worse than
+        // answering with nothing, because it would read as though a takeover
+        // rule were being applied to it.
+        case MidiRemote::Target::mute:
+        case MidiRemote::Target::solo:
+        default:                        return 0.0;
+    }
+}
+
+void AudioEngine::applyMidiRemote()
+{
+    // Tried, never taken. The whole of CLAUDE.md's first rule is in this
+    // line: the message thread holds this lock while it edits the table, and
+    // a block that waited for it would be a block that missed its deadline.
+    const juce::SpinLock::ScopedTryLockType lock (graphLock);
+
+    if (! lock.isLocked())
+        return;
+
+    const int learning = remoteLearn.load();
+
+    // Nothing mapped and nothing being learned is the ordinary case for a
+    // project that has never used this, so it costs one comparison.
+    if (remoteMap.count == 0 && learning < 0)
+        return;
+
+    bool tookAny = false;
+    remoteFiltered.clear();
+
+    // Every message is copied across and the block is swapped only if
+    // something was taken, rather than scanned first and rebuilt second.
+    // One pass means one behaviour: a second pass would have to decide again
+    // which messages were the mixer's, and learning changes that answer part
+    // way through, so the two passes could disagree about the message that
+    // armed it.
+    //
+    // What that relies on, stated because it is a reliance and not an
+    // assumption: `addEvent` re-reads the bytes to work out an event's real
+    // length and adds nothing at all if they are not a valid message, so a
+    // malformed event in this block would be dropped rather than passed on.
+    // Everything in `liveMidi` at this point came out of
+    // juce::MidiMessageCollector, which builds it from whole MidiMessages, so
+    // there is nothing malformed in it to lose. The order survives: the
+    // iteration is in order and addEvent keeps the buffer sorted, placing an
+    // event at an existing position after the ones already there.
+
+    // meta.data rather than meta.getMessage(), which is the discipline this
+    // file already states further down and which matters more here than
+    // anywhere: juce::MidiMessage keeps four bytes inline and mallocs for
+    // anything longer, so building one per message would allocate on the
+    // audio thread for every system exclusive message a control surface
+    // sends, and a control surface is exactly what this feature is for.
+    // Nothing below needs more than the three bytes of a Control Change.
+    for (const auto meta : liveMidi)
+    {
+        bool taken = false;
+
+        // A Control Change is status 0xB0 with the channel in the low nibble
+        // and three bytes in all. Read off the bytes rather than through
+        // MidiMessage for the reason above, and masked to seven bits because
+        // that is what a data byte is.
+        //
+        // Controllers 120 to 127 arrive here too: they are Channel Mode
+        // messages, All Notes Off among them, and they are left alone without
+        // a test of their own because no mapping can hold one. MidiRemote's
+        // own `numControllers` is 120 and `learn` refuses anything above it,
+        // so `find` can never match one. The guard is in the one place rather
+        // than in two that could disagree.
+        if (meta.numBytes == 3 && (meta.data[0] & 0xf0) == 0xb0)
+        {
+            // The table stores the nibble the status byte carries, which
+            // counts channels from zero. Only the interface counts from one.
+            const int channel    = meta.data[0] & 0x0f;
+            const int controller = meta.data[1] & 0x7f;
+            const int value      = meta.data[2] & 0x7f;
+
+            if (learning >= 0)
+            {
+                const int insert = learning / MidiRemote::numTargets;
+                const auto target = MidiRemote::targetAt (learning % MidiRemote::numTargets);
+
+                // The learning message seeds the mapping and is not applied:
+                // it says where the hand is, which is what the takeover rule
+                // needs to know and is not something the player asked to have
+                // done. MidiRemote::Table::learn has the argument.
+                if (remoteMap.learn (channel, controller, target, insert, kNumInserts, value))
+                {
+                    // Disarmed here rather than by the interface, so a second
+                    // controller moved straight afterwards does not bind over
+                    // the one just learned.
+                    remoteLearn.store (-1);
+                    remoteMoved.fetch_add (1);
+                    taken = true;
+                }
+
+                // A learn that failed, which can only be a full table, leaves
+                // the message alone: it is not the mixer's, because nothing
+                // was bound to it.
+            }
+            else if (const int index = remoteMap.find (channel, controller); index >= 0)
+            {
+                const auto action = remoteMap.receive (index, value,
+                                                       remoteControlValue (
+                                                           remoteMap.mappings[(size_t) index].target,
+                                                           remoteMap.mappings[(size_t) index].insert));
+
+                if (action.kind == MidiRemote::Action::Kind::setValue
+                      && juce::isPositiveAndBelow (action.insert, kNumInserts))
+                {
+                    auto& ctl = controls[(size_t) action.insert];
+
+                    // Clamped on the way in, the way the automation path at
+                    // the other end of this file clamps: the header promises
+                    // the range and a clamp here costs nothing, and the
+                    // alternative is trusting two files to agree forever.
+                    if (action.target == MidiRemote::Target::pan)
+                        ctl.pan.store ((float) juce::jlimit (-1.0, 1.0, action.value));
+                    else
+                        ctl.volume.store ((float) juce::jlimit (FaderLaw::minPosition,
+                                                                FaderLaw::maxPosition,
+                                                                action.value));
+
+                    remoteMoved.fetch_add (1);
+                }
+                else if (action.kind == MidiRemote::Action::Kind::toggle)
+                {
+                    // Queued rather than applied: setMute and
+                    // applySoloGesture both take this lock properly and
+                    // recompute the solo closure for the whole mixer.
+                    if (remoteToggleFifo.getFreeSpace() > 0)
+                    {
+                        const auto scope = remoteToggleFifo.write (1);
+                        scope.forEach ([&] (int i)
+                        {
+                            remoteToggleRing[(size_t) i] = { action.insert,
+                                                             action.target == MidiRemote::Target::solo };
+                        });
+                    }
+
+                    // A dropped toggle is a full queue, which is sixty four
+                    // presses inside twenty milliseconds. Not counted as a
+                    // move, because nothing moved.
+                }
+
+                // Taken whatever the takeover rule decided. A refused message
+                // is still the mixer's: delivering it to the instrument
+                // because a fader declined to move would make a knob's effect
+                // depend on where the fader happened to be.
+                taken = true;
+            }
+        }
+
+        if (taken)
+            tookAny = true;
+        else
+            remoteFiltered.addEvent (meta.data, meta.numBytes, meta.samplePosition);
+    }
+
+    if (tookAny)
+        liveMidi.swapWith (remoteFiltered);
+}
+
+void AudioEngine::serviceRemote()
+{
+    const int ready = remoteToggleFifo.getNumReady();
+
+    if (ready <= 0)
+        return;
+
+    int applied = 0;
+
+    {
+        const auto scope = remoteToggleFifo.read (ready);
+
+        scope.forEach ([&] (int i)
+        {
+            const auto toggle = remoteToggleRing[(size_t) i];
+
+            if (! juce::isPositiveAndBelow (toggle.insert, kNumInserts))
+                return;
+
+            // Through the same calls the buttons on the strip make, which is
+            // what keeps one answer to what solo means. applySoloGesture with
+            // no modifier is a plain click, so an exclusive solo project stays
+            // exclusive when the solo arrives from a footswitch.
+            if (toggle.solo)
+                applySoloGesture (toggle.insert, false);
+            else
+                setMute (toggle.insert, ! isMuted (toggle.insert));
+
+            ++applied;
+        });
+    }
+
+    if (applied > 0)
+        remoteMoved.fetch_add (applied);
+}
+
+bool AudioEngine::learnRemote (MidiRemote::Target target, int insert)
+{
+    if (! MidiRemote::isValidTarget (target, insert, kNumInserts))
+        return false;
+
+    remoteLearn.store (insert * MidiRemote::numTargets + (int) target);
+    return true;
+}
+
+void AudioEngine::cancelRemoteLearn()
+{
+    remoteLearn.store (-1);
+}
+
+void AudioEngine::forgetRemote (MidiRemote::Target target, int insert)
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    remoteMap.forgetTarget (target, insert);
+}
+
+bool AudioEngine::remoteMappingFor (MidiRemote::Target target, int insert,
+                                    int& channel, int& controller)
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    const int index = remoteMap.findTarget (target, insert);
+
+    if (index < 0)
+        return false;
+
+    channel    = remoteMap.mappings[(size_t) index].channel;
+    controller = remoteMap.mappings[(size_t) index].controller;
+    return true;
+}
+
+int AudioEngine::numRemoteMappings()
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    return remoteMap.count;
+}
+
+bool AudioEngine::remoteMappingAt (int index, int& channel, int& controller,
+                                   MidiRemote::Target& target, int& insert)
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+
+    if (index < 0 || index >= remoteMap.count)
+        return false;
+
+    const auto& m = remoteMap.mappings[(size_t) index];
+    channel    = m.channel;
+    controller = m.controller;
+    target     = m.target;
+    insert     = m.insert;
+    return true;
+}
+
+bool AudioEngine::addRemoteMapping (int channel, int controller,
+                                    MidiRemote::Target target, int insert)
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    return remoteMap.add (channel, controller, target, insert, kNumInserts);
+}
+
+void AudioEngine::clearRemoteMappings()
+{
+    remoteLearn.store (-1);
+
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    remoteMap.clear();
+}
+
+void AudioEngine::setRemoteTakeover (MidiRemote::Takeover rule, int threshold)
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    remoteMap.takeover = rule;
+    remoteMap.threshold = std::clamp (threshold, MidiRemote::minThreshold, MidiRemote::maxThreshold);
+}
+
+MidiRemote::Takeover AudioEngine::getRemoteTakeover()
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    return remoteMap.takeover;
+}
+
+int AudioEngine::getRemoteThreshold()
+{
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+    return remoteMap.threshold;
+}
+
 
 void AudioEngine::setInsertTrimDb (int index, double db) noexcept
 {
@@ -2892,6 +3201,11 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     blockSize  = newBlockSize;
     clickDecay = std::exp (-1.0 / (sampleRate * 0.008));
     liveMidi.ensureSize (8192);
+
+    // The same size as the block it is filtering, because on the swap the two
+    // exchange their storage: sized smaller, the first busy block would
+    // allocate on the audio thread and then hand the small buffer back.
+    remoteFiltered.ensureSize (8192);
     fxMidi.ensureSize (2048);
 
     const int cap = bufferCapacity();
@@ -3222,6 +3536,12 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     // ---- live MIDI (hardware, on-screen piano, typing keyboard) ----
     liveMidi.clear();
     midiCollector.removeNextBlockOfMessages (liveMidi, numSamples);
+
+    // Before the keyboard state and before anything reads the block, because
+    // a mapped controller message belongs to the mixer and is taken out of it
+    // here. See the remote API in AudioEngine.h for why it is consumed.
+    applyMidiRemote();
+
     keyboardState.processNextMidiBuffer (liveMidi, 0, numSamples, true);
 
     // ---- playhead, loop, metronome ----
