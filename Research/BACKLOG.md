@@ -1673,6 +1673,56 @@ verify and the URLs that refused. What it settled, and what it did not:
   Bitwig user guide URLs failed at the site. Neither is cited for any
   behaviour here.
 
+### What the test found, and what the audit found
+
+Both are in the pull request in full. Five faults, and not one of them was in a
+place anybody would have looked.
+
+The `test-author` agent found two in the header before anything merged. The
+bipolar map sacrifices a whole value of travel to be symmetric and **was not
+symmetric**: `(v - 1) / 63 - 1` rounds at a different exponent on each side of
+the centre, so 24 of the 63 mirror pairs disagreed by up to half an ulp of one.
+Nothing could hear it, no pan position differed, and it was still a property the
+comment claimed and the code missed. `(v - 64) / 63` is the same number with one
+fewer rounding in it. And **pick-up handed its first message after a project load
+straight through**, which is the precise throw the whole takeover apparatus
+exists to prevent, under the one rule whose published definition is
+unconditional: seeding an unseeded mapping from the control satisfies a crossing
+test trivially, so a fader at CC 100 with the knob left at CC 10 jumped to 10.
+
+The `auditor` agent found three more, all of them in the engine glue rather than
+the header:
+
+- **One arming bound two controllers.** The learn flag was read once before the
+  loop over the block, so the store that disarms it never reached that local. A
+  block holds up to twenty messages, so an encoder sending a pair of controllers
+  lands both inside one, and `find` keys on the channel and the controller, so
+  the second was appended rather than replacing the first. The agent measured
+  what that costs: under pick-up and jump the spurious second mapping threw the
+  fader across 73 to 85 per cent of its travel.
+- **A lock storm in the repaint path.** `remoteMappingFor` took the graph lock,
+  and the mixer asks it four times a strip inside a refresh its own timer runs at
+  50 Hz: 68 blocking takes per refresh, about 3400 a second, against an audio
+  thread that only tries that lock and outputs a block of silence when the try
+  fails. The agent checked every other getter the same refresh reaches and found
+  all fifteen lock free. The bindings are published as atomics now, the way
+  `updateSolo` publishes its own answers.
+- **A queued mute could outlive the mappings.** A footswitch pressed within
+  twenty milliseconds of opening another project had its mute applied after that
+  project's mutes were set from its file.
+
+Plus the format version note arguing the opposite of what the loader does, four
+comments saying something the code does not, and three stale anchors in the
+mutation harness, which meant **the score first published in the pull request was
+measured without its three most important cases**, the naive map among them. The
+harness said so in its output and nothing in CI runs it. Corrected: 52
+mutations, 50 caught, 2 argued no-ops.
+
+**The lesson worth keeping is where the faults were.** The header has a test
+over it and 50 of 52 mutations caught; the engine glue has no test at all and
+cannot have one here, because JUCE does not compile in this sandbox. Four of the
+five faults were in that uncovered band. The audit was the only reader of it.
+
 ### What was found in the code before anything was written
 
 - **Volume and pan have no engine setter at all** and are stored directly into
@@ -1692,6 +1742,45 @@ verify and the URLs that refused. What it settled, and what it did not:
   something else refreshed it. That is a pre-existing hole, named in the VCA
   comment at `MixerComponent.h:2574-2600`, and automation already falls into
   it.
+
+### Merged, and what the next release cutter has to know
+
+Squashed to `main` as #143 after `tests`, `windows-latest` and `ubuntu-latest`
+all went green, with `macos-latest` still building rather than failed, which is
+the condition this lane merges on. All 75 local test programs pass with the
+sanitizers. The release note is under the existing `## Since v0.17.0` heading,
+above the mono take, because v0.17.0 is still the newest release.
+
+**The summary paragraph at the top of `RELEASE_NOTES.md` has not been touched**,
+as the standing note at the top of this file assigns it to whoever cuts the
+release. Whoever cuts v0.18.0: that paragraph needs this change, the mono take
+and #140 at the front of it, and the version tiers under it have to move down a
+step.
+
+No release was cut. It is user visible, but macOS had not finished building when
+this merged, and the rule here is all three.
+
+### What is deferred, and the two structural jobs found while looking
+
+Named here so no later night rediscovers them from scratch:
+
+- **14 bit Control Change, relative and endless encoder encodings, and
+  installation wide device maps.** The specification for all three is in
+  tonight's pull request. The encoder encodings are the one to be careful with:
+  there are four conventions, Ardour and Mixxx disagree about what value 64
+  means in two's complement, and the Ardour manual states outright that the type
+  cannot be auto detected, so it has to be a per mapping setting.
+- **An automation write mode.** A volume lane under the play head overwrites a
+  remote fader move inside the same block, which is the same hazard the VCA bake
+  in documents for the same atomics. Not a fault in this change and not fixable
+  without deciding what a lane means while a hand is on a control, which is what
+  touch, latch and write are.
+- **An armed learn in the status line.** `pendingRemoteLearn` is published and
+  nothing reads it outside the mixer, because `MainComponent.cpp` is held.
+- **A take streamed to disk while it is recorded** rather than held whole in RAM
+  until the stop, which is the most dangerous structural difference from every
+  reference found tonight. See the candidate table above for the evidence and
+  the file hold that blocks it.
 
 ## 2026-12-30: one microphone, one channel, and the pad byte that was waiting for it
 

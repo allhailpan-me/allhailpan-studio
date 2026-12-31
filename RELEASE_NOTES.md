@@ -31,6 +31,47 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.17.0
 
+**A knob on your keyboard can move a fader, a pan, a mute or a solo.**
+
+Until now nothing you turned or pressed on a MIDI controller reached the mixer
+at all. Hardware MIDI came in and went straight to whatever instrument was
+selected, so a keyboard with knobs or sliders on it had nothing to offer this
+studio beyond notes, and mixing meant the mouse for every move.
+
+Right click a mixer strip, and under **MIDI control** pick the control you want
+to drive. The studio waits, you move the knob you want to drive it with, and
+that is the mapping made. It says on the control itself which controller is on
+it, so hover a fader to see what it is wired to, and the same menu takes it off
+again. Mappings are saved with the song, so they come back when you open it, and
+a new song starts with none.
+
+Mute and solo work from a button or a footswitch rather than a knob, and they
+toggle once per press whichever kind you have. A solo arriving from a switch
+behaves exactly like one you clicked, including Only one strip soloed at a time
+if you have that set and including keeping a reverb audible under the part
+feeding it.
+
+The thing worth knowing before you use it is what happens when the knob and the
+fader disagree, which they do every time you open a song: the knob is wherever
+your hand left it and the fader is wherever you mixed it. By default the studio
+waits until you turn the knob slowly past where the fader is sitting and picks it
+up there, so nothing jumps. The same menu offers two other answers, at the
+bottom: wait until the knob reaches the control exactly, which never moves
+anything until it does, or move the control to the knob at once, which is right
+if your surface has motorised faders and is a throw across the strip if it has
+not. The default is the safe one and you can leave it alone.
+
+Two limits to know about. A control with an automation curve under the play head
+is being driven by that curve, so a knob will not hold it while the transport is
+inside the curve. And this reads ordinary controller messages, which is what a
+knob, a slider, a wheel and most footswitches send; an endless encoder that
+sends steps rather than positions is not read yet, and neither are the
+high resolution pairs some surfaces offer.
+
+A song saved after this will not open in v0.17.0 or earlier, which is deliberate:
+an older build would open it, know nothing about the mappings, and save it back
+without them, so your wiring would be gone with nothing to say it had been there.
+
 **One microphone now records one channel, instead of the same performance
 written down twice.**
 
