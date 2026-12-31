@@ -341,6 +341,19 @@ shipped two of them in its own write-up.
 
 ### What the audit settled that this entry had left open
 
+- **Where an absurd figure could come from.** The comment on
+  `maxLatencySamples` said it guarded "a driver reporting something absurd, or
+  a settings file edited by hand". The second half could not be supported for
+  the arguments this header actually takes: both latency figures arrive from
+  `getInputLatencyInSamples` and `getOutputLatencyInSamples` on an open device,
+  and the buffer from `getCurrentBufferSizeSamples` on the same device, so
+  nothing here is reachable from a stored setting. `Prefs::recordTrimMs` is a
+  stored setting and `Figures::midiInputLatency` is a slot awaiting a MIDI
+  loopback probe, but both of those reach the bound through `RecordAlign` and
+  not through these functions. The comment now says what it guards here, which
+  is a driver that misreports, and says where the other claim belongs. Carried
+  over unexamined when the constant was moved, which is how a justification
+  outlives the thing that justified it.
 - **Whether a driver can report a negative figure at all.** The entry above said
   it was not settled and that the fix did not depend on it. It is settled now.
   All nine backends JUCE 9.0.3 ships were read: WASAPI, CoreAudio, JACK, ALSA,

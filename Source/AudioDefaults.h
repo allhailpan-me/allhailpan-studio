@@ -225,9 +225,19 @@ namespace AudioDefaults
         rather than as a judgement.
 
         Nothing legitimate comes near it: a minute and a half of latency at
-        48 kHz. It is here so that a driver reporting something absurd, or a
-        settings file edited by hand, cannot overflow an addition rather than
-        merely give a wrong answer.
+        48 kHz. It is here so that an absurd figure cannot overflow an
+        addition rather than merely give a wrong answer.
+
+        Whose absurd figure, stated precisely, because the comment here used
+        to say "or a settings file edited by hand" and an audit could not
+        support it. Every figure that reaches the two functions below arrives
+        from getInputLatencyInSamples and getOutputLatencyInSamples on an open
+        device, and the buffer from getCurrentBufferSizeSamples on the same
+        device. So what this bound guards, here, is a driver that misreports.
+        It is reused in `RecordAlign` as a general bound on the other
+        latency-shaped integers that reach it, and the claim about a hand
+        edited file should be made there, against a value that actually comes
+        off stored settings, or not at all.
 
         Declared above the two functions that need it rather than between
         them, which is where it used to sit, because that is how only one of
