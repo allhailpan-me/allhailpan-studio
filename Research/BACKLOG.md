@@ -1,5 +1,119 @@
 # Research backlog
 
+## Standing note: v0.18.0 is out and whole, on the first macOS runner it asked for
+
+Published from run **52963626028** on `0cc4644`, dispatched at 12:21:02Z with
+`inputs[release_tag]=v0.18.0`. **Completed/success on all four jobs**, each on a
+real runner: `tests` at 12:37:35Z, `windows-latest` at 12:43:34Z,
+`ubuntu-latest` at 12:45:28Z and `macos-latest` at 13:00:14Z. No job needed
+re-running, which is the first release since v0.16.0 that can be said of.
+
+**Why this was a cut.** `git rev-list --count v0.17.0..HEAD` gave **9**, of
+which **two are things the owner would notice**: `e41bb5a` (#143), a hardware
+knob, fader or footswitch reaching the mixer, and `6a88100` (#141), a mono input
+recording one channel instead of the same performance written down twice. The
+rest is release notes, backlog entries and hardening. Two user visible changes is
+the v0.17.0 precedent exactly, and one of them is a fault in builds people are
+running: every take this studio has ever made is twice the size it needs to be.
+Minor bump, because the remote is a feature.
+
+**The platform evidence is main's own, not a cousin of it.** Branch run
+**52954684681** on `dab268a8` was green on all four with macOS on a real runner
+at 11:48:12Z, and that commit's tree is `6621813`, byte identical to the tree
+squashed as `e41bb5a`, checked with `git rev-parse`. Better than that, main's
+own push run **52956978927** on `e41bb5a` finished completed/success on all four
+jobs while this release was being prepared, macOS included, on runner
+`GitHub Actions 1000003071` at 12:08:42Z. So the shipping code compiled
+everywhere on main itself. The nine commits since `v0.17.0` that are not those
+two touch only `RELEASE_NOTES.md`, `Research/`, `CLAUDE.md` and `Tests/`, so
+nothing after `e41bb5a` changes what those runs are evidence about. The local
+suite passed as well: **75 of 75** test programs with the sanitizers.
+
+**A correction to the entry below, and it is the shape of fault this file keeps
+recording.** `a4ccd4b` says plainly that "macOS has never compiled this code" for
+the mono take and tells the next cutter to treat it as unproven. That was true
+when it was written at 10:59Z on 12-30 and **false an hour later**: main's own
+push run **52733190649** on `6a88100` was still `pending` with no jobs allocated
+at the time, and it went on to get runner `GitHub Actions 1000003029` and finish
+`macos-latest` green at 11:27:52Z on 12-30, with the Configure, Build and Package
+steps all succeeding. The entry was never corrected, so tonight it read as a
+standing obligation to re-run a job that had already passed. **A note about a
+queued job has a shelf life of minutes and the record does not say so**, which is
+the same failure as a comment claiming the opposite of what the code does. Check
+the run again before acting on a claim that a platform never built something.
+
+**#140 is deliberately absent from the summary paragraph**, against the request
+in the entry closing out #143 below. Nothing in `Source` references
+`SpectralEdit.h`: `grep -rn 'SpectralEdit\|regionGainAt\|applySpectralRegion'
+Source/` returns the header itself and nothing else. The fix is real and the
+hardening log is right about it, but no user of a shipped build can reach the
+code, so a line in the summary would promise somebody a change they cannot meet.
+Hardening, not a release note.
+
+**And the tier labels in the summary paragraph do not shift.** The brief said to
+move them down a step, which is the natural reading and is not what `3fddab0`
+did. Each `Below that, from v0.X.0` names the release its own content came from,
+so `from v0.16.0` stays `from v0.16.0` forever. What a cut does is prepend the
+new work and give the paragraph that was leading a label of its own: tonight
+`Below that, from v0.17.0, your mix no longer goes quiet in patches` is new and
+every label under it is untouched. Checked against `3fddab0`'s diff rather than
+inferred: the v0.15.0 label appears on one side of that diff only, because it
+was added by the same move.
+
+**What verification actually found, each check run rather than taken on trust.**
+
+- **Three archives, fetched through `releases/latest` rather than counted on the
+  page.** 302 to `v0.18.0` and 200 at the end of it for all three: Windows
+  6 479 843 bytes, macOS 11 169 518, Linux 8 427 192, each matching what the API
+  reports for the asset. Each was unzipped into its own empty directory and
+  carries the binary it should, confirmed with `file` rather than by name:
+  `ALLHAILPAN Studio.exe` is a PE32+ GUI x86-64 of 13 278 720 bytes, `ALLHAILPAN
+  Studio.app/Contents/MacOS/ALLHAILPAN Studio` is a Mach-O universal binary with
+  x86_64 and arm64 in it of 24 893 328, and `ALLHAILPAN Studio` is an ELF 64-bit
+  PIE x86-64 of 18 676 048. An empty or stray archive would have passed a count
+  and a size.
+- **ASIO read out of the Windows job's own log**, not off a green tick: `-- ASIO
+  support enabled from D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK`
+  at 12:39:42Z, with the SHA-256 check above it and no mismatch thrown. **And
+  read out of the shipped executable as well**, which no previous release has
+  done: `strings` on the downloaded `.exe` finds
+  `.?AVASIOAudioIODeviceType@juce@@`, `.?AVASIOAudioIODevice@juce@@` and the
+  Preferences line "This build includes ASIO, so an interface's own driver can be
+  used." The configure line says CMake enabled it; the RTTI says it survived
+  into the artifact somebody downloads.
+- **The body is 28 225 characters and was compared against the file character for
+  character.** `awk '/^## Since / { if (++seen > 1) exit }'` over
+  `RELEASE_NOTES.md` plus the footer line reproduces the published body exactly,
+  with no CRLF and nothing outside ASCII in it, so `wc -c` and a character count
+  agree. The workflow's own check printed the same 28 225 in the Windows job. It
+  ends on the link to the history rather than mid sentence, and it is 23 per cent
+  of the cap.
+- **The macOS job re-attaching did not disturb it.** That job runs the body step
+  and the attach step too, so the published body was pulled again after 13:00 and
+  diffed against the copy taken at 12:46: identical.
+- Not a draft, not a pre-release, tag `v0.18.0` on `0cc4644` as a commit ref,
+  named `ALLHAILPAN Studio v0.18.0`.
+
+**The queue was cleared by hand before dispatching, on the v0.16.0 reasoning,
+and it is worth keeping the habit.** Run 52959159045, main's push build of
+`c4fef79`, was `in_progress` on its `tests` job when the notes were ready. It is
+a plain build of a tree whose code is identical to `e41bb5a`, which had just gone
+green on all four, so it was cancelled: a dispatch in the same concurrency group
+on `refs/heads/main` waits for the whole of it, macOS job included, and
+`cancel-in-progress` is false for everything but a pull request. The release run
+went to `in_progress` within a second of the dispatch instead of spending twenty
+minutes `pending`. The notes commit itself carries `[skip ci]` for the same
+reason, which is what `3fddab0` did. Freeing that runner may also be part of why
+macOS got one first time tonight, though one release is not evidence of that.
+
+**What is still not covered, stated here because the notes say it too.** The
+engine half of the remote has no test and cannot have one in this sandbox, which
+is where four of that change's five faults were found by the auditor rather than
+by anything automatic. Neither change has been through a long session on real
+hardware, which is the standing limitation the notes carry. And nothing here
+exercises an actual control surface: the takeover arithmetic is tested, the path
+from a socket to a fader is not.
+
 ## Standing note: v0.17.0 is out and whole, after the macOS runner had to be asked for three times
 
 Published from run **52518443726** on `3fddab0`, dispatched at 12:15:22Z with
