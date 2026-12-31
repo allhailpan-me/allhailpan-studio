@@ -438,6 +438,144 @@ static void roundTrip()
            "output latency is being ignored");
 }
 
+//==============================================================================
+// The bound on what a driver may claim.
+//
+// Every one of these was written because a mutation survived without it. The
+// bound was the one thing in this header that nothing checked beyond its
+// existence: three deliberate breakages of it passed the whole suite, and the
+// function it was supposed to protect was not using it at all.
+//
+// Some values are laundered through `volatile`, and an audit of this very
+// change established that it is NOT what makes the overflow checks work, so
+// the claim that was here has been replaced with the measurement. A signed
+// integer overflow is instrumented by -fsanitize=undefined whether or not its
+// operands are constant: `add (2147483647, 2147483647)` out of pure literals
+// aborts at -O0, -O1 and -O2 alike, and the four overflow mutations in
+// Research/audio-defaults-mutations.py are caught with the laundering removed
+// entirely. The check at the top of roundTripInSamples, which passes three
+// bare literals, is the counter-example sitting in this same file.
+//
+// The trap CLAUDE.md records over SpectralEdit.h is a different one: a
+// double to int conversion, where GCC folds and SATURATES and the test then
+// asserts the right value against code that is wrong at run time. That is a
+// hazard for a check on a value, not for a check that the program does not
+// abort. The laundering is kept here as cheap insurance for the value
+// equalities below, and is deliberately not advertised as load bearing.
+
+/** Stops the compiler evaluating a conversion or an addition on our behalf. */
+static int runtimeInt (int value)
+{
+    volatile int laundered = value;
+    return laundered;
+}
+
+static void nothingADriverClaimsMayOverflow()
+{
+    const int absurd = runtimeInt (2147483647);
+
+    // The milliseconds figure. This is the one that was wrong: it added the
+    // two raw ints, so the bound beside it protected its sibling and not it.
+    // Under the sanitizers the addition aborts the program, so reaching the
+    // comparison at all is half of what is being checked here.
+    const double ms = AudioDefaults::roundTripMs (absurd, absurd, 48000.0);
+
+    check (ms > 0.0, "an absurd report came out of the readout as zero or less");
+    check (ms == AudioDefaults::roundTripMs (AudioDefaults::maxLatencySamples,
+                                             AudioDefaults::maxLatencySamples, 48000.0),
+           "the readout and the bound disagree about what a driver may claim");
+
+    // And in samples, which is the figure a recorded take is placed by.
+    const int samples = AudioDefaults::roundTripSamples (absurd, absurd, runtimeInt (128));
+
+    // Against seconds, not against `2 * maxLatencySamples`. An assertion
+    // written in terms of the constant it is checking moves with it, which is
+    // this round's own headline finding and is still true three lines from
+    // where it was found.
+    check (samples > 0 && samples / 48000.0 < 400.0,
+           "an absurd report was not bounded in samples");
+
+    // The buffer the estimate is built from is a third figure that is doubled
+    // on the way out. It reaches here only from getCurrentBufferSizeSamples
+    // on an open device, not from a settings file, so this is a bound against
+    // a driver that misreports rather than against a hand edit. The reported
+    // branch returns before this one whenever anything at all was reported, so
+    // it is only reachable with both figures at zero, which is why no earlier
+    // check came near it: the one that looked like it covered the bound put
+    // an extreme value in all three arguments, and that is the one argument
+    // list that cannot get past the early return.
+    const int fromBuffer = AudioDefaults::roundTripSamples (0, 0, absurd);
+
+    check (fromBuffer > 0 && fromBuffer / 48000.0 < 400.0,
+           "an absurd buffer size was not bounded before being doubled");
+
+    // The two have to agree, or the search ranks on one figure while the
+    // readout shows another.
+    const double both = AudioDefaults::roundTripOrEstimate (absurd, absurd, 128, 48000.0);
+    check (std::abs (both - ms) < 1.0e-9,
+           "the ranked figure and the readout disagree on an absurd report");
+}
+
+static void theBoundIsTheSizeItClaims()
+{
+    // Asserted in seconds rather than against the constant itself, and this
+    // function is the ONLY thing in the file that pins the bound's size. The
+    // older check in roundTripInSamples compares against
+    // `2 * maxLatencySamples` and is still there, deliberately: it is a check
+    // that a clamp happens at all, which is a different question and is worth
+    // keeping. What it cannot do is notice the bound changing size, because
+    // every number in it moves together. A mutation shrinking the bound by a
+    // factor of a thousand passed the whole suite on that account: 4096
+    // samples is 85 ms at 48 kHz, which clips what a genuinely slow driver
+    // legitimately reports and makes a bad round trip look fine.
+    const double seconds = AudioDefaults::maxLatencySamples / 48000.0;
+
+    check (seconds > 60.0,
+           "the bound is tight enough to clip what a slow driver legitimately reports");
+    check (seconds < 600.0,
+           "the bound is so wide it no longer bounds anything");
+
+    // Nothing a real device reports may be touched by it. The survey of what
+    // each backend returns is in RecordAlign.h rather than here, and the
+    // slowest in it is DirectSound at one and a half buffers each way, on a
+    // largest offered buffer of 2048.
+    for (const int reported : { 1024, 2048, 4096, 48000, 480000 })
+        checkEqual (AudioDefaults::reportedLatencySamples (reported, reported),
+                    2 * reported,
+                    "a legitimate figure from a slow driver is being clipped");
+}
+
+static void nonsenseFromOneSideDoesNotEatTheOther()
+{
+    // A latency in samples is a duration, so a negative figure is not a
+    // report. It used to be clamped into a symmetric range and added, so it
+    // subtracted from whatever the other side said honestly.
+    checkEqual (AudioDefaults::roundTripSamples (runtimeInt (-480), 1000, 128),
+                AudioDefaults::roundTripSamples (0, 1000, 128),
+                "a negative input report is being subtracted from an honest output report");
+
+    checkEqual (AudioDefaults::roundTripSamples (1000, runtimeInt (-480), 128),
+                AudioDefaults::roundTripSamples (1000, 0, 128),
+                "a negative output report is being subtracted from an honest input report");
+
+    // The figure a take is placed by, stated as the thing that goes wrong
+    // rather than as an equality: ten milliseconds at 48 kHz is a take
+    // visibly off the grid.
+    checkEqual (AudioDefaults::roundTripSamples (runtimeInt (-480), 1000, 128), 1000,
+                "the round trip understates what the driver actually reported");
+
+    // Both sides nonsense is unchanged and always was: nothing was reported,
+    // so the buffer stands in for it.
+    checkEqual (AudioDefaults::roundTripSamples (runtimeInt (-480), runtimeInt (-480), 128), 256,
+                "a pair of nonsense reports should fall through to the buffer");
+
+    // And the readout agrees with it, which is the property that was missing
+    // when one of the two did the addition itself.
+    check (AudioDefaults::roundTripMs (runtimeInt (-480), 1000, 48000.0)
+             == AudioDefaults::roundTripMs (0, 1000, 48000.0),
+           "the readout is still subtracting a negative report");
+}
+
 static void thresholds()
 {
     // The two judgements have to agree with each other. Anything playable is
@@ -546,6 +684,9 @@ int main()
     roundTrip();
     roundTripInSamples();
     estimatingWhenTheDriverWillNotSay();
+    nothingADriverClaimsMayOverflow();
+    theBoundIsTheSizeItClaims();
+    nonsenseFromOneSideDoesNotEatTheOther();
     thresholds();
     randomised();
 

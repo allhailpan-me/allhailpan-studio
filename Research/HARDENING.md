@@ -1,11 +1,399 @@
 # Hardening log
 
-What each night audited, how hard it tried to break it, what it found, and
-what it judged to be a genuine no-op rather than a gap. A target recorded as
-clean here does not need re-auditing unless the code has changed since.
-Newest first.
+## 2026-12-31: the driver search and the buffer the studio opens with
 
----
+### Status: done, 38 mutations, 36 caught, 2 documented no-ops, one fault found and fixed, and four more found by auditing the fix
+
+### What was looked at
+
+`Source/AudioDefaults.h`, 332 lines, and `Tests/AudioDefaultsTest.cpp`, 560 of
+them. It had never been audited here. It appears in this log twice and both
+times only as the home of a constant somebody else was clamping with, never as
+a target.
+
+What it is: the driver preference order, the buffer size chosen on first run,
+and the arithmetic that turns what a driver reports about its own latency into
+a number the search can rank. It decides whether somebody who plugs an
+interface in and presses a key can play through the result, before they have
+opened a settings panel.
+
+Why it was worth a night. It is the file that answers the complaint the whole
+feature exists for, and two of the rules in it are load bearing in a way that
+does not announce itself:
+
+- `playable` has to refuse a reported zero, because a driver that does not
+  answer scores zero and zero is the best possible score. An audit caught that
+  before it shipped and CLAUDE.md records that the whole ASIO fix would have
+  been defeated by it. Nothing had re-checked it since.
+- `maxLatencySamples` exists so that a driver reporting something absurd
+  cannot overflow an addition rather than merely give a wrong answer.
+
+The second of those is where the night went.
+
+### The fault: a bound applied by one of the two siblings and not the other
+
+`maxLatencySamples` sat **between** the two functions that turn a driver's
+report into a round trip, and that is how only the one below it came to use it.
+
+`roundTripSamples` clamped each reported figure into the believable range
+before adding them. `roundTripMs` added the two raw ints. It is the one
+`AudioSettingsPanel` calls, on whatever `getInputLatencyInSamples` and
+`getOutputLatencyInSamples` hand back, which is the driver's word for it and
+nothing else.
+
+Measured with the values laundered through `volatile` and compiled with exactly
+`Tests/run.sh`'s flags:
+
+```
+roundTripSamples(INT_MAX, INT_MAX, 128) = 8388608
+AudioDefaults.h:231:46: runtime error: signed integer overflow:
+    2147483647 + 2147483647 cannot be represented in type 'int'
+```
+
+So the guard was present, correct, documented, and protecting the wrong half.
+The existing test passed `roundTripMs` nothing larger than 480, and the one
+case it did build out of `maxLatencySamples` was pointed at the sibling.
+
+**Nobody will have heard this.** No driver JUCE 9.0.3 ships reports anything
+near INT_MAX, and the file's own survey of what the backends return puts the
+slowest of them at one and a half buffers each way. It is a guard that was not
+guarding, found by reading the constant's comment and then checking which
+functions actually honoured it, which is the shape this log keeps recording: a
+claim in a comment that one of the code paths it describes does not meet.
+
+### The second thing, which is reachable with smaller numbers
+
+The clamp was symmetric, `[-maxLatencySamples, maxLatencySamples]`, so a
+negative figure survived it and was then added. A negative latency in samples
+is not a small latency, it is not a report at all: a latency is a duration.
+Letting one through meant nonsense from one side subtracted from whatever the
+other side reported honestly.
+
+Measured against the shipped header before the change:
+
+```
+roundTripSamples(-480, 1000, 128) = 520        (the honest side alone is 1000)
+roundTripMs(-480, 1000, 48000)    = 10.833 ms  (the honest side alone is 20.833)
+```
+
+That figure is not only a ranking. `RecordAlign::claimedRoundTripSamples` places
+a recorded take by it, so a round trip understated by 480 samples is a take
+written down 480 samples late against the arrangement: ten milliseconds at
+48 kHz, audible against anything already on the grid, with nothing on screen to
+say why.
+
+The existing test had the right instinct and stopped one case short. It
+asserts that `roundTripSamples (-480, 0, 128)` and `(-480, -480, 0)` do not
+come out negative, so somebody had thought about negative reports. Neither case
+mixes signs, and mixing signs is the only way the cancellation shows: with both
+figures negative the sum is not above zero either way and the caller falls
+through to the buffer, which is the same answer before and after.
+
+Whether a driver ever reports a negative figure is not settled here and the fix
+does not depend on it. What is settled is that two of the three possible
+answers were being produced by code that had been written for one of them.
+
+### The fix
+
+`maxLatencySamples` moves above both functions, and the addition happens once,
+in a new `reportedLatencySamples`, which both call. The bound cannot be applied
+by one and not the other again without deleting the call.
+
+The clamp in it is `[0, maxLatencySamples]`: a figure below zero is discarded
+rather than subtracted.
+
+**What moves, stated per caller, because the first version of this entry said
+it generally and was wrong.** For `roundTripSamples`, which clamped before it
+added, only the mixed sign case moves: all-positive was already bounded, and
+all-negative still falls through to the buffer because the sum is not above
+zero either way. For `roundTripMs`, which had no bound at all, the all-negative
+case moves too, from a negative number of milliseconds to zero, and so does
+every reported figure above the bound. Measured both ways round from `main` and
+the branch:
+
+| in, out | `roundTripSamples` before, after | `roundTripMs` before, after |
+|---|---|---|
+| 240, 264 | 504, 504 | 10.5000, 10.5000 |
+| 0, 0 | 256, 256 | 0.0000, 0.0000 |
+| -480, -480 | 256, 256 | **-20.0000, 0.0000** |
+| -480, 1000 | 520, 1000 | 10.8333, 20.8333 |
+| 2000, -3000 | 256, 2000 | -20.8333, 41.6667 |
+| 5000000, 5000000 | 8388608, 8388608 | **208333.3333, 174762.6667** |
+
+None of the moved cases crosses a `playable` or `tooSlowToPlay` boundary, so
+nothing behaves differently on account of them. The point of writing them down
+is that "only the mixed case moves" is true of one caller of a shared function
+and false of the other, which is the comment drift this file keeps recording.
+
+**And the mixed case is worse than first described.** At an input of 2000
+against an output of -3000 the old readout gave **5.33 ms, which `playable`
+accepts**: a driver reporting nonsense read as a perfect device. That is the
+same failure shape as the reported-zero fault an audit caught here before it
+shipped, and it is a better argument for the change than the one this entry
+originally gave.
+
+### What the new checks are, and why each one exists
+
+All three were written because a mutation survived without them.
+
+**The `volatile` laundering in them is insurance and is not what makes them
+work, which is the opposite of what this entry first claimed.** A signed
+integer overflow is instrumented by `-fsanitize=undefined` whether or not its
+operands are constant. Measured: `add (2147483647, 2147483647)` from pure
+literals aborts at -O0, -O1 and -O2 alike, and all four overflow mutations are
+caught with the laundering stripped out entirely, at both -O1 and -O2. The
+check at the top of `roundTripInSamples` passes three bare literals and catches
+mutation 20 without any laundering at all, which is the counter-example sitting
+in the same file.
+
+The `SpectralEdit.h` trap CLAUDE.md records is a different one: a double to int
+conversion, which GCC folds and **saturates**, so the test asserts the right
+value against code that is wrong at run time. That is a hazard for a check on a
+value, not for a check that a program does not abort. The laundering is kept as
+cheap insurance for the value equalities and is no longer advertised as load
+bearing. Recorded because this is exactly the shape the file warns about: a
+justification that is present, plausible, and carried over from a different
+kind of undefined behaviour without being measured here.
+
+- **`nothingADriverClaimsMayOverflow`.** The readout, the samples figure, the
+  buffer the estimate is doubled from, and the agreement between the ranked
+  figure and the readout, all at INT_MAX. Under the sanitizers the addition
+  aborts, so reaching the comparison at all is half of what this checks.
+- **`theBoundIsTheSizeItClaims`.** Asserted in seconds rather than against the
+  constant. See the gap below, which is the reason.
+- **`nonsenseFromOneSideDoesNotEatTheOther`.** Mixed signs both ways round, the
+  take placement figure stated as the number rather than as an equality, and
+  the all-negative case pinned as unchanged.
+
+### Mutation testing
+
+Thirty eight mutations, compiled with the sanitizers exactly as `Tests/run.sh`
+has them. The first run, against the header as it stood, caught 30 of 33. The
+three survivors were all in the same place, which is what turned a reading into
+a finding: **the bound was the one thing in this header that nothing checked
+beyond its existence.**
+
+| # | mutation | first run | now |
+|---|---|---|---|
+| 0 | plain Windows Audio back on the preferred list | caught | caught |
+| 1 | ASIO not preferred first | caught | caught |
+| 2 | exclusive mode listed among the sharing drivers | caught | caught |
+| 3 | the taking drivers tried first | caught | caught |
+| 4 | a taking driver not flagged as one | caught | caught |
+| 5 | every driver flagged as taking | caught | caught |
+| 6 | the taking drivers dropped from the order | caught | caught |
+| 7 | `takesTheDevice` always false | caught | caught |
+| 8 | the target has to be beaten rather than met | caught | caught |
+| 9 | the largest size meeting the target wins | caught | caught |
+| 10 | the first size meeting the target wins | caught | caught |
+| 11 | the running maximum is a running last | caught | caught |
+| 12 | the floor of sixty four dropped | caught | caught |
+| 13 | the floor halved to thirty two | caught | caught |
+| 14 | the target truncated rather than rounded | caught | caught |
+| 15 | no fallback for a driver below the target | caught | caught |
+| 16 | a sample rate of zero let through | caught | caught |
+| 17 | the target is five milliseconds | caught | caught |
+| 18 | a reported zero is believed | caught | caught |
+| 19 | the estimate is one buffer rather than two | caught | caught |
+| 20 | the believable bound dropped | caught | caught |
+| 21 | a negative report cancels an honest one | **survived**, the fault | caught |
+| 22 | the readout adds the raw figures | not tried | caught |
+| 23 | only the input figure is bounded | not tried | caught |
+| 24 | the buffer fallback not clamped | **survived**, gap | caught |
+| 25 | the bound doubled, `1 << 23` | not tried | **survives, no-op** |
+| 26 | the bound quadrupled, `1 << 24` | not tried | caught |
+| 27 | the bound caps the sum, not each side | not tried | **survives, no-op** |
+| 28 | the bound a thousand times smaller | **survived**, gap | caught |
+| 29 | milliseconds and samples stop agreeing | caught | caught |
+| 30 | the round trip is in seconds | caught | caught |
+| 31 | output latency ignored | caught | caught |
+| 32 | the readout divides by an unknown rate | caught | caught |
+| 33 | `playable` believes an unmeasured zero | caught | caught |
+| 34 | `playable` reaches past the warning | caught | caught |
+| 35 | `playable` stops one millisecond early | caught | caught |
+| 36 | the warning never fires | caught | caught |
+| 37 | the warning fires on everything | caught | caught |
+
+**38 mutations, 36 caught, 2 survivors, both genuine no-ops with the reason
+recorded in the harness.** The numbering is the final one; the first run had 33
+and the three the audit suggested were added afterwards.
+
+Mutations 22 and 23 are the fault itself, added so it is pinned rather than
+merely fixed: 22 restores the raw addition in `roundTripMs`, and 23 is the
+half-applied guard, one side through the bound and one side raw, which is the
+shape the original had.
+
+**The two survivors are no-ops and are kept as no-ops rather than chased.**
+Widening the bound to `1 << 23`, and capping the total instead of each side,
+both leave every figure a real driver can produce untouched and every
+downstream sum in `RecordAlign.h` well inside an int, so no input separates
+them from the shipped code. A test that failed on either would be asserting
+which constant somebody wrote rather than what the code answers. Both were
+identified by the audit as mutations that ought to survive, and were run rather
+than assumed. The direction that does matter is downward, where legitimate
+figures start being clipped, and that is caught at `1 << 12`; upward is caught
+at `1 << 24`. So the window is pinned at both ends and the two survivors sit
+inside it.
+
+Kept as `Research/audio-defaults-mutations.py`, which reports a stale anchor as
+a failure rather than as a survivor, so a later edit to the header cannot turn
+this score into a number measured against text that is no longer there.
+
+### The two gaps, and why both are worth recording as shapes
+
+**Mutation 24, the buffer fallback's clamp.** Correct in the code, and no test
+reached it. The check that looked like it covered the bound passed INT_MAX in
+all three arguments, so the reported branch returned first and the doubling was
+never evaluated at all. The fallback is only reachable with **both** reported
+figures at zero, which is the one combination that check did not use. A guard
+behind an early return needs the input that gets past the early return, and an
+argument list where every value is extreme is the least likely to supply it.
+
+**Mutation 25, the size of the bound.** This is the better one. The existing
+check was
+
+```
+check (huge > 0 && huge <= 2 * AudioDefaults::maxLatencySamples, ...)
+```
+
+which is written **against the constant it is checking**, so it scales with any
+mutation of it and can only ever fail if the clamp is missing entirely.
+Shrinking the bound by a factor of a thousand, to 4096 samples, passed: that is
+85 ms at 48 kHz, well inside what a genuinely slow driver legitimately reports,
+so a bad round trip would have been clipped into looking like a fine one and
+every assertion in the file would have agreed. The bound's size is now asserted
+in seconds, and separately every figure a real driver might report is required
+to pass through untouched.
+
+**A threshold checked against itself is not checked.** That is the same shape as
+the tear rates in `Tuner.h`, which were measured at capacities chosen either
+side of the requirement rather than across it, and it survived two audits there
+for the same reason it survived here: every number in the assertion moves
+together, so nothing can disagree.
+
+### What was checked and found sound
+
+Said so the next night does not redo it.
+
+- **The driver order.** Eight mutations over the two lists, their combination,
+  and the classification: all caught, including plain Windows Audio going back
+  on the preferred list and exclusive mode being tried before something that
+  shares. The test asserts the property rather than the literal list, so adding
+  a driver does not mean editing it but putting the wrong one in does.
+- **The buffer size arithmetic.** Ten mutations, all caught, including the
+  documented regression of asking for five milliseconds instead of two and a
+  half. The randomised comparison against an independently shaped reference is
+  doing real work: it was the only thing that caught truncation in place of
+  rounding.
+- **`playable` and `tooSlowToPlay`.** Five mutations, all caught. The refusal
+  of a reported zero, which is the audited fault CLAUDE.md records, is covered
+  twice over: directly, and through the estimate that exists to feed it.
+- **`chooseBufferSize` cannot return a zero or negative size**, as its comment
+  claims. Checked by the randomised sweep and by the mutation that turns the
+  running maximum into a running last, which returns -256 and is caught.
+
+### What the audit of the fix found, which was four more things
+
+The fix was reviewed by an auditor that had not written it, which is what
+CLAUDE.md requires for anything touching timing. Four of its six findings were
+real and all four are addressed above or below. Two were in sentences written
+in this very entry, which is worth recording as plainly as the original fault:
+a round whose finding was "a claim that is present, plausible and wrong"
+shipped two of them in its own write-up.
+
+- **The header claimed generally what was true of one caller.** Corrected above,
+  with the measurement.
+- **The justification for the `volatile` was false here.** Corrected above, with
+  the measurement.
+- **Two assertions in the new test were written against the constant they
+  check**, which is this round's own headline finding reintroduced three lines
+  from where it was found. They are asserted in seconds now.
+  `theBoundIsTheSizeItClaims` is the only thing in the file that pins the
+  bound's size, and it now fails both downward at `1 << 12` and upward at
+  `1 << 24`, so the window is closed at both ends. The older check of the same
+  self-referential shape in `roundTripInSamples` is deliberately kept, with a
+  note saying what it can and cannot see: it is a check that a clamp happens at
+  all, which is a different question.
+- **The fix left two readouts reading the same pair of integers differently from
+  the figure printed beside them.** This is the one that was a new fault rather
+  than a bad sentence, and it is the cost of changing a shared quantity without
+  walking every reader of it:
+  - `AudioEngine::monitoringLatencyIsEstimated` did a second raw addition of the
+    same two device figures. `deviceSearchReport` prints it next to
+    `monitoringRoundTripMs`, and before the change both read the raw sum so
+    they agreed about whether the driver had spoken. After it, at an input of
+    -2000 against an output of 1000 at a buffer of 256, the report reads
+    "Monitoring is 20.8 ms round trip on ASIO. That is estimated from the
+    buffer size, because this driver does not report its own latency." The
+    20.8 ms is the driver's own output figure, which is the one thing it is
+    not. That line was also itself an unbounded `int + int` on the same pair.
+    It goes through `reportedLatencySamples` now.
+  - `AudioSettingsPanel` built the breakdown in brackets from the raw figures,
+    so the parts stopped adding up to the total: "20.8 ms round trip for
+    monitoring (in -10.0 ms, out 20.8 ms, buffer 256 at 48.0 kHz)". Bounded at
+    the point they are read now, so the two halves sum to the figure beside
+    them.
+  - `MainComponent.cpp:2366` adds the same pair raw for the status bar, so the
+    status bar and Audio settings can now show 10.8 ms and 20.8 ms for the same
+    device at the same moment. **Left alone, because pull request #77 holds that
+    file.** It is one line and the fix is the same call. Whoever is next in
+    `MainComponent.cpp` should make it.
+
+### What the audit settled that this entry had left open
+
+- **Where an absurd figure could come from.** The comment on
+  `maxLatencySamples` said it guarded "a driver reporting something absurd, or
+  a settings file edited by hand". The second half could not be supported for
+  the arguments this header actually takes: both latency figures arrive from
+  `getInputLatencyInSamples` and `getOutputLatencyInSamples` on an open device,
+  and the buffer from `getCurrentBufferSizeSamples` on the same device, so
+  nothing here is reachable from a stored setting. `Prefs::recordTrimMs` is a
+  stored setting and `Figures::midiInputLatency` is a slot awaiting a MIDI
+  loopback probe, but both of those reach the bound through `RecordAlign` and
+  not through these functions. The comment now says what it guards here, which
+  is a driver that misreports, and says where the other claim belongs. Carried
+  over unexamined when the constant was moved, which is how a justification
+  outlives the thing that justified it.
+- **Whether a driver can report a negative figure at all.** The entry above said
+  it was not settled and that the fix did not depend on it. It is settled now.
+  All nine backends JUCE 9.0.3 ships were read: WASAPI, CoreAudio, JACK, ALSA,
+  DirectSound and the Android paths all build their figures as sums of
+  non-negative quantities, and `juce_ASIO_windows.cpp` returns
+  `inputLatency` and `outputLatency` straight out of the third party driver's
+  `getLatencies`. So ASIO is the only backend that can produce one, which is
+  the same population the reported-zero fix was written for.
+- **A trim already measured and stored becomes wrong by the same amount, once,
+  on an affected device.** `RecordAlign.h` names this as the reason the quantity
+  is not to be changed casually, and the first version of this entry did not
+  mention it. `LatencyProbe::trimMsFor` is `measured - claimedRoundTripSamples`,
+  so at an input of -480 against an output of 1000 at a buffer of 256 with a
+  true round trip of 1000: before, the claim was 520, the probe measured 1000,
+  and a stored trim of +10.0 ms gave an offset of 1000, which is right. After,
+  the claim is 1000 and the same stored trim gives 1480, so the take is pulled
+  ten milliseconds **early** until the user measures again. The fix is still
+  the right answer, and the direction is now written down rather than
+  discovered. It affects only a studio that has run the loopback calibration on
+  a driver reporting a negative figure on one side.
+
+### Left for another night, with the reasoning rather than the intention
+
+- **The search itself is in `AudioEngine.cpp` and nothing here compiles it.**
+  The loop that walks `searchOrder`, opens each type, ranks it and breaks on the
+  first playable one is the policy; this header is only its arithmetic. Reading
+  it found nothing wrong, and its two load bearing decisions already carry
+  comments recording the audits that produced them, including reading
+  `bestTakesIt` back off the device manager rather than carrying it along. Not
+  pursued further because a test for it would have to stub a device manager,
+  which is a larger job than one night and is a different kind of test from
+  everything else in `Tests/`.
+- **`chooseBufferSize` at an absurd sample rate.** `(int) std::lround (rate *
+  targetSeconds)` is undefined for a rate above about 8.6e11, and `lround` is a
+  library call so neither `float-cast-overflow` nor `-fsanitize=undefined` sees
+  it. Not pursued because every call site reads the rate off an open device and
+  `tightenBufferSize` already refuses a rate at or below zero, so unlike the
+  latency figures there is no path from a settings file into it. Recorded
+  rather than fixed, so that whoever gives this file a second caller knows the
+  conversion is not laundered.
 
 ## 2026-12-30: the hold pedal, which decides whether a note ever stops
 

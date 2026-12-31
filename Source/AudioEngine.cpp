@@ -146,8 +146,16 @@ bool AudioEngine::monitoringLatencyIsEstimated() const
 {
     auto* device = deviceManager.getCurrentAudioDevice();
 
+    // Through the same bound as the figure this sits beside, and not a second
+    // raw addition of the same two integers. An audit found the two reading
+    // the pair differently: on a driver reporting a negative figure on one
+    // side, monitoringRoundTripMs returns what the other side honestly said
+    // while this returned true, so the report printed a real reported latency
+    // and then called it estimated from the buffer size. Reading the pair in
+    // one place is also what keeps the addition bounded.
     return device != nullptr
-        && device->getInputLatencyInSamples() + device->getOutputLatencyInSamples() <= 0;
+        && AudioDefaults::reportedLatencySamples (device->getInputLatencyInSamples(),
+                                                  device->getOutputLatencyInSamples()) <= 0;
 }
 
 namespace
