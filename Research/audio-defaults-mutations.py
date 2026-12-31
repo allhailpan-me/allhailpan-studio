@@ -236,6 +236,22 @@ MUTATIONS = [
      "        return 2 * std::clamp (bufferSizeSamples, 0, maxLatencySamples);",
      "        return 2 * bufferSizeSamples;"),
 
+    ("the bound is doubled",
+     "a bound that still bounds, on a comment that still says a minute and a half: added by an audit of this file as a suspected no-op",
+     "    inline constexpr int maxLatencySamples = 1 << 22;",
+     "    inline constexpr int maxLatencySamples = 1 << 23;"),
+
+    ("the bound is quadrupled",
+     "the same thing one step further, to check that the seconds the bound is asserted in are actually load bearing",
+     "    inline constexpr int maxLatencySamples = 1 << 22;",
+     "    inline constexpr int maxLatencySamples = 1 << 24;"),
+
+    ("the bound caps the sum rather than each side",
+     "half the ceiling, which no real driver reaches: added by an audit of this file as a suspected no-op",
+     "        return believable (inputLatencySamples) + believable (outputLatencySamples);",
+     """        return std::min (believable (inputLatencySamples) + believable (outputLatencySamples),
+                         maxLatencySamples);"""),
+
     ("the bound is a thousand times smaller",
      "a legitimate figure from a slow driver clipped, so a genuinely bad round trip reads as a fine one",
      "    inline constexpr int maxLatencySamples = 1 << 22;",
@@ -301,6 +317,23 @@ MUTATIONS = [
 ]
 
 EXPECTED_SURVIVORS = {
+    "the bound is doubled":
+        "a genuine no-op, and worth keeping as one rather than tightening the test until it "
+        "fails. 1 << 23 is 175 seconds at 48 kHz against the 87 the shipped bound gives, so "
+        "both are far outside anything a device reports, neither lets a sum near INT_MAX, and "
+        "every figure a real driver can produce passes through both untouched. The only thing "
+        "that moves is the accuracy of the word 'minute and a half' in the comment, and a test "
+        "that failed on this would be asserting which constant was written rather than what the "
+        "code answers. The direction that matters is downward, where legitimate figures start "
+        "being clipped, and `theBoundIsTheSizeItClaims` fails on that at 1 << 12 and on the way "
+        "up at 1 << 24, so the window is pinned at both ends and this sits inside it.",
+
+    "the bound caps the sum rather than each side":
+        "a genuine no-op. Capping the total at `maxLatencySamples` instead of each side halves "
+        "the ceiling from 8388608 to 4194304, and nothing can tell: both are 87 seconds or more "
+        "at 48 kHz, no real driver comes within three orders of magnitude of either, and both "
+        "keep every downstream sum in RecordAlign.h well inside an int. Identified by an audit "
+        "of this change as a mutation that ought to survive, and checked rather than assumed.",
 }
 
 
