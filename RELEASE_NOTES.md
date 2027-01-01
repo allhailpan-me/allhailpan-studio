@@ -29,6 +29,56 @@ Not code-signed, so every operating system will complain. Nothing is wrong with 
 
 Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
+## Since v0.18.0
+
+**A tone you dial in can leave the song it was made in.**
+
+Until now a plugin's settings lived inside one project file and nowhere else.
+You could spend half an hour getting an amp sim right for a guitar, and the
+only way to use it on the next song was to open the old project and copy the
+whole thing. Every other studio has let you save a plugin's settings to a file
+for twenty years, and this one had no way to do it at all.
+
+Right click an effect slot in the mixer and there are two new items: Save
+preset and Load preset. The file is a real `.vstpreset`, which is Steinberg's
+own format and is the one Cubase, Ardour and Studio One read, and it goes in
+the folder those studios look in, under the plugin maker's name and then the
+plugin's. So a vocal chain saved here turns up in Cubase, and a preset you
+downloaded or saved somewhere else turns up here.
+
+Three things about it are worth knowing, and none of them announces itself.
+
+**A preset can only go back into the plugin it came from.** The settings inside
+one of these files are a block of bytes that only the plugin that wrote them
+can make sense of, so there is nothing in there to say what they mean: the only
+thing standing between you and one plugin being handed another plugin's
+settings is the plugin's identity, which is written into the file's first few
+bytes. That is checked before any of it reaches the plugin, and a preset saved
+from something else is refused with a message saying so rather than tried. The
+same check is why a damaged or half downloaded file is turned away with a
+reason instead of being fed to a plugin that might not survive it.
+
+**Loading a preset puts an automation curve back in charge.** If a parameter has
+a curve drawn on it in the arrangement, the curve wins: the preset's value for
+that one control is overwritten the moment the play head reaches the curve,
+which is what every other studio does and is almost certainly what you want,
+since the curve is a decision you made about that song. Everything the curve is
+not driving takes the preset's value and keeps it.
+
+**Presets are offered for VST3 plug-ins only, and not while a mixdown is
+exporting.** PAN One keeps its own presets in its own panel, and on macOS an
+Audio Unit and on Linux an LV2 have no preset command here yet. The export one
+matters more than it sounds: a bounce is rendered while the mixer stays live,
+so changing a plugin halfway through one would put the old settings in the
+first half of the file and the new ones in the second, with nothing to tell you
+which was which. The commands are greyed out with that reason on them until the
+export finishes.
+
+One limit, for completeness: a plug-in's own factory presets, the list built
+into it by its maker, are still reached through the plug-in's own window rather
+than from the studio. That is a different thing from a preset file and it is
+the next piece of this.
+
 ## Since v0.17.0
 
 **A knob on your keyboard can move a fader, a pan, a mute or a solo.**
