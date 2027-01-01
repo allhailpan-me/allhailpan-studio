@@ -3166,6 +3166,24 @@ juce::AudioPluginInstance* AudioEngine::getFx (int insertIndex, int slotIndex) c
     return insertSlots[(size_t) insertIndex].fx[(size_t) slotIndex].plugin.get();
 }
 
+void AudioEngine::forgetAutomationFor (int insertIndex, int slotIndex) noexcept
+{
+    if (! juce::isPositiveAndBelow (insertIndex, kNumInserts)
+        || ! juce::isPositiveAndBelow (slotIndex, kNumFxSlots))
+        return;
+
+    const juce::SpinLock::ScopedLockType lock (graphLock);
+
+    // The same sentinel setFx seeds it with. Anything outside the nought to one
+    // a normalised parameter lives in would do, and using the one the rest of
+    // the engine already means by "nothing has been written yet" keeps there
+    // from being two answers to that question.
+    auto& last = insertSlots[(size_t) insertIndex].fx[(size_t) slotIndex].lastAuto;
+
+    for (auto& v : last)
+        v = -1.0f;
+}
+
 // ---------------------------------------------------------------------------
 // Arrangement, preview, recording queues
 
