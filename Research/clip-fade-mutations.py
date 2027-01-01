@@ -377,7 +377,52 @@ MUTATIONS = [
 # A breakage that survives on purpose, with the reason. Anything here that
 # starts being caught means the reason has gone stale and this file is out of
 # date, which the run reports in the other direction too.
-EXPECTED_SURVIVORS = {}
+#
+# Every one of these was checked rather than assumed. Three of the five are
+# bit identical to the shipped code, and the reason each is identical is an
+# asserted property of something else, which is the only kind of no-op worth
+# trusting: a no-op that depends on an unasserted coincidence is a gap waiting
+# to open.
+#
+# One breakage that used to be here is not: collapsing the degenerate window
+# onto `endBeat` rather than `startBeat` is a no-op through `gainAt`, since
+# every bound takes one value either way, but `testNonPositiveTempo` now pins
+# which value, so it is caught. That is the right way round. The choice is
+# arbitrary as far as the gain goes and the header says so, and a choice nobody
+# pins is a choice that drifts.
+EXPECTED_SURVIVORS = {
+    "the dead startBeat clamp is removed":
+        "it is dead, as the header proves: for any non-negative length on a "
+        "non-degenerate span, w.inEnd is at least startBeat, and the line below "
+        "raises outStart to at least w.inEnd, so the startBeat term can never "
+        "be the one that binds. Kept for symmetry with the line above it",
+
+    "a reversed span is not degenerate":
+        "at endBeat == startBeat the normal path arrives at the same window by "
+        "itself: r.in and r.out are non-negative, so the min picks endBeat and "
+        "the max picks startBeat, and the two are equal. Identical output, and "
+        "resolve has already returned zeros for the matching clipSeconds",
+
+    "the split keeps the other proportion":
+        "both forms land within a couple of units in the last place of the clip "
+        "length, measured over 1.7 million splits: the shipped remainder form "
+        "overshoots by up to 7.1e-15 as well, because in + (clip - in) is not "
+        "clip in floating point either. windowFor's max then absorbs whichever "
+        "it is, which is what the header says it is there for",
+
+    "the fade in branch takes its own end inclusively":
+        "bit identical. At beat == inEnd the mutant returns risingGain (inShape, "
+        "1.0), which testShapes pins as exactly 1.0, and the shipped code falls "
+        "into the fade out branch, which returns either risingGain (outShape, "
+        "1.0) or the guarded 1.0. The no-op rests on g(1) == 1 exactly, which "
+        "is asserted",
+
+    "the fade out branch starts one instant late":
+        "bit identical, and for the same asserted reason in the other "
+        "direction. At beat == outStart the shipped code returns risingGain "
+        "(outShape, 1.0) == 1.0 and the mutant falls through to the unity "
+        "return",
+}
 
 
 def run_one(index):

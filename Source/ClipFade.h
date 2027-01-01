@@ -438,13 +438,15 @@ inline Window windowFor (double startBeat, double endBeat,
         // rather than something to be inferred, and an invariant with an
         // exception is not an invariant.
         //
-        // That it is the start rather than the end is arbitrary, and saying so
-        // is the honest version: collapsing onto `endBeat` satisfies the same
-        // inequality and reads as the same unity, and a mutation that does so
-        // passes the whole test. The start is used because `inStart` and
-        // `outEnd` are elsewhere the clip's own two edges, so a reader
-        // comparing a window against a span sees the first of them rather than
-        // a value from the wrong end.
+        // That it is the start rather than the end is arbitrary as far as the
+        // gain goes, and saying so is the honest version: collapsing onto
+        // `endBeat` satisfies the same inequality and reads as the same unity.
+        // The start is used because `inStart` and `outEnd` are elsewhere the
+        // clip's own two edges, so a reader comparing a window against a span
+        // sees the first of them rather than a value from the wrong end. It is
+        // pinned in `ClipFadeTest` rather than left free, because a choice
+        // nothing asserts is a choice that drifts, and the next reader has no
+        // way to tell drift from intent.
         //
         // The `beatsPerSecond` half of the guard above is defensive:
         // `AudioEngine::setBpm` clamps the tempo to [20, 400], so nothing in
