@@ -1660,6 +1660,321 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2027-01-01: a plugin preset that leaves the project, and the rescan JUCE does not do
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Outcome |
+|---|---|
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the ninth night.** `Source/Fx` is being built by hand and #55 and #66 hold two of its headers. Nothing has merged there in three days, which is one of the two conditions, but the open pull requests do not show the directory clear, which is the other. |
+| More than two sends per insert | **Rejected on the file hold for the tenth night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Undo for a fader, a pan, a mute or a send | **Rejected on the file hold, and it is still the clearest workflow gap in the mixer.** Needs a new field in `ProjectState`, `Project.h:2079`, held by #77 and #79. |
+| Loudness normalised export to a target LUFS with a true peak ceiling | **Rejected on the file hold, again, and the reason was checked rather than carried over.** `ExportJob.h` is free and so is `renderOffline`, and the mix report already offers the four streaming targets in a combo box, so the studio knows what -14 LUFS is and cannot aim at it. But `ExportJob`'s constructor takes its depth and dither as arguments and is called in exactly one place, `MainComponent.cpp:3205`, held by #77. Routing an export setting through `AudioEngine` to dodge that hold was considered and refused: normalisation is a post process on a finished render, not part of the graph, and putting it in the engine to reach a free file is the wrong structure bought with a night's convenience. |
+| A take streamed to disk while it is recorded | **Rejected on the file hold, unchanged, and still the most dangerous structural difference from every reference.** Read `Recorder.h` in full tonight to check whether the streaming half is reachable after all: it is not. The writer thread's `drain()` appends into `takeL`/`takeR` and `end()` hands back `juce::AudioBuffer`s, so a file written as the capture runs would have to be read back to build the takes, and the destination path and `writeWavFile` are both in `MainComponent.cpp:1063`. |
+| Per sample automation inside the block, which `GainRamp.h:100` names as its own next step | **Rejected on merit, and the reasoning is worth keeping because the first read of it was wrong.** Every file it needs is free: `GainRamp.h`, `AutomationCurve.h`, `AudioEngine.{h,cpp}`. The suspicion that made it attractive was that a bounce might staircase differently from playback, which would be the worst fault CLAUDE.md names. It does not: `renderOffline` uses `n = std::min (blockSize, capacity)`, the device's own buffer size, so the staircase in a bounce is the staircase that was heard. What is left is a real but small quality gain on a fast automated fade, and the header has already costed it. A refinement, not a capability, so it loses to something missing. |
+| A stereo correlation meter | **Already built.** `AudioEngine.h:185` publishes `correlation` and `MixReportPanel.h:191` draws it as MONO COMPATIBILITY. Recorded so no later night proposes it again. |
+| A count-in, a metronome, retrospective record, a MIDI footswitch for punching in | **Count-in and metronome already exist** (`AudioEngine.h:110-121`). The other two are rejected on the file hold as before. |
+
+### What is being built
+
+**Saving a hosted plugin's settings to a file, and loading one back.** The studio
+has no way to do either. `grep -ri 'vstpreset\|preset' Source/PluginWindow.h
+Source/PluginManager.* Source/PluginPicker.h Source/MixerComponent.h` finds one
+hit and it is a comment about Ardour's monitor section. So an amp sim dialled in
+for a guitar, or a chain set up for a vocal, exists inside one `.ahp` file and
+nowhere else: carrying it to the next song means copying the whole project.
+Every reference has had this for twenty years. It is the clearest case in the
+candidate list of "a workflow step that takes more actions here than it does
+elsewhere", because here the number of actions is infinite.
+
+Written as a real `.vstpreset`, to the folders Steinberg specify, so a preset
+saved here opens in Cubase, Ardour and Studio One and the other way round.
+
+### Where the behaviour came from
+
+Researched before anything was written, from the reference implementation and
+the manuals rather than from memory. Sources and the exact constants are in the
+pull request; the four things that decided the design are here.
+
+**The format is fully determined and the header is 48 bytes.** From the
+normative diagram in the SDK's own `public.sdk/source/vst/vstpresetfile.h`
+lines 30-57, with the constants in `vstpresetfile.cpp` lines 26-40: `'V','S','T','3'`,
+an `int32` format version of 1, 32 ASCII characters of the processor's FUID,
+and an `int64` offset to a chunk list, which puts the offset field at byte 40
+and is why `kListOffsetPos = kHeaderSize - sizeof (TSize)`. The list is
+`'L','i','s','t'`, an `int32` count, then 20 bytes an entry: a four byte id and
+two `int64`s. Little endian on every platform this studio ships; the reference
+swaps only `#if BYTEORDER == kBigEndian`. Chunk ids are `Comp` (the processor
+state), `Cont` (the controller state), `Prog` and `Info`.
+
+**The class ID is there to stop a preset reaching the wrong plugin, and three
+independent implementations refuse on a mismatch.** That is the sentence this
+feature is built on and it is quoted rather than assumed. The reference
+`PresetFile::loadPreset` compares the file's class ID against the component's
+before anything else and returns false unless the caller passed an explicit list
+of superseded IDs. Ardour does the same in `VST3PI::load_state` and logs "class
+ID mismatch". JUCE passes `nullptr` for that escape hatch, so it refuses
+unconditionally. The reason is structural: the chunk payloads are opaque bytes
+from `IComponent::getState` and nothing inside them is self describing, so the
+class ID is the only thing between a user and handing one plugin's serialised
+state to another plugin's `setState`. This is the same discipline
+`Synth/ModMatrix.h` already states for a modulation routing: losing one is a
+patch that is less than it was, redirecting one is a patch that is wrong, and
+the second is much worse because nothing about it looks broken.
+
+**The class ID is 32 ASCII characters and not raw bytes, and that is deliberate.**
+`FUID::toString` is conditional on `COM_COMPATIBLE`, which is 1 on Windows and 0
+elsewhere, because the raw 16 TUID bytes are laid out differently on Windows.
+The string is the portable form and the bytes are not. So this compares the 32
+characters, case insensitively, which is exactly equivalent to the reference's
+binary FUID comparison and no stricter: case carries no information in hex, and
+a case sensitive compare would refuse a file whose identity is right.
+
+**And the thing that will actually bite, which is not in the layout at all.**
+Steinberg state plainly that "After loading a preset, the host is responsible to
+rescan the parameters values (from the controller part)". **JUCE 9.0.3 does not
+do it.** Read in the real header rather than recalled:
+`VST3PluginInstance::setPreset` at `juce_VST3PluginFormatImpl.h:2916` returns
+`Vst::PresetFile::loadPreset (...)` directly, with no `resetParameters()` call,
+while `setStateInformation` reaches the same rescan through
+`setComponentStateAndResetParameters`. And `VST3Parameter::getValue()` returns
+`pluginInstance.cachedParamValues.get (vstParamIndex)`, a host side cache. So a
+preset loaded through JUCE's own extension API leaves every parameter the studio
+can read sitting at its pre preset value while the plugin sounds like the
+preset.
+
+That is this project's recurring fault arriving through a library rather than
+through its own code: present, plausible, and wrong. The damage here is not
+cosmetic. `AudioEngine`'s automation keeps `lastAuto` per parameter and skips a
+write when the curve is within 1.0e-4 of it (`AudioEngine.cpp:4650`), and the
+modulators tell their own writes from a user's by comparing against what they
+wrote last block. Both caches are stale the instant a preset lands, so a lane
+drawn over an automated parameter silently stops driving it until the curve
+moves far enough from a value that is no longer there. Nothing errors and
+nothing looks wrong.
+
+### The decisions that are this project's own, stated as decisions
+
+- **The file is verified before a byte of it reaches a plugin.** The reference
+  reader checks that the header id matches, that the list offset is positive and
+  that the seek landed, and then hands the plugin a stream over an offset and a
+  size it has never compared against the length of the file. For a preset that
+  arrived in somebody's project folder or a download that is a plugin being
+  given a window onto whatever is past the end of the buffer. Every entry's
+  offset and size is checked against the buffer here first. The reference does
+  not document this as a hazard and this file does not claim it does: it is a
+  reading of its code, and the check costs nothing.
+- **A count above the reference's own `kMaxEntries` of 128 is refused rather
+  than clamped.** The reference clamps and carries on, which means it and this
+  would disagree about the same file, one reading it whole and one reading part
+  of it and calling it valid.
+- **A preset with no `Comp` chunk, or an empty one, is refused.** The reference's
+  success test is `result == kResultOk || result == kNotImplemented`, and
+  `restoreControllerState` ends `|| e->size == 0`, so a plugin that implements
+  nothing and a zero length chunk both report a loaded preset with nothing
+  loaded. A studio that then says "preset loaded" is lying to somebody.
+- **The rescan is forced through the one public route that performs it**, which
+  is `setStateInformation (getStateInformation())` after the load.
+  `getStateInformation` reads live from the component and the controller
+  (`appendStateFrom`), so the bytes going back in are the preset's own and the
+  plugin's state does not move; what it buys is `resetParameters()`. It costs
+  one extra `setState` on a user action. Reaching into JUCE's internal
+  `VST3PluginState` XML to build the state by hand was considered and refused:
+  the tag names are a library internal, and a rename there would leave a preset
+  that parses, applies nothing and reports success.
+- **The studio's own caches are forgotten too**, in the engine, for the same
+  reason and in the same place. Without it the rescan fixes JUCE and leaves
+  automation fighting a value nobody holds.
+- **Name legalisation follows Ardour rather than the SDK page**, which is
+  stricter: Ardour replaces `<>:"/\|?*` and then strips trailing spaces and
+  dots, because a Windows filename cannot end with either. The SDK page lists
+  `\ * ? / : < > |` and omits the quote and the trailing character rule.
+- **Both spellings of the Windows folder are searched.** Steinberg's developer
+  page says `VST3 Presets` and Cubase's own manual says `VST 3 Presets`. They
+  disagree, and Ardour searches a lowercase variant as well for plugins that
+  installed factory presets with the wrong case. Writing goes to the SDK
+  spelling and reading accepts the others.
+
+### What the mutation testing found, which was the shape of the files the test built
+
+**90 mutations, 85 caught, 5 proved to be genuine no-ops.** The harness is
+`Research/plugin-preset-mutations.py`. Every broken copy was compiled with the
+real sanitizer flags, `float-cast-overflow` and `_GLIBCXX_ASSERTIONS` included:
+11 of the catches are an address sanitizer abort or a signed overflow and
+nothing else, and 4 more are `_GLIBCXX_ASSERTIONS` firing one past the end of a
+member array, which address sanitizer cannot see because that array lives inside
+its own object's allocation. A plain `-O2` harness would have reported 15 gaps
+that are not there, which is the failure CLAUDE.md already records.
+
+The first pass caught 65 of 84, and the two large gaps were both about what the
+test's own builder produced rather than about the header.
+
+**Every file was written the way the reference writer writes one**, payloads
+then list, so the header's own claim that a chunk need not end before the chunk
+list was never exercised, and three mutations that refuse such a file survived.
+That is the same trap as asserting a refusal without asserting that a good file
+still loads, one level further in: every refusal is satisfied by a reader that
+refuses anything the reference would not have written. The builder now takes a
+`listFirst` option and 500 such files are swept.
+
+**And no file ever held more than a handful of entries**, so the cap was never
+reached and three out of bounds writes to `Contents::chunks` survived,
+including the entry cap being removed outright and `find` looping `i <= count`.
+A real 129 entry file catches all three, and the 128 entry case with the
+component state last walks the whole list.
+
+Two more worth keeping. `legalise` was swept over an ASCII alphabet only, so
+dropping its cast to `unsigned char` survived: `char` is signed on x86-64 and
+unsigned on AArch64, so that mutation mangles every UTF-8 vendor name on two
+platforms and not the third, giving one plugin two different preset folders with
+the suite green everywhere. And the entry count checks asserted only that
+something was refused, so reinstating the reference's clamp survived; they
+assert which refusal now.
+
+The five no-ops, each established rather than asserted: the redundant
+`chunk.offset > size` clause, folding case downward instead of upward, a signed
+left shift that C++20 defines, `std::string::operator[](size())` being defined
+to return a null character, and a list offset bound whose accepted set is
+identical either way.
+
+One thing the mutation run produced that is now a comment in the header. The
+`chunk.offset > size` clause is redundant **because of where it sits**: the two
+clauses in front of it short circuit first. Move `chunk.offset < kHeaderSize`
+after the subtraction instead and an offset of `INT64_MIN` evaluates
+`size - INT64_MIN`, which is signed overflow. Defensive redundancy that stops
+being redundant if anybody reorders the condition, so the order is written down
+as load bearing.
+
+### What the audit found, and the worst of it would have corrupted a bounce
+
+Six findings, fixed in `64f8e01`. The auditor also re-derived every bounds
+comparison in `read`, checked the case fold equivalence claim, checked all three
+location tables against Steinberg's page and every JUCE signature against 9.0.3,
+and found those correct.
+
+**A preset could be loaded in the middle of an export.** `showSlotMenu` refuses
+a move while recording and nothing refused anything during a bounce.
+`renderOffline` holds the graph lock for the whole of a render, on its own
+thread, while the mixer stays live, and every other path that changes a plugin
+takes that lock and therefore waits. This was the first that did not, on purpose,
+for the reason stated in the header: holding a spin lock the audio thread only
+tries, across however long a plugin takes to swallow a preset, is dropped
+blocks. So the exemption was right and the consequence was not noticed. Loading
+a different limiter 30 seconds into a four minute bounce would have put the old
+one in the file up to that point and the new one after it, with nothing to say
+so, and a second export would have produced a different file. The same function
+thirty lines down latches the pan law once per render precisely so that a
+change "would not put the join in the middle of the bounce". Refused now from
+the menu and again when the file comes back, because a dialog can be open for
+minutes. `AudioEngine::isRenderingOffline()` already existed and was used by
+nothing.
+
+The second half of that finding is the other direction: `forgetAutomationFor`
+takes the blocking `ScopedLockType`, so during an export it would have held the
+message thread for the rest of the render. That is the exposure
+`serviceLatencyReports` carries an explicit guard against, with the comment "The
+message thread doing that is a frozen window for minutes". The export guard
+closes both.
+
+Worth recording that the `setState` while processing argument itself checks out:
+Steinberg annotate `IComponent::setState` as legal in the Processing state. But
+"every studio loads a preset into a running plugin" was too strong. Ardour takes
+its own process lock around that call, and Ardour is one of the three
+implementations this change cites as its reference. This studio has no per
+plugin process lock to take, so the export guard is what stands in for it.
+
+**The message for a plugin without presets was wrong on two platforms out of
+three.** It said such a plugin "keeps its presets in its own panel" and that PAN
+One was the only one to reach it. `CMakeLists.txt` sets `JUCE_PLUGINHOST_AU=1`
+on macOS and `JUCE_PLUGINHOST_LV2=1` on Linux, and `getVST3Client` is null for
+both, so every hosted Audio Unit and every hosted LV2 would have been told
+something untrue about where its presets are. The honest text says VST3.
+
+**The suggested filename was the plugin's raw name** while the folder around it
+was legalised, and `getChildFile` reads its argument as a path. A plugin
+reporting "A/B Comp" opened the save dialog on a subdirectory that does not
+exist; one reporting "Pro:Q 3" named a Windows file that cannot be created, so
+somebody would press Save on the dialog's own default and be told only that it
+could not be written. Ardour legalises the preset name too.
+
+**The identity probe asked the wrong question.** It read the plugin's own class
+ID by running `getPreset()` through the whole file check, so a VST3 with no
+persistent state, which an analyser or a utility plugin is, came back
+`emptyComponentState` and **every** preset load for it was refused with "this
+plug-in didn't say which plug-in it is" while the 32 characters sat correctly in
+bytes 8 to 39. `storeComponentState` passes `getState` through a check that
+accepts `kNotImplemented`, which is how such a preset comes to be valid and
+empty. There is a `readClassId` now that reads the header and nothing past it.
+Saving from such a plugin says it has no settings to save.
+
+**And two comments claimed things that are not true**, which is the fault this
+file keeps recording. The rescan was justified by `applyModulation` dragging a
+modulated parameter back off the preset. It cannot: `applyModulation` iterates
+`channelSlots` only and matches only `AutoTargetKind::channelParam`, and
+`FxSlot` carries no modulation members at all, so no modulator can reach an
+insert effect's parameters, which is the only place these commands are offered.
+Automation is not affected by the stale cache either, because `applyCurve`
+compares against the engine's own `lastAuto` and never against `getValue`. The
+rescan is still right and the reason is different: what the stale cache feeds is
+every **readout**, which is the generic editor a plugin with no interface of its
+own is shown through, the value an automation lane displays, modulation learn,
+and MIDI remote takeover. `forgetAutomationFor` is still right too, for its own
+reason, which is `lastAuto` going stale against the plugin's real value. Both
+comments now say what is true, and say what was wrong, because a comment
+reasoning correctly about a mechanism that does not run is how the next person
+deletes the part that does.
+
+The auditor also found a limit that is JUCE's rather than this studio's and is
+now written down: `appendStateFrom` appends the `IComponent` element only when
+`getState` returns `kResultTrue`, and `setStateInformation` reaches the rescan
+only when that element is present. So for a plugin whose `getState` does not
+answer, the rescan is skipped in silence. Nothing here can do better without the
+Steinberg headers.
+
+`directoryFor` claimed to return an invalid File for a location off its own
+platform and has no platform awareness at all. Nothing is reachable off platform,
+because `searchOrder`'s tables are partitioned and `thisPlatform` picks one, so
+the comment was harmless and false, and a reader adding a location would have
+relied on it.
+
+### What is deferred, and named rather than left to be rediscovered
+
+- **Presets for Audio Units and for VST2.** JUCE exposes `getAudioUnitClient`
+  and `VSTClient::saveToFXBFile`, so the AU preset and the `.fxp`/`.fxb` pair
+  are reachable. Each is a format of its own with its own identity rule.
+- **The factory program list**, which is not a preset: a plugin internal pool
+  selected through a parameter flagged `kIsProgramChange` and enumerated through
+  `IUnitInfo`. JUCE already implements that algorithm behind `getNumPrograms`
+  and `setCurrentProgram`, so this is interface work rather than research.
+- **Presets are unavailable while recording**, because `showSlotMenu` returns
+  early for the whole menu during a take. That is the existing rule for moving
+  an effect and loading a preset did not argue with it, but a preset load during
+  a take is harmless in a way a move is not.
+- **Windows reserved device names** (`CON`, `AUX`, `NUL`, `COM1`) survive
+  `legalise`, so a vendor or plugin called one of those gets a folder Windows
+  will not create. Ardour has the same hole, so this is not a divergence from
+  the cited reference, and it is the residual of the claim that a legalised name
+  is safe as a path.
+
+### What this deliberately does not do
+
+- **The factory program list is not in this change.** A program is not a preset:
+  it is a plugin internal pool selected through a parameter flagged
+  `kIsProgramChange` and enumerated through `IUnitInfo`, and JUCE already
+  implements that algorithm behind `getNumPrograms`/`setCurrentProgram`. It is a
+  second feature with a second piece of interface and it is named here rather
+  than half added.
+- **No `Info` chunk is written.** The SDK defines it only as "the meta XML info"
+  and publishes no schema; no reference implementation writes one, Ardour and
+  JUCE included. Inventing a schema would put a plausible private format under a
+  standard chunk id.
+- **PAN One gets no presets from this.** It is loaded through the internal
+  plugin format, so `getVST3Client()` is null for it, and it carries 67 presets
+  of its own. The commands are offered only where there is a VST3 client to ask,
+  rather than offered everywhere and failing on one plugin.
+
 ## 2026-12-31: a hardware knob reaching the mixer, and the four takeover rules only three studios publish
 
 ### Status: decided, research done, building

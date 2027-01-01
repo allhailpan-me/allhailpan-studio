@@ -1103,6 +1103,41 @@ public:
     bool getMuteAffectsPreFaderSends() const noexcept { return muteAffectsPreFaderSends.load(); }
     juce::AudioPluginInstance* getFx (int insert, int slot) const noexcept;
 
+    /** Forgets what automation last wrote to an effect's parameters, so that
+        every curve aiming at it writes again on the next block.
+
+        Called after something outside the studio has moved a plugin's
+        parameters underneath it, which today means one thing: a preset being
+        loaded into it. Without this the change is silent and it is the worst
+        kind of silent, because nothing errors and the plugin sounds right.
+
+        `applyCurve` skips a write when the curve is within 1.0e-4 of what it
+        wrote last block, which is what keeps a lane sitting still from writing
+        the same value sixty times a second. A preset moves the parameter
+        without moving that record, so a lane parked on a value it has already
+        written stops driving the parameter altogether: the preset's value
+        stays, the lane is still drawn on screen, and the two disagree until
+        the curve happens to move more than 1.0e-4 away. Resetting to the same
+        sentinel `setFx` uses makes the next block write unconditionally, and
+        an automated parameter then goes back to its lane, which is what every
+        reference does with a preset loaded under a curve.
+
+        NOTHING IS DONE ABOUT MODULATION HERE BECAUSE THERE IS NOTHING TO DO.
+        An earlier version of this said modulation heals itself on the next
+        block, which is true of `applyModulation` and beside the point: it
+        iterates `channelSlots` only and matches only
+        `AutoTargetKind::channelParam`, and `FxSlot` carries no modulation
+        members at all, so no modulator can reach an insert effect's parameters.
+        The day one can, this comment is wrong and the reset belongs here.
+        Corrected after an audit, and left stated rather than deleted, because a
+        comment reasoning correctly about a mechanism that does not run is how
+        the next person deletes the part that does.
+
+        Under the graph lock because the audio thread is what reads this, and
+        holding it for a fill of an existing vector allocates nothing, which is
+        the rule that lock is kept under. */
+    void forgetAutomationFor (int insert, int slot) noexcept;
+
     template <typename Fn> void forEachPlugin (Fn&& fn) const
     {
         for (auto& c : channelSlots) if (c.plugin) fn (*c.plugin);
