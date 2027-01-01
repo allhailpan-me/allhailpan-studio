@@ -33,7 +33,17 @@
 //
 //   * A TRUNCATED OR HOSTILE FILE IS REFUSED, at every length from nothing to
 //     one byte short of a header, and with the chunk list pointed everywhere
-//     it could be pointed.
+//     it could be pointed. Each refusal is checked for WHICH refusal it is
+//     where the header distinguishes them, because the enum exists so the
+//     studio can say which of eleven faults it was, and because a count read
+//     through the wrong shift is still outside 1 to 128 and still refused,
+//     just for the other reason.
+//
+//   * AND A FILE THE REFERENCE WRITER WOULD NOT HAVE WRITTEN IS STILL READ, so
+//     the refusals above cannot be satisfied by refusing anything unfamiliar:
+//     a chunk list placed straight after the header rather than after the
+//     payloads, a chunk of no length sitting at the last byte, and the
+//     component state as the last of a full list rather than the first.
 //
 //   * A PRESET WITH NOTHING TO RESTORE IS REFUSED, which is the one the
 //     reference implementation reports as a successful load.
@@ -42,7 +52,9 @@
 //     plugin names are data from outside, so this generates them from the
 //     characters most likely to break out and asserts the property directly:
 //     no separator survives, nothing comes out as "." or "..", and nothing
-//     ends in a character Windows will not keep.
+//     ends in a character Windows will not keep. Then every one of the 256
+//     byte values is passed through, in both directions, because a forbidden
+//     set is a list and a list comes out one entry short.
 //
 //   * THE FIRST PLACE SEARCHED IS WRITABLE, on every platform. The property
 //     rather than the list, the way AudioDefaults' driver order is tested,
@@ -143,10 +155,19 @@ namespace
 
     /** A preset file: a 48 byte header, the payloads back to back, then the
         chunk list, with the list's offset written back into byte 40. Exactly
-        the order the reference writer emits. */
+        the order the reference writer emits.
+
+        With `listFirst`, the list goes straight after the header and the
+        payloads follow it. That is not an exotic file: the whole reason the
+        format carries an offset at byte 40 is that the list may be anywhere,
+        and a reader is not entitled to require the one order the reference
+        writer happens to emit. It also puts the list at byte 48, which is the
+        first byte anything may start at, so it is the file that tells a `<`
+        from a `<=` in the lower bound on the list offset. */
     Built build (const std::string& classId, const std::vector<Item>& items,
                  std::int32_t version = PluginPreset::kFormatVersion,
-                 const char* headerId = "VST3")
+                 const char* headerId = "VST3",
+                 bool listFirst = false)
     {
         Built out;
         auto& b = out.bytes;
@@ -163,23 +184,48 @@ namespace
         if (b.size() != 48)
             check (false, "the builder did not write a 48 byte header");
 
-        for (const auto& it : items)
+        if (listFirst)
         {
-            out.offsets.push_back ((long long) b.size());
-            b.insert (b.end(), it.payload.begin(), it.payload.end());
+            out.listAt = b.size();
+            putId (b, "List");
+            out.countField = b.size();
+            putI32 (b, (std::int32_t) items.size());
+            out.firstEntry = b.size();
+
+            for (const auto& it : items)
+            {
+                putId (b, it.id);
+                putI64 (b, 0);               // filled in once the payload is placed
+                putI64 (b, (long long) it.payload.size());
+            }
+
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                out.offsets.push_back ((long long) b.size());
+                b.insert (b.end(), items[i].payload.begin(), items[i].payload.end());
+                pokeI64 (b, out.firstEntry + i * 20 + 4, out.offsets[i]);
+            }
         }
-
-        out.listAt = b.size();
-        putId (b, "List");
-        out.countField = b.size();
-        putI32 (b, (std::int32_t) items.size());
-        out.firstEntry = b.size();
-
-        for (std::size_t i = 0; i < items.size(); ++i)
+        else
         {
-            putId (b, items[i].id);
-            putI64 (b, out.offsets[i]);
-            putI64 (b, (long long) items[i].payload.size());
+            for (const auto& it : items)
+            {
+                out.offsets.push_back ((long long) b.size());
+                b.insert (b.end(), it.payload.begin(), it.payload.end());
+            }
+
+            out.listAt = b.size();
+            putId (b, "List");
+            out.countField = b.size();
+            putI32 (b, (std::int32_t) items.size());
+            out.firstEntry = b.size();
+
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                putId (b, items[i].id);
+                putI64 (b, out.offsets[i]);
+                putI64 (b, (long long) items[i].payload.size());
+            }
         }
 
         pokeI64 (b, out.listOffsetField, (long long) out.listAt);
@@ -221,6 +267,26 @@ namespace
 
         check (c.count > 0 && c.count <= PluginPreset::kMaxEntries,
                what + ": accepted an impossible entry count");
+    }
+
+    /** Whether two parsed files are the same, field by field, because
+        `Contents` has no comparison of its own and adding one to the header
+        for a test's benefit would be the test changing the thing it checks. */
+    bool sameContents (const PluginPreset::Contents& a, const PluginPreset::Contents& b)
+    {
+        if (a.count != b.count || a.classId != b.classId)
+            return false;
+
+        for (int i = 0; i < a.count; ++i)
+        {
+            const auto& x = a.chunks[(std::size_t) i];
+            const auto& y = b.chunks[(std::size_t) i];
+
+            if (std::memcmp (x.id, y.id, 4) != 0 || x.offset != y.offset || x.size != y.size)
+                return false;
+        }
+
+        return true;
     }
 
     // -----------------------------------------------------------------
@@ -446,18 +512,32 @@ namespace
                    "a chunk list without the List id was accepted");
         }
 
-        // The entry count.
-        for (const std::int32_t count : { 0, -1, PluginPreset::kMaxEntries + 1, 1000000, -1000000 })
+        // The entry count, and WHICH refusal it is rather than only that there
+        // was one. The enum exists so the studio can say which of these it was,
+        // and "that preset is empty" and "that preset has more sections than
+        // the format allows" are different sentences shown to a person. It is
+        // also the only thing that can see a count read wrong: a count whose
+        // top byte lands in the wrong bit is still outside 1 to 128 and is
+        // still refused, just for the other reason.
+        const auto pokeCount = [&c] (std::int32_t count)
         {
             auto built = build (kId, { { PluginPreset::kComponentState, { 1, 2 } } });
             const auto u = (std::uint32_t) count;
             for (int i = 0; i < 4; ++i)
                 built.bytes[built.countField + (std::size_t) i] = (unsigned char) ((u >> (8 * i)) & 0xff);
 
-            const auto problem = readBytes (built.bytes, c);
-            check (problem != PluginPreset::Problem::none,
-                   "an entry count of " + std::to_string (count) + " was accepted");
-        }
+            return readBytes (built.bytes, c);
+        };
+
+        for (const std::int32_t count : { 0, -1, -1000000, INT32_MIN })
+            check (pokeCount (count) == PluginPreset::Problem::noEntries,
+                   "an entry count of " + std::to_string (count)
+                       + " was not refused as a list of nothing");
+
+        for (const std::int32_t count : { PluginPreset::kMaxEntries + 1, 1000, 1000000, INT32_MAX })
+            check (pokeCount (count) == PluginPreset::Problem::tooManyEntries,
+                   "an entry count of " + std::to_string (count)
+                       + " was not refused as too many entries");
 
         // A count the file cannot hold the entries for. The list says two
         // entries and only one is there, which is the truncation a reader that
@@ -468,6 +548,127 @@ namespace
             check (readBytes (built.bytes, c) == PluginPreset::Problem::listOutOfRange,
                    "a count larger than the entries present was accepted");
         }
+
+        // All eight bytes of the list offset are read. A value whose low seven
+        // bytes name the real list and whose eighth does not is the only file
+        // that tells a reader of seven bytes from a reader of eight, and every
+        // other hostile value in this function is refused either way.
+        {
+            auto built = build (kId, { { PluginPreset::kComponentState, { 1, 2 } } });
+            pokeI64 (built.bytes, built.listOffsetField,
+                     (long long) built.listAt | (1LL << 56));
+            check (readBytes (built.bytes, c) == PluginPreset::Problem::listOutOfRange,
+                   "the top byte of the list offset was not read");
+        }
+    }
+
+    /** The list does not have to come last, and the first byte it may start at
+        is the first byte after the header.
+
+        The reference writer emits the payloads and then the list, which is why
+        every other file in this test has it there. Nothing in the format says
+        it must be: the offset at byte 40 exists precisely so a writer may put
+        it anywhere, and a file with the list straight after the header is
+        readable and is written by nobody here, so a lower bound of `<= 48`
+        rather than `< 48` refuses it as truncated and no other check notices. */
+    void theChunkListNeedNotComeLast()
+    {
+        Rng rng (0x115Cull);
+        PluginPreset::Contents c;
+
+        for (int trial = 0; trial < 500; ++trial)
+        {
+            std::vector<Item> items;
+            items.push_back ({ PluginPreset::kComponentState, payload (rng, 1 + rng.below (32)) });
+
+            const int n = 1 + rng.below (4);
+            for (int i = 1; i < n; ++i)
+                items.push_back ({ PluginPreset::kControllerState, payload (rng, rng.below (16)) });
+
+            const auto built = build (kId, items, PluginPreset::kFormatVersion, "VST3", true);
+
+            check (built.listAt == (std::size_t) PluginPreset::kHeaderSize,
+                   "the list first builder did not put the list at byte 48");
+
+            const auto problem = readBytes (built.bytes, c);
+
+            check (problem == PluginPreset::Problem::none,
+                   "a preset whose chunk list comes first was refused, problem "
+                       + std::to_string ((int) problem));
+
+            if (problem != PluginPreset::Problem::none)
+                continue;
+
+            checkAcceptedIsInBounds (c, (long long) built.bytes.size(), "list first");
+            check (c.count == (int) items.size(), "the wrong number of chunks came back");
+
+            for (std::size_t i = 0; i < items.size() && (int) i < c.count; ++i)
+            {
+                const auto& k = c.chunks[i];
+                check (k.offset == built.offsets[i], "a chunk offset came back wrong");
+                check (k.size == (long long) items[i].payload.size(), "a chunk size came back wrong");
+            }
+        }
+    }
+
+    /** One entry too many is refused, and exactly the cap loads.
+
+        This is the one file the reference implementation and this header read
+        differently on purpose: it clamps a larger count to 128 and reports a
+        successful load of a preset it has read part of, and this refuses. The
+        difference is only visible in a file that really holds more than 128
+        well formed entries, because a clamped read of anything shorter fails
+        the range check on the entries and comes back as a refusal anyway. So a
+        count poked into a small file cannot tell a clamp from a refusal, and
+        for that the file has to be built. */
+    void aPresetWithMoreEntriesThanTheCapIsRefused()
+    {
+        Rng rng (0x5A9Eull);
+        PluginPreset::Contents c;
+
+        std::vector<Item> items;
+        items.push_back ({ PluginPreset::kComponentState, payload (rng, 8) });
+
+        for (int i = 0; i < PluginPreset::kMaxEntries; ++i)
+            items.push_back ({ PluginPreset::kControllerState, payload (rng, 1 + rng.below (4)) });
+
+        check ((int) items.size() == PluginPreset::kMaxEntries + 1,
+               "the over-cap fixture does not hold one entry too many");
+
+        check (readBytes (build (kId, items).bytes, c) == PluginPreset::Problem::tooManyEntries,
+               "a preset with one entry more than the cap was not refused as too many");
+
+        items.pop_back();
+        check (readBytes (build (kId, items).bytes, c) == PluginPreset::Problem::none,
+               "a preset with exactly the cap of entries was refused");
+
+        // The component state as the LAST entry of a full list, so the search
+        // for it walks all 128. Every other file here has it first, which is
+        // where a writer puts it, and a search that returns on its first step
+        // never reaches a bound that runs one entry too far: the read past the
+        // end is of the entry after the last, and only a full list puts that
+        // past the end of the fixed array as well.
+        std::vector<Item> compLast;
+        for (int i = 0; i < PluginPreset::kMaxEntries - 1; ++i)
+            compLast.push_back ({ PluginPreset::kMetaInfo, payload (rng, 1 + rng.below (4)) });
+        compLast.push_back ({ PluginPreset::kComponentState, payload (rng, 8) });
+
+        const auto built = build (kId, compLast);
+        const auto problem = readBytes (built.bytes, c);
+
+        check (problem == PluginPreset::Problem::none,
+               "a full list with the component state last was refused");
+
+        if (problem != PluginPreset::Problem::none)
+            return;
+
+        checkAcceptedIsInBounds (c, (long long) built.bytes.size(), "comp last");
+        check (c.count == PluginPreset::kMaxEntries, "a full list came back the wrong length");
+
+        // A lookup that finds nothing walks the whole list too, which is the
+        // other way to reach the entry after the last.
+        check (c.find (PluginPreset::kProgramData) == nullptr,
+               "a chunk id that is not in the file was found anyway");
     }
 
     void aChunkOutsideTheFileIsRefused()
@@ -521,6 +722,107 @@ namespace
             pokeI64 (built.bytes, entry + 12, size - PluginPreset::kHeaderSize + 1);
             check (readBytes (built.bytes, c) == PluginPreset::Problem::chunkOutOfRange,
                    "a chunk ending one byte past the file was accepted");
+        }
+
+        // A chunk of nothing sitting exactly at the end of the file. It
+        // describes no bytes at all, so it is inside the file vacuously, and
+        // the header says on purpose that a chunk need not come before the
+        // list: a writer that puts its list first and a zero length chunk last
+        // produces exactly this. So the offset test has to be `> size` and not
+        // `>= size`, and nothing else in this file puts a chunk there.
+        {
+            auto built = build (kId, { { PluginPreset::kComponentState, { 1, 2, 3, 4 } },
+                                       { PluginPreset::kControllerState, { 5 } } });
+            const auto size = (long long) built.bytes.size();
+            const std::size_t second = built.firstEntry + 20;
+
+            pokeI64 (built.bytes, second + 4, size);
+            pokeI64 (built.bytes, second + 12, 0);
+
+            const auto problem = readBytes (built.bytes, c);
+            check (problem == PluginPreset::Problem::none,
+                   "an empty chunk at the very end of the file was refused");
+
+            if (problem == PluginPreset::Problem::none)
+                checkAcceptedIsInBounds (c, size, "empty chunk at the end");
+        }
+
+        // All eight bytes of an offset and of a size are read. Every hostile
+        // value above is refused whether seven bytes are read or eight, because
+        // the low seven alone are already out of range; a value whose low seven
+        // bytes are the legal ones this file really has is the only one that
+        // tells the two apart.
+        {
+            for (const int field : { 4, 12 })
+            {
+                auto built = build (kId, { { PluginPreset::kComponentState, { 1, 2, 3, 4 } } });
+                const long long real = field == 4 ? built.offsets[0] : 4;
+
+                pokeI64 (built.bytes, built.firstEntry + (std::size_t) field, real | (1LL << 56));
+                check (readBytes (built.bytes, c) == PluginPreset::Problem::chunkOutOfRange,
+                       "the top byte of a chunk offset or size was not read");
+            }
+        }
+
+        // The chunk id is four bytes and all four are compared. The five ids
+        // the format defines cannot show this: 'Comp' and 'Cont' differ in
+        // their third character as well as their fourth, so a comparison of
+        // three of the four tells every pair of them apart. An id that is not
+        // one of the five can arrive in a file all the same, and one character
+        // away from the component state is where it does damage.
+        for (int pos = 0; pos < 4; ++pos)
+        {
+            char almost[5] = "Comp";
+            almost[pos] = 'x';
+
+            const auto b = build (kId, { { almost, { 1, 2, 3, 4 } } }).bytes;
+            check (readBytes (b, c) == PluginPreset::Problem::noComponentState,
+                   std::string ("a chunk id differing from Comp at character ")
+                       + std::to_string (pos) + " was taken for the component state");
+        }
+    }
+
+    /** A refused file leaves the caller's `Contents` as it was.
+
+        The header says it fills `out` only on success. A caller that checks the
+        return value is unharmed either way, which is exactly why breaking this
+        would never be noticed from the call site that is written correctly: the
+        one that suffers is the next reader of that `Contents`, which gets the
+        half parsed remains of a file that was refused and has every reason to
+        believe they are the preset it just loaded. */
+    void aRefusedFileLeavesTheContentsAlone()
+    {
+        PluginPreset::Contents c;
+
+        const auto good = build (kId, { { PluginPreset::kComponentState, { 1, 2, 3, 4 } },
+                                        { PluginPreset::kControllerState, { 5, 6 } } });
+
+        check (readBytes (good.bytes, c) == PluginPreset::Problem::none,
+               "the fixture for the untouched check was refused");
+
+        const PluginPreset::Contents loaded = c;
+
+        // The refusals that happen after the parse has started, which are the
+        // only ones with anything half built to leak.
+        std::vector<std::vector<unsigned char>> refused;
+
+        {
+            auto broken = good;
+            pokeI64 (broken.bytes, broken.firstEntry + 4, 1LL << 40);
+            refused.push_back (broken.bytes);
+        }
+
+        refused.push_back (build (kId, { { PluginPreset::kControllerState, { 1, 2 } } }).bytes);
+        refused.push_back (build (kId, { { PluginPreset::kComponentState, {} },
+                                         { PluginPreset::kControllerState, { 1 } } }).bytes);
+
+        for (const auto& b : refused)
+        {
+            const auto problem = readBytes (b, c);
+            check (problem != PluginPreset::Problem::none,
+                   "a file built to be refused was accepted");
+            check (sameContents (c, loaded),
+                   "a refused file overwrote the contents of the one that had loaded");
         }
     }
 
@@ -728,6 +1030,42 @@ namespace
             }
         }
 
+        // EVERY BYTE VALUE, rather than an alphabet somebody chose. A forbidden
+        // set is a list and a list is the thing that comes out one entry short:
+        // 0x1f is a control character nobody would think to type into a test,
+        // so `< 0x20` written as `< 0x1f` keeps it and every hand picked case
+        // still passes. The other half matters as much in the other direction,
+        // because the test is of a boundary and not of a blocklist: a byte
+        // above 0x7f is an ordinary part of a UTF-8 name and must come through
+        // untouched, which it does not if the control character test is written
+        // without its unsigned cast, char being signed on two of the three
+        // platforms this builds for.
+        for (int byte = 0; byte < 256; ++byte)
+        {
+            const char ch = (char) byte;
+
+            // Surrounded, so the trailing and leading strips cannot be what
+            // removed it and the length is a property on its own.
+            const std::string name = std::string ("A") + ch + "B";
+            const auto safe = PluginPreset::legalise (name);
+
+            check (safe.size() == 3, "legalising a three character name changed its length");
+
+            if (safe.size() != 3)
+                continue;
+
+            const bool listed = ch == '<' || ch == '>' || ch == ':' || ch == '"'
+                             || ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*';
+            const bool control = byte < 0x20;
+
+            if (listed || control)
+                check (safe[1] == '_',
+                       "byte " + std::to_string (byte) + " survived legalising");
+            else
+                check (safe[1] == ch,
+                       "byte " + std::to_string (byte) + " was replaced, and it is a usable one");
+        }
+
         // The named cases, so the property above is anchored.
         check (PluginPreset::legalise ("..").empty(), "\"..\" did not legalise away");
         check (PluginPreset::legalise (".").empty(), "\".\" did not legalise away");
@@ -785,6 +1123,19 @@ namespace
 
             check (writable > 0, "a platform has no writable location at all");
 
+            // kMaxLocations is what every caller sizes its array by, so it has
+            // to be at least as long as the longest table. Asked again with
+            // room to spare, the answer has to be the same count: every check
+            // in this function passes a kMaxLocations sized array and compares
+            // against what that same array came back with, so a cap one short
+            // of a platform's list is consistent with itself all the way
+            // through, and the only symptom is a location that is never
+            // searched and a preset sitting in it that looks like one that was
+            // never saved.
+            Location roomy[kMaxLocations * 4] {};
+            check (searchOrder (p, roomy, kMaxLocations * 4) == n,
+                   "kMaxLocations is shorter than a platform's list of places");
+
             // Clamping, because a caller with a smaller array must get a
             // prefix rather than a buffer overrun. Checked with a canary after
             // the array, and the sanitizers would catch the overrun itself.
@@ -803,6 +1154,15 @@ namespace
 
             check (searchOrder (p, nullptr, kMaxLocations) == 0,
                    "searchOrder accepted a null destination");
+
+            // A negative capacity is a caller's own mistake, and the answer to
+            // it is nothing rather than a negative count that the caller then
+            // loops on or, worse, passes on as a length. The clamp alone turns
+            // it into nothing written, so the guard is the only thing that
+            // makes the returned count right as well.
+            for (const int bad : { -1, -1000 })
+                check (searchOrder (p, places, bad) == 0,
+                       "searchOrder accepted a negative capacity");
         }
 
         // Windows searches both of the spellings Steinberg's own two documents
@@ -835,7 +1195,10 @@ int main()
     shortAndTruncatedFilesAreRefused();
     aWrongHeaderOrVersionIsRefused();
     aBrokenChunkListIsRefused();
+    theChunkListNeedNotComeLast();
+    aPresetWithMoreEntriesThanTheCapIsRefused();
     aChunkOutsideTheFileIsRefused();
+    aRefusedFileLeavesTheContentsAlone();
     aPresetWithNothingToRestoreIsRefused();
     fuzzingNeverGetsSomethingOutOfRange();
     classIdsMatchOnlyTheSamePlugin();
