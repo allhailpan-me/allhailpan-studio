@@ -22,6 +22,15 @@
 // de-click fade and the fade somebody drew coexist instead of one overwriting
 // the other: a clip stores what was asked for, zero until somebody drags it,
 // and an edge still at zero is filled in by the project's automatic length.
+//
+// One deliberate divergence, named rather than glossed, because the paragraph
+// above is a citation: Reaper's automatic length is per item and this one is
+// per project. So a clip here carries one stored number per end rather than
+// two, and the second quantity is shared by every clip in the song. The
+// behaviour is the same wherever the automatic length has not been changed per
+// clip, which Reaper itself does not expose a way to do in its interface, and
+// a per clip automatic length is a file format change rather than a
+// refinement.
 // Setting that length to zero turns the automatic fades off, which is Reaper's
 // own convention for the same field.
 //
@@ -111,8 +120,11 @@
 // most, which is a third of the decay rather than half of it: it is the order
 // n that halves, not the figure.
 // Ardour uses its default shape for its de-click fade and therefore gets
-// 12 dB per octave at the silent end. `ClipFadeTest` measures the decay rather
-// than trusting the table.
+// 12 dB per octave at the silent end. `ClipFadeTest` measures the silent end
+// column of that table as a spectral decay, which is the column the de-click
+// argument rests on, and pins the unity end column as the order of the join
+// rather than as a decay: what distinguishes the two columns is which joins
+// are flat, and a one sided difference quotient answers that directly.
 //
 // The second reason points the same way and was not obvious. The raised cosine
 // is an equal gain law: g(x) + g(1-x) = 1 exactly, by the cosine's own
@@ -265,8 +277,13 @@ struct Request
     // the join. That is a hole, not a crossfade, and at a join where the
     // waveform was continuous, which is what `Project::split` and
     // `Project::duplicate` produce, it is strictly worse than the hard cut it
-    // replaced: measured on a split, up to 0.99 of full scale of error and
-    // three milliseconds of silence that was not there before.
+    // replaced. Measured through the shipped code, at two 4 ms raised cosine
+    // ramps meeting at a join: the full scale error at the join is 1.0, the
+    // composite gain is under half for the whole 4 ms of the two ramps, under
+    // a tenth for 1.6 ms and under a hundredth for 0.5 ms. The figure this
+    // comment used to carry, "three milliseconds of silence", was produced by
+    // no measurement in this repository and holds only if -12 dB counts as
+    // silence. `ClipFadeTest::testAbuttingJoin` prints all three thresholds.
     //
     // Ableton gets a crossfade at an abutting join by overlapping the
     // material, which is what "adjacent audio clips will automatically get
@@ -378,9 +395,12 @@ inline Resolved resolve (double clipSeconds, const Request& r, double autoSecond
     Built once per clip on the message thread and copied into every entry the
     clip produces, so a take folder's outer edges fade while the crossfades at
     its internal comp joins are left to `CompModel.h`, and the two multiply
-    rather than fight. An entry wholly inside the clip, which is every comped
-    stretch but the first and the last, is outside both windows and costs two
-    comparisons per sample.
+    rather than fight. An entry that falls between the two ramps is outside
+    both windows and costs two comparisons per sample, which for the automatic
+    de-click fade is every comped stretch but the first and the last. A drawn
+    fade can be seconds long, so it reaches whatever stretches lie under it,
+    and those are ramped as well as comped: that is the case the two
+    multiplying is for.
 
     The same conversion the comp uses, and for the same reason: the fade is
     kept in seconds so that changing the tempo does not change how long a
@@ -411,12 +431,27 @@ inline Window windowFor (double startBeat, double endBeat,
         || endBeat <= startBeat || beatsPerSecond <= 0.0)
     {
         // A degenerate span carries no fades rather than a window that could
-        // read outside itself. Both ramps are collapsed onto the start, which
-        // `gainAt` reads as unity everywhere, and which keeps
+        // read outside itself. All four bounds are collapsed onto one value,
+        // which `gainAt` reads as unity everywhere, and which keeps
         // `inEnd <= outStart` true even for a reversed span: that inequality
         // is what makes "no sample is in both ramps" a property of the window
         // rather than something to be inferred, and an invariant with an
         // exception is not an invariant.
+        //
+        // That it is the start rather than the end is arbitrary, and saying so
+        // is the honest version: collapsing onto `endBeat` satisfies the same
+        // inequality and reads as the same unity, and a mutation that does so
+        // passes the whole test. The start is used because `inStart` and
+        // `outEnd` are elsewhere the clip's own two edges, so a reader
+        // comparing a window against a span sees the first of them rather than
+        // a value from the wrong end.
+        //
+        // The `beatsPerSecond` half of the guard above is defensive:
+        // `AudioEngine::setBpm` clamps the tempo to [20, 400], so nothing in
+        // the studio reaches here with zero. It still matters for the window's
+        // published invariants, because a negative tempo puts `inEnd` before
+        // the clip's own start while `gainAt` goes on reading unity and so
+        // cannot see it. `ClipFadeTest::testNonPositiveTempo` exercises it.
         w.inStart = w.inEnd = w.outStart = w.outEnd = startBeat;
         return w;
     }
@@ -427,11 +462,27 @@ inline Window windowFor (double startBeat, double endBeat,
     // This one is load bearing rather than defensive, which is worth writing
     // down because its sibling above is the opposite. `resolve` guarantees the
     // two lengths fit, but the engine reaches here through a division by the
-    // tempo and a multiplication back by it, and the pair lands one unit in
-    // the last place past the span on a few per cent of real positions.
-    // Removing this line produces overlapping ramps at ordinary places, such
-    // as a four beat clip forty minutes into a session at 128 bpm, and
-    // `ClipFadeTest` catches that.
+    // tempo and a multiplication back by it, and each end is converted by its
+    // own multiplication, so the two roundings do not have to add back up to
+    // the span.
+    //
+    // It takes a clip SHORTER than the two fades asked for, which is to say one
+    // `resolve` has split, because then both ends are non-zero. A clip with one
+    // fade filling it cannot reach this line at all: the other end resolves to
+    // zero, which puts `outStart` at exactly `endBeat`, and `inEnd` is clamped
+    // to `endBeat` from below. That is worth stating because the case this
+    // comment used to name was of that kind, and so named a geometry in which
+    // nothing happens. `ClipFadeTest::testSplitCrossing` now measures both
+    // halves: 0 of 400000 spans cross with one fade filling the clip, against
+    // 34377 of 176598 splits, worst 9.1e-13 beats.
+    //
+    // The overshoot is a fraction of a sample, so no sample is ever multiplied
+    // by both ramps in practice. What the line protects is the window's own
+    // invariant, which is what `gainAt` below is documented to rely on for its
+    // two branches being exclusive, and an invariant that holds on most
+    // geometries is not one. The worked case is a dotted quarter at 80 bpm two
+    // bars in, asking for a 50 ms fade in and a fade out longer than the clip:
+    // unclamped the pair overlaps by 1.8e-15 beats.
     //
     // The `startBeat` clamp on `w.outStart` just above, on the other hand, is
     // provably dead: `w.inEnd` is at least `startBeat` for any non-negative

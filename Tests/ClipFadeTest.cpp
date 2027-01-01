@@ -767,6 +767,75 @@ void testResolveProperties()
     const auto nonsense = ClipFade::resolve (10.0, { std::nan (""), -4.0 }, 0.004);
     near (nonsense.in,  0.004, 0.0, "a NaN fade length falls back to the automatic one");
     near (nonsense.out, 0.004, 0.0, "a negative fade length falls back to the automatic one");
+
+    // The sweep above asks for up to 45 seconds of fade on clips as short as
+    // half a millisecond, so 85 per cent of its trials land in the split
+    // branch. That is the right distribution for finding faults in the split
+    // and the wrong one for resembling a session, where almost every edge is
+    // the automatic fade on a clip seconds long and the split never runs at
+    // all. Both matter: a rule that only holds on absurd geometry would pass
+    // the sweep above and be wrong everywhere a person could hear it.
+    {
+        std::mt19937 sessionRng (2027u);
+        std::uniform_real_distribution<double> clipD (0.25, 300.0);     // a note to a whole song
+        std::uniform_real_distribution<double> drawnD (0.001, 2.0);
+        std::uniform_int_distribution<int>     drawn (0, 9);            // one edge in ten is drawn
+        std::uniform_int_distribution<int>     shape (0, ClipFade::numShapes - 1);
+
+        int splits = 0, automatic = 0;
+
+        for (int trial = 0; trial < 100000; ++trial)
+        {
+            const double clipSeconds = clipD (sessionRng);
+            ClipFade::Request r;
+            r.in       = drawn (sessionRng) == 0 ? drawnD (sessionRng) : 0.0;
+            r.out      = drawn (sessionRng) == 0 ? drawnD (sessionRng) : 0.0;
+            r.inShape  = ClipFade::shapeFromId (shape (sessionRng));
+            r.outShape = ClipFade::shapeFromId (shape (sessionRng));
+
+            const auto got = ClipFade::resolve (clipSeconds, r, ClipFade::defaultAutoSeconds);
+
+            const double wantedIn  = r.in  > 0.0 ? r.in  : ClipFade::defaultAutoSeconds;
+            const double wantedOut = r.out > 0.0 ? r.out : ClipFade::defaultAutoSeconds;
+
+            if (wantedIn + wantedOut > clipSeconds)
+                ++splits;
+            else
+            {
+                // Honoured to the bit, which is what a session is made of.
+                near (got.in,  wantedIn,  0.0, "a session sized fade is honoured exactly");
+                near (got.out, wantedOut, 0.0, "a session sized fade is honoured exactly");
+            }
+
+            if (r.in <= 0.0)
+            {
+                // Exactly four milliseconds, not nearly: this is the number
+                // every ordinary clip edge in a session is multiplied through,
+                // and a fade that came back a hair short would be a de-click
+                // fade quietly becoming something else. Only where the pair
+                // fits, because a clip shorter than a drawn two second fade is
+                // a split and the split is what the sweep above is for.
+                if (wantedIn + wantedOut <= clipSeconds)
+                {
+                    near (got.in, ClipFade::defaultAutoSeconds, 0.0,
+                          "an ordinary edge gets exactly the automatic fade");
+                    ++automatic;
+                }
+
+                check (got.inShape == ClipFade::declickShape,
+                       "an ordinary edge gets the de-click shape");
+            }
+        }
+
+        // The point of the sweep is the proportion, so it is asserted: a
+        // session is overwhelmingly edges that fit, and if that stops being
+        // true of this sweep it has stopped resembling a session and the
+        // checks above have stopped meaning what they say.
+        check (splits * 100 < 100000, "a session sized sweep splits on well under one edge in a hundred");
+        check (automatic > 50000, "a session sized sweep is mostly automatic fades");
+        std::printf ("  session sized sweep: %d automatic edges honoured exactly, %d splits\n",
+                     automatic, splits);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +1078,185 @@ void testWindowContainment()
 }
 
 // ---------------------------------------------------------------------------
+// 6d. The clamp that raises `outStart` to `inEnd`, by a named case rather than
+//     by a sweep, and the case that provably cannot reach it.
+//
+// The sweep in 6 reaches this clamp 23774 times in 200000 trials, so dropping
+// it is caught. What the sweep cannot do is say WHICH geometries reach it, and
+// the header's comment named the wrong kind: it cited a clip with one fade
+// filling it, and that case can never cross. When `resolve` gives one end the
+// whole clip the other end gets zero, so `outStart` is `max (endBeat - 0, ...)`
+// which is `endBeat`, while `inEnd` is clamped to `endBeat` from below. The
+// first half of this check asserts that, over the spans the engine produces,
+// because it is the reason the comment was wrong rather than merely unlucky.
+//
+// The crossing needs the clip to be SHORTER than the two fades asked for, so
+// that `resolve` has split it: then both ends are non-zero, each is converted
+// back into beats by its own multiplication, and the two roundings do not have
+// to add up to the span. The case below is an ordinary one, spelled out so the
+// comment has something that still runs behind it.
+
+void testSplitCrossing()
+{
+    // A dotted quarter at 80 bpm, two bars in, asking for a 50 ms fade in and
+    // a fade out longer than the clip. `resolve` splits it, and the two ramps
+    // converted back into beats overshoot each other by 1.8e-15 beats.
+    {
+        const double bpm = 80.0, bps = bpm / 60.0;
+        const double beats = 1.5;
+        const double startBeat = 8.0, endBeat = startBeat + beats;
+        const double clipSeconds = beats * 60.0 / bpm;      // Project::outputSeconds
+
+        const auto r = ClipFade::resolve (clipSeconds, { 0.05, 1.5 }, ClipFade::defaultAutoSeconds);
+
+        // What `windowFor` would hold without its last line. Computed here, so
+        // that the day the rounding changes this check says the case has gone
+        // stale instead of quietly asserting nothing.
+        const double rawInEnd    = std::min (startBeat + r.in  * bps, endBeat);
+        const double rawOutStart = std::max (endBeat   - r.out * bps, startBeat);
+
+        check (rawInEnd > rawOutStart,
+               "the named split case still reaches the clamp that raises outStart to inEnd");
+
+        const auto w = ClipFade::windowFor (startBeat, endBeat, r, bps);
+        check (w.inEnd <= w.outStart, "and the clamp closes it");
+
+        std::printf ("  split crossing at 80 bpm, 1.5 beats, bar 3: unclamped overlap %.3e beats,"
+                     " clamped %.3e\n", rawInEnd - rawOutStart, w.inEnd - w.outStart);
+    }
+
+    // And the case the comment used to name: one fade filling its clip, over
+    // the spans and tempos the engine can actually produce. It is not that the
+    // crossing is rare here, it is that it cannot happen, so this asserts none
+    // rather than few.
+    {
+        std::mt19937 rng (606u);
+        std::uniform_real_distribution<double> bpmD (20.0, 400.0);      // AudioEngine::setBpm's clamp
+        std::uniform_real_distribution<double> beatsD (0.001, 64.0);
+        std::uniform_real_distribution<double> startD (-5000.0, 5000.0);
+
+        int crossings = 0;
+
+        for (int trial = 0; trial < 200000; ++trial)
+        {
+            const double bpm = bpmD (rng), bps = bpm / 60.0;
+            const double beats = beatsD (rng), startBeat = startD (rng);
+            const double endBeat = startBeat + beats;
+            const double clipSeconds = beats * 60.0 / bpm;
+
+            for (int which = 0; which < 2; ++which)
+            {
+                const ClipFade::Request ask = which == 0 ? ClipFade::Request { 1.0e9, 0.0 }
+                                                         : ClipFade::Request { 0.0, 1.0e9 };
+                const auto r = ClipFade::resolve (clipSeconds, ask, 0.0);
+                const double a = std::min (startBeat + r.in  * bps, endBeat);
+                const double b = std::max (endBeat   - r.out * bps, startBeat);
+                if (a > b)
+                    ++crossings;
+            }
+        }
+
+        check (crossings == 0, "one fade filling its clip never crosses the other end");
+        std::printf ("  one fade filling its clip: %d of 400000 unclamped pairs cross\n", crossings);
+    }
+
+    // The split case across the same sweep, which is where it does happen, so
+    // the two halves of the claim are measured side by side.
+    {
+        std::mt19937 rng (607u);
+        std::uniform_real_distribution<double> bpmD (20.0, 400.0);
+        std::uniform_real_distribution<double> beatsD (0.001, 64.0);
+        std::uniform_real_distribution<double> startD (-5000.0, 5000.0);
+        std::uniform_real_distribution<double> askD (0.0, 40.0);
+
+        int crossings = 0, splits = 0;
+        double worst = 0.0;
+
+        for (int trial = 0; trial < 200000; ++trial)
+        {
+            const double bpm = bpmD (rng), bps = bpm / 60.0;
+            const double beats = beatsD (rng), startBeat = startD (rng);
+            const double endBeat = startBeat + beats;
+            const double clipSeconds = beats * 60.0 / bpm;
+
+            ClipFade::Request ask;
+            ask.in = askD (rng);
+            ask.out = askD (rng);
+
+            const auto r = ClipFade::resolve (clipSeconds, ask, ClipFade::defaultAutoSeconds);
+            if (ask.in + ask.out > clipSeconds)
+                ++splits;
+
+            const double a = std::min (startBeat + r.in  * bps, endBeat);
+            const double b = std::max (endBeat   - r.out * bps, startBeat);
+            if (a > b)
+            {
+                ++crossings;
+                worst = std::max (worst, a - b);
+            }
+
+            // Whatever the rounding did, the window it came out of holds.
+            const auto w = ClipFade::windowFor (startBeat, endBeat, r, bps);
+            check (w.inEnd <= w.outStart, "a split clip's two ramps never overlap");
+        }
+
+        check (crossings > 1000, "the split sweep reaches the clamp it is there to exercise");
+        std::printf ("  split clips: %d of %d splits cross unclamped, worst %.3e beats\n",
+                     crossings, splits, worst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6e. A tempo that is not positive.
+//
+// `windowFor` lists `beatsPerSecond <= 0.0` among the degeneracies it refuses,
+// and nothing reached it: every sweep in this file builds `bps` from a tempo
+// between 20 and 300, so dropping that term from the guard passed the whole
+// file. `AudioEngine::setBpm` clamps to [20, 400], so the guard is defensive
+// rather than load bearing, and a guard nothing exercises is a guard nobody
+// will notice the removal of.
+//
+// The two halves fail differently, which is why both are here. At exactly zero
+// the arithmetic happens to arrive at the same answer the guard does, so only
+// the window's fields distinguish them. Below zero it does not: `inEnd` lands
+// before the clip's own start and the containment the header advertises is
+// gone, while `gainAt` still reads unity everywhere and so cannot see it.
+
+void testNonPositiveTempo()
+{
+    const double startBeat = 12.0, endBeat = 20.0;
+    const auto r = ClipFade::resolve (4.0, { 0.5, 0.75,
+                                             ClipFade::Shape::linear,
+                                             ClipFade::Shape::sCurve }, 0.004);
+
+    for (double bps : { 0.0, -0.5, -2.0, -1.0e9 })
+    {
+        const auto w = ClipFade::windowFor (startBeat, endBeat, r, bps);
+
+        check (w.inStart == startBeat && w.inEnd == startBeat
+               && w.outStart == startBeat && w.outEnd == startBeat,
+               "a tempo that is not positive collapses both ramps onto the clip's start");
+
+        // The invariants the header states for every window, which a negative
+        // tempo breaks if the guard is not there: both ramps forwards, neither
+        // reaching outside the span, and no sample in both.
+        check (w.inStart <= w.inEnd && w.outStart <= w.outEnd,
+               "a non-positive tempo leaves both ramps running forwards");
+        check (w.inEnd <= w.outStart, "a non-positive tempo leaves the two ramps exclusive");
+
+        for (double beat : { startBeat - 5.0, startBeat, 15.0, endBeat, endBeat + 5.0 })
+            check (ClipFade::gainAt (w, beat) == 1.0,
+                   "a non-positive tempo is exactly unity everywhere");
+    }
+
+    // And the shapes survive, because a stopped transport is not a reason to
+    // forget which curve the clip carries.
+    const auto stopped = ClipFade::windowFor (startBeat, endBeat, r, 0.0);
+    check (stopped.inShape == r.inShape && stopped.outShape == r.outShape,
+           "a non-positive tempo keeps the clip's two shapes");
+}
+
+// ---------------------------------------------------------------------------
 // 6c. The abutting join: the automatic fade must be declined where another
 //     clip already meets this one.
 //
@@ -1080,6 +1328,41 @@ void testAbuttingJoin()
             near (ClipFade::gainAt (right, joinBeat), 0.0, 0.0,
                   "the incoming half starts from silence at the join");
             std::printf ("  join granted:  worst gain error %.3f (this is the fault)\n", worst);
+
+            // How wide the hole is, at thresholds rather than at one of them.
+            // The header used to call it "three milliseconds of silence",
+            // which is a figure nothing in this repository produced and which
+            // only holds if -12 dB counts as silence. Measured here so the
+            // sentence has a measurement behind it: the duck is the full 4 ms
+            // of the two ramps, and the part of it that is really silent is
+            // half a millisecond.
+            const double span = 2.0 * autoLen;      // seconds of the two ramps together
+            const int steps = 400000;
+            double under[3] = { 0.0, 0.0, 0.0 };
+            const double thresholds[3] = { 0.5, 0.1, 0.01 };
+
+            for (int i = 0; i < steps; ++i)
+            {
+                const double seconds = -autoLen + span * ((double) i + 0.5) / (double) steps;
+                const double beat    = joinBeat + seconds * bps;
+                const double g = beat < joinBeat ? ClipFade::gainAt (left, beat)
+                                                 : ClipFade::gainAt (right, beat);
+                for (int k = 0; k < 3; ++k)
+                    if (g < thresholds[k])
+                        under[k] += span / (double) steps;
+            }
+
+            std::printf ("  join granted:  below half gain for %.3f ms, below 0.1 for %.3f ms,"
+                         " below 0.01 for %.3f ms\n",
+                         under[0] * 1000.0, under[1] * 1000.0, under[2] * 1000.0);
+
+            // The raised cosine passes a half exactly at the middle of each
+            // ramp, so the two ramps together are under half gain for their
+            // whole length. That is the number the header quotes, and it is a
+            // property of the shape rather than of this geometry.
+            near (under[0] * 1000.0, 4.0, 0.02, "the duck is as wide as the two ramps");
+            check (under[2] * 1000.0 < 1.0,
+                   "the part of the hole that is really silent is under a millisecond");
         }
     }
 
@@ -1268,6 +1551,8 @@ int main()
     testDeclickDecay();
     testResolveProperties();
     testWindowGeometry();
+    testSplitCrossing();
+    testNonPositiveTempo();
     testAbuttingJoin();
     testWindowContainment();
     testTrimAnchoring();
