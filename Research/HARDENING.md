@@ -1,5 +1,43 @@
 # Hardening log
 
+## 2027-01-01: the fade at every clip edge, which nothing had audited
+
+### Status: in progress
+
+### What is being looked at
+
+`Source/ClipFade.h`, 471 lines, and `Tests/ClipFadeTest.cpp`, 1284 of them.
+
+What it is: the ramp at each end of an audio clip. The three shapes and the
+laws each one satisfies, the de-click fade every edge gets whether anybody
+asked for one, the resolution of two requested lengths into what the clip can
+actually carry, the conversion of those lengths into beats, and the gain the
+renderer reads per sample.
+
+### Why this target
+
+The brief's first heading is exhausted: `Fx/Unit.h` remains the only JUCE free
+header in `Source` with no test, and seven previous nights have picked it up
+and put it down for the same recorded reason, which is that nothing in the tree
+includes it. The second and fourth headings point here.
+
+`ClipFade.h` has never been audited. It appears in this log once, in a list of
+test programs somebody else's night happened to run. It is JUCE free, it is
+arithmetic, and unlike `Fx/Unit.h` it is **live**: `AudioEngine.h` and
+`Project.h` both include it, so every audio clip in every playlist and every
+bounce is multiplied by what `gainAt` returns.
+
+It also carries several measured claims and one derivation of its own, which is
+the brief's fourth heading: a table of spectral decay per shape, a bit
+transparency claim about the raised cosine, and two comparisons it calls
+provably dead and load bearing respectively.
+
+### Plan
+
+Mutation test the header against the existing test with exactly `run.sh`'s
+flags, which is the only way to tell a thorough looking 1284 line test from a
+thorough one. Then audit the header itself and every claim in it.
+
 ## 2026-12-31: the driver search and the buffer the studio opens with
 
 ### Status: done, 38 mutations, 36 caught, 2 documented no-ops, one fault found and fixed, and four more found by auditing the fix
