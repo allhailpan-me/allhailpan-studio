@@ -1,5 +1,26 @@
 # Research backlog
 
+## Standing question: deferred on 2027-01-01, one night after the last cut, with the span named
+
+**Not cut, and the count is the reason.** `git rev-list --count v0.18.0..HEAD`
+is 3: the plugin presets (#145), the driver search hardening (#144), and a
+release note. **One of those is a thing the owner would notice.** The v0.17.0
+and v0.18.0 precedent is two user visible changes, and v0.18.0 was published
+yesterday, so a cut tonight would be a release for a single feature the day
+after the last one. The feature is also the one in this tree least able to be
+judged from here: nothing in the sandbox can load a VST3, so saving a preset
+from a real plugin and opening it in another studio has not happened and cannot
+happen here. One more user visible change, or the owner reporting that a preset
+round trips through real hardware, is the trigger.
+
+**The platform evidence is already in hand and is main's own tree.** Branch run
+**53127207319** on `6e4c547` finished completed/success on all four jobs,
+macOS included, and that commit's tree is `038e18d`, byte identical to the tree
+squashed as `4269808`, checked with `git rev-parse` rather than assumed. So
+whoever cuts next does not need to re-run anything for this change. Note that
+macOS took about fifty minutes on that run while the other two finished inside
+twenty, which is the pattern every entry here records.
+
 ## Standing note: v0.18.0 is out and whole, on the first macOS runner it asked for
 
 Published from run **52963626028** on `0cc4644`, dispatched at 12:21:02Z with
