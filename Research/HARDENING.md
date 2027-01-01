@@ -1,5 +1,229 @@
 # Hardening log
 
+## 2027-01-01: the fade at every clip edge, which nothing had audited
+
+### Status: done, 49 mutations, 44 caught, 5 checked no-ops, no fault in the header, three faults above it that this run may not touch
+
+### What was looked at
+
+`Source/ClipFade.h`, 471 lines, and `Tests/ClipFadeTest.cpp`, 1284 of them, plus
+every call site: the one `gainAt` in `AudioEngine::renderAudioClips`,
+`MainComponent::pushArrangement` where the window is built, `Project::resolvedFadeFor`
+and `Project::edgeIsJoined` where the automatic fade is granted or declined, and
+`PlaylistComponent`'s fade handles and shape menu.
+
+What it is: the ramp at each end of an audio clip. Three shapes with a law each,
+the de-click fade every edge gets whether anybody asked for one, the resolution
+of two requested lengths into what the clip can carry, the conversion into beats,
+and the gain the renderer multiplies every sample of every audio clip by, in
+playback and in the bounce alike.
+
+### Why this target
+
+The brief's first heading is exhausted for the eighth time: `Fx/Unit.h` is still
+the only JUCE free header in `Source` with no test and nothing still includes it.
+The second and fourth headings pointed here. `ClipFade.h` had never been audited
+and appeared in this log once, in a list of test programs another night happened
+to run, and unlike `Fx/Unit.h` it is live.
+
+### The header is sound
+
+**No fault was found in the gain arithmetic**, by 49 mutations or by a separate
+auditor pass over the header, the engine's use of it, the project model and the
+playlist. `risingGain`'s three closed forms, the exact endpoints, the two laws,
+the clamping and the non-finite guards, `resolve`'s split rule including the
+clamp-first ratio, `windowFor`'s three clamps and `gainAt`'s two exclusive
+branches all do what they claim.
+
+The auditor swept 400000 geometries over the engine's real conversion route and
+compared `gainAt` against an independent ramp written from the resolved seconds:
+worst disagreement 4.9e-09, and that case is the `endBeat` clamp absorbing the
+conversion round trip at a large `startBeat`, which is the clamp doing its job.
+Playback and export cannot disagree: the window lives in the `Snapshot` and
+`renderOffline` calls the same `renderAudioClips` over it, with `gainAt` applied
+at exactly one place. The picture and the sound cannot disagree either: the
+playlist's `paintFades`, `fadeHandleX` and `maxFadeSeconds` and the arrangement
+push all go through the single `Project::resolvedFadeFor`. And the four things
+rule holds for the four per clip fade fields: saved, loaded, cleared with the
+clips, and in `sameClip` for undo.
+
+### Mutation testing: 49 breakages, 44 caught, 5 checked no-ops
+
+`Research/clip-fade-mutations.py`, kept so the score can be rechecked, with every
+broken copy compiled using exactly `run.sh`'s flags: sanitizers,
+`_GLIBCXX_ASSERTIONS` and `float-cast-overflow` included. The harness fails the
+run on a stale anchor or a replacement that changes nothing, because an unmutated
+file passes and would otherwise be reported as a survivor, and it reports in the
+other direction too: a recorded no-op that starts being caught is a reason in this
+file that has gone stale.
+
+Run against the test as it stood: **42 of 49 caught.** Two survivors are now
+caught and the other five are no-ops, each checked rather than assumed. Three of
+the five are bit identical to the shipped code, and what makes each identical is
+a property the test already asserts, which is the only kind of no-op worth
+trusting:
+
+- The two boundary comparisons in `gainAt`, `<` to `<=` and `>=` to `>`, are
+  identical because `risingGain (s, 1.0)` is exactly 1.0 and `testShapes` pins
+  that. At the instant the two ramps meet, the shipped code and the mutant reach
+  unity by different routes and agree to the bit.
+- Weakening `endBeat <= startBeat` to `<` is identical because at
+  `endBeat == startBeat` the normal path collapses all four bounds onto the start
+  by itself: the lengths are non-negative, so the min picks `endBeat` and the max
+  picks `startBeat`, and the two are equal.
+- The `startBeat` clamp in `windowFor` is dead exactly as the header proves, given
+  non-negative lengths on a non-degenerate span.
+- `out.out` computed as a proportion rather than as the remainder is within a
+  couple of units in the last place, measured over 1.7 million splits. The
+  shipped remainder form overshoots by up to 7.1e-15 as well, because
+  `in + (clip - in)` is not `clip` in floating point either, and `windowFor`'s
+  `max` absorbs whichever it is.
+
+The second survivor now caught is collapsing the degenerate window onto
+`endBeat` instead of `startBeat`. That is a no-op through `gainAt`, since every
+bound takes one value either way, and the header's reason for preferring the
+start turned out to distinguish nothing, which is finding 5 below. It is now
+pinned rather than left free, because a choice nothing asserts is a choice that
+drifts and the next reader cannot tell drift from intent.
+
+### The gap: a tempo that is not positive
+
+`windowFor` lists `beatsPerSecond <= 0.0` among the degeneracies it refuses and no
+sweep in the file ever built one: every `bps` came from a tempo between 20 and 300
+bpm. Dropping that term from the guard passed the whole suite.
+
+`AudioEngine::setBpm` clamps to [20, 400], so it is defensive rather than load
+bearing, and that is the reason it could rot unnoticed. The two halves fail
+differently, which is why `testNonPositiveTempo` checks both: at exactly zero the
+arithmetic arrives at the same window the guard does, so only the fields
+distinguish them; below zero it puts `inEnd` before the clip's own start, which
+breaks the containment the header advertises and which `gainAt` cannot see,
+because it goes on reading unity everywhere.
+
+### Findings: six claims, five of them in comments
+
+**1. The comment on the load bearing clamp named a case in which nothing
+happens.** `windowFor`'s last line raises `outStart` to `inEnd`, and the header
+said removing it "produces overlapping ramps at ordinary places, such as a four
+beat clip forty minutes into a session at 128 bpm". Measured, that case does not
+cross, and not by luck: a clip with one fade filling it resolves the other end to
+zero, which puts `outStart` at exactly `endBeat` while `inEnd` is clamped to
+`endBeat` from below, so no geometry of that shape can cross. **0 of 400000** such
+spans cross over the tempos and lengths the engine can produce.
+
+The crossing needs a clip shorter than the two fades asked for, so that `resolve`
+has split it and both ends are non-zero, each converted back into beats by its own
+multiplication. **34377 of 176598** splits cross unclamped, worst 9.1e-13 beats.
+The comment now says which kind of case reaches the line, and
+`ClipFadeTest::testSplitCrossing` measures both halves with a worked geometry
+behind them: a dotted quarter at 80 bpm two bars in, asking for a 50 ms fade in
+and a fade out longer than the clip, overlaps by 1.8e-15 beats unclamped.
+
+Worth saying what the line actually buys, because the old comment implied audio.
+The overshoot is a fraction of a sample at any rate the studio opens at, so no
+sample is ever multiplied by both ramps in practice. What it protects is the
+window's own invariant, which is what `gainAt` is documented to rely on for its
+two branches being exclusive.
+
+**2. `Project::edgeIsJoined` declines the de-click fade at any sample exact
+abutment, and the comment justifying that asserts something the snap grid
+disproves.** Not fixed here: `Project.h` is changed by open pull requests #77 and
+#79, and this run's brief is to work somewhere else.
+
+`edgeIsJoined` compares position and nothing else. Its doc says "a join that is
+exact was made exact by the studio rather than by hand, and it is the only case
+where the audio either side is continuous", and that two clips dragged to within
+a millisecond "still want de-clicking". Snapping is how clips are placed. At
+120 bpm with snap at one bar, a two second clip at beat 0 ends at beat 4.0
+exactly and anything dropped on the next bar starts at beat 4.0 exactly, so two
+unrelated files meet with both edges declining the automatic fade and `gainAt`
+returning exactly 1.0 on the last sample of one and the first of the other. That
+is a step of up to two full scale with the 6 dB per octave spectrum the header's
+own opening paragraph calls "the click". The auditor measured the trim round trip
+as landing within 1e-13 beats of a snapped target, four orders inside the 1e-6
+tolerance, so dragging an edge flush does it too.
+
+The information to tell the continuous case from the abutting one is already in
+the clip: a `Project::split` join has `o.sample == c.sample` and
+`o.offset + o.length == c.offset`, and neither holds for two different files.
+Nothing checks either. This is the project's recurring shape, a guard defeating
+the feature it guards, and it is not a regression against having no de-click fade
+at all, which is presumably why nothing noticed.
+
+Two narrower cases of the same mechanism, also unfixed and also in `Project.h`:
+a clip whose file has gone missing is dropped by `pushArrangement` but still
+counts as a join, so its neighbour hard cuts into silence, which is the one case
+the de-click fade is unambiguously for; and a take folder counts as a join at its
+nominal `endBeat` even where `buildCompSpans` has clamped the last stretch well
+short of it.
+
+**3. Changing the project's automatic de-click length never marks the project
+dirty.** Not fixed here: `MainComponent.cpp` and `PlaylistComponent.cpp` are both
+changed by open pull request #77.
+
+`autoFadeSeconds` is saved, loaded and reset by `clearAll`, and deliberately
+outside the undo history, which `Project.h` states and which is the sentence that
+makes the missing fourth thing look deliberate. `PlaylistComponent` sets it and
+calls `changed()`, with a comment saying `markDirty` is "left to the same path the
+loop range uses". That path is an explicit per field comparison in
+`MainComponent::changeListenerCallback` with no term for `autoFadeSeconds`, and
+`commit()` cannot see it either because `sameArrangement` compares tracks, clips
+and groove. So: open a project, set the de-click fade to Off, hear the session
+change, get no asterisk, close without a prompt, and reopen with 4 ms back on
+every edge. The loop range's own comment two lines above spells out exactly this
+failure for itself.
+
+**4. Choosing a fade shape at a joined edge creates the hole the flags exist to
+prevent.** Not fixed here: `PlaylistComponent.cpp` is changed by #77.
+
+The shape menu sets `fadeIn = autoFadeSeconds` on an edge with no fade of its
+own, with a comment saying this makes the fade explicit "at the length it was
+already sounding". At a joined edge the length it was already sounding is zero,
+because `autoIn` declined it. A drawn fade is never declined, by design, so this
+turns a declined edge into a 4 ms ramp from silence in the middle of a continuous
+waveform: split a clip, select the right half, right click its left edge, choose
+Equal power. Worst gain error at the join 1.0 of full scale, which is the figure
+`testAbuttingJoin` prints for "this is the fault".
+
+**5. The degenerate branch's reason distinguished nothing.** It said collapsing
+both ramps onto the start is what keeps `inEnd <= outStart` true for a reversed
+span. Collapsing onto the end keeps it equally well, since the branch sets all
+four bounds to one value, and a mutation that does so passes the whole test.
+Corrected to say that one value is what matters, that which one is arbitrary, and
+why the start was picked.
+
+**6. Three smaller claims, corrected.** "Three milliseconds of silence" at a
+granted join came from no measurement in this repository and holds only if -12 dB
+counts as silence: measured through the shipped code, the composite gain is under
+half for the whole 4 ms of the two ramps, under a tenth for 1.6 ms and under a
+hundredth for 0.5 ms, and the test prints all three. The `Window` doc said an
+entry wholly inside the clip is outside both windows, "which is every comped
+stretch but the first and the last", which is true of the 4 ms automatic fade and
+not of a drawn fade seconds long. And the header's Reaper citation claimed two
+quantities per end where Reaper's automatic length is per item and this one is per
+project, so the divergence is now named instead of sitting inside the citation.
+
+### Also: the resolve sweep does not resemble a session
+
+`testResolveProperties` asks for up to 45 seconds of fade on clips as short as
+half a millisecond, so 170780 of its 200000 trials land in the split branch and
+only 4360 reach the de-click path at each end. That is the right distribution for
+finding faults in the split and the wrong one for the geometry a person can
+actually hear, where almost every edge is the 4 ms automatic fade on a clip
+seconds long and the split never runs. A session sized sweep now sits beside it:
+100000 clips between a quarter of a second and five minutes, one edge in ten
+drawn, which splits on 58 of them and asserts that an ordinary edge gets exactly
+four milliseconds and exactly the de-click shape.
+
+### What a later night should pick up
+
+Findings 2, 3 and 4, in that order, once #77 and #79 have merged. Finding 2 is
+the only one of the three that is audible on an ordinary gesture, and it wants a
+decision as well as a fix: declining at a continuous join is right, and at a
+snapped abutment of two unrelated files both answers are poor, since granting puts
+a 4 ms hole in and declining leaves a step. The material for telling the two apart
+is already on the clip.
+
 ## 2026-12-31: the driver search and the buffer the studio opens with
 
 ### Status: done, 38 mutations, 36 caught, 2 documented no-ops, one fault found and fixed, and four more found by auditing the fix
