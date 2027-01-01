@@ -3827,9 +3827,16 @@ private:
         The arithmetic over the locations is in the header with no JUCE around
         it and a test over it; this is the one line per location that knows what
         "Documents" means on this machine, which is the only part that cannot be
-        tested here. Returns an invalid File for a location that does not belong
-        to the platform being compiled, so a table entry can never resolve to
-        somewhere surprising. */
+        tested here.
+
+        NO PLATFORM GUARD IN HERE, and the comment used to claim one. Every base
+        resolves on every platform, so `usrShare` on Windows would evaluate
+        `juce::File ("/usr/share")` and come back as a drive relative path. What
+        keeps that unreachable is upstream: `searchOrder`'s three tables are
+        partitioned by platform and `thisPlatform` picks one, so no base is ever
+        asked for off its own platform. Stated as the property it actually has,
+        because an audit caught the stronger claim and somebody adding a location
+        would have relied on it. */
     static juce::File directoryFor (PluginPreset::Base base)
     {
         using B = PluginPreset::Base;
@@ -3938,6 +3945,14 @@ private:
         // The plugin writes its own preset. The bytes are the reference
         // implementation's, through JUCE, so the file this studio produces is
         // byte for byte the one Cubase would have produced from the same state.
+        //
+        // TAKEN NOW RATHER THAN WHEN THE DIALOG CLOSES, which is the same rule
+        // `duplicateFx` states: what is saved is the effect as it was when the
+        // user asked. A dialog can be open for a while and a knob can move
+        // while it is, so the two differ; this way the refusals below happen
+        // before somebody has typed a filename rather than after, and what
+        // lands in the file is the sound they were listening to when they
+        // reached for Save.
         const auto bytes = client->getPreset();
 
         if (bytes.getSize() == 0)
@@ -3957,9 +3972,20 @@ private:
 
         if (problem != PluginPreset::Problem::none)
         {
-            refusePreset (title, juce::String ("The settings this plug-in produced are not a "
-                                               "valid preset, so they were not written. ")
-                                     + PluginPreset::describe (problem));
+            // A VST3 with nothing to remember is its own case and gets its own
+            // sentence. storeComponentState passes getState through a check that
+            // accepts kNotImplemented, so an analyser or a utility plugin
+            // produces a perfectly formed preset with an empty component chunk.
+            // There is nothing to save, which is worth saying plainly rather
+            // than through a sentence about an invalid file.
+            const bool nothingToSave = problem == PluginPreset::Problem::emptyComponentState
+                                    || problem == PluginPreset::Problem::noComponentState;
+
+            refusePreset (title, nothingToSave
+                                   ? juce::String ("This plug-in has no settings to save.")
+                                   : juce::String ("The settings this plug-in produced are not a "
+                                                   "valid preset, so they were not written. ")
+                                         + PluginPreset::describe (problem));
             return;
         }
 
@@ -3973,7 +3999,18 @@ private:
 
         folder.createDirectory();
 
-        const auto suggested = folder.getChildFile (name + "." + PluginPreset::kExtension);
+        // LEGALISED, because getChildFile reads its argument as a path. A plugin
+        // reporting "A/B Comp" would otherwise open the dialog on a subdirectory
+        // that does not exist, and one reporting "Pro:Q 3" would name a Windows
+        // file that cannot be created, so somebody presses Save on the dialog's
+        // own default and is told only that it could not be written. The folder
+        // was already legalised one function up and the filename was not, which
+        // an audit caught. Ardour legalises the preset name too, in
+        // VST3PI::save_state.
+        const auto safeName = juce::String (PluginPreset::legalise (name.toStdString()));
+        const auto leaf = (safeName.isEmpty() ? juce::String ("Preset") : safeName)
+                            + "." + PluginPreset::kExtension;
+        const auto suggested = folder.getChildFile (leaf);
 
         presetChooser = std::make_unique<juce::FileChooser> ("Save a preset for " + name, suggested,
                                                             juce::String ("*.") + PluginPreset::kExtension);
@@ -4059,6 +4096,18 @@ private:
 
         const auto title = "Couldn't load " + file.getFileName();
 
+        // Asked again here, not only when the menu was built. A file dialog can
+        // be open for as long as somebody takes to find a preset, and a bounce
+        // started meanwhile would otherwise have this change a plugin partway
+        // through the render. See the menu for what that costs.
+        if (engine.isRenderingOffline())
+        {
+            refusePreset (title, "A mixdown is being exported. Loading a preset now would change "
+                                 "the plug-in partway through the file. Try again once it has "
+                                 "finished.");
+            return;
+        }
+
         // A ceiling before the file is read into memory rather than after. A
         // preset is a plugin's parameters and nothing here has ever been more
         // than a few kilobytes; a quarter of a gigabyte is far above anything
@@ -4100,19 +4149,27 @@ private:
         // serialisation on a deliberate user action and it keeps this file free
         // of the SDK, and what it compares is the identity the plugin itself
         // writes, which is the one a saved preset would have carried.
+        //
+        // THE HEADER ONLY, through readClassId rather than read. Running the
+        // plugin's own preset through the whole file check asks the wrong
+        // question of it: a VST3 with no persistent state writes a valid preset
+        // with an empty component chunk, so read would report
+        // emptyComponentState and this would refuse every preset load for such
+        // a plugin while its class ID sat correctly in bytes 8 to 39. An audit
+        // found that, and the answer is to ask only what is being asked.
         const auto own = client->getPreset();
-        PluginPreset::Contents mine;
+        std::array<char, (std::size_t) PluginPreset::kClassIdSize> mine {};
 
         if (own.getSize() == 0
-            || PluginPreset::read ((const unsigned char*) own.getData(),
-                                   (long long) own.getSize(), mine) != PluginPreset::Problem::none)
+            || PluginPreset::readClassId ((const unsigned char*) own.getData(),
+                                          (long long) own.getSize(), mine) != PluginPreset::Problem::none)
         {
             refusePreset (title, "This plug-in didn't say which plug-in it is, so the preset "
                                  "couldn't be checked against it.");
             return;
         }
 
-        if (! PluginPreset::classIdMatches (contents.classId.data(), mine.classId.data()))
+        if (! PluginPreset::classIdMatches (contents.classId.data(), mine.data()))
         {
             refusePreset (title, PluginPreset::describe (PluginPreset::Problem::wrongPlugin));
             return;
@@ -4143,12 +4200,30 @@ private:
         // can read still holds its pre preset value while the plugin sounds
         // like the preset.
         //
-        // That is not cosmetic here. applyModulation treats a parameter that
-        // does not match what it last wrote as somebody else having moved it
-        // and adopts it as the new base; read through a stale cache it sees no
-        // movement at all and carries on writing from the old base, so a
-        // modulated parameter would be dragged back off the preset a block
-        // later.
+        // WHAT THAT CACHE ACTUALLY FEEDS, corrected after an audit, because the
+        // first version of this comment named a mechanism that cannot run here.
+        // It said a stale cache would let applyModulation drag a modulated
+        // parameter back off the preset. applyModulation iterates channelSlots
+        // only and matches only AutoTargetKind::channelParam, and FxSlot carries
+        // no modulation members at all, so no modulator can reach an insert
+        // effect's parameters, which is the only place these commands are
+        // offered. Automation is not affected either: applyCurve compares
+        // against the engine's own lastAuto and never against getValue.
+        //
+        // What the stale cache really costs is every readout: the generic
+        // parameter editor that a plugin with no interface of its own is shown
+        // through, the value an automation lane displays, modulation learn, and
+        // MIDI remote takeover, which decides what a hardware fader has to pass
+        // through by comparing against the parameter it is mapped to. All four
+        // would be reading numbers the plugin no longer holds. Visible, and
+        // worth two state calls.
+        //
+        // One limit on it, which is JUCE's rather than this studio's:
+        // appendStateFrom appends the IComponent element only when getState
+        // returns kResultTrue, and setStateInformation reaches the rescan only
+        // when that element is present. So for a plugin whose getState does not
+        // answer, the rescan is skipped in silence and those four readouts stay
+        // stale. Nothing here can do better without the Steinberg headers.
         //
         // getStateInformation reads live from the component and the controller,
         // so the bytes going back in are the preset's own and the plugin's state
@@ -4296,20 +4371,38 @@ private:
         // that is addressed by insert and slot.
         menu.addSeparator();
 
-        // Why this can be unavailable, said rather than left to fail. The
-        // commands go through JUCE's VST3 extension, so a plugin that is not a
-        // VST3 has no preset format to be saved in. PAN One is the one that
-        // reaches this: it is loaded through the studio's internal plugin
-        // format so that it behaves like any other plugin everywhere else, and
-        // it carries its own presets in its own panel.
+        // Why this can be unavailable, said rather than left to fail, and said
+        // accurately. The commands go through JUCE's VST3 extension, so they
+        // cover hosted VST3s and nothing else. An earlier version of this said
+        // PAN One was the only plugin that reached the message and that such a
+        // plugin "keeps its presets in its own panel", which an audit showed is
+        // wrong on two of the three platforms: CMakeLists turns on AU hosting
+        // on macOS and LV2 hosting on Linux, and getVST3Client is null for both,
+        // so every Audio Unit and every LV2 would have been told something
+        // untrue about where its presets are. Scope rather than impossibility:
+        // JUCE exposes getAudioUnitClient and VSTClient::saveToFXBFile, and
+        // reaching them is a job of its own.
         auto* presetPlugin = engine.getFx (selected, slot);
-        const bool canPreset = presetPlugin != nullptr
-                            && presetPlugin->getVST3Client() != nullptr;
+        const bool isVst3 = presetPlugin != nullptr && presetPlugin->getVST3Client() != nullptr;
 
-        if (! canPreset)
+        // AND NOT DURING A BOUNCE. renderOffline holds the graph lock for the
+        // whole of a render, on its own thread, while the mixer stays live, so
+        // this is the one path in the studio that could change what a plugin
+        // does in the middle of one: the file would carry the old settings up to
+        // the moment of the load and the new ones after it, with nothing to say
+        // so, and exporting again would give a different file. That is the
+        // playback against export divergence CLAUDE.md calls among the worst
+        // bugs a studio can have, and every other path that changes a plugin
+        // takes the graph lock and so waits for the render instead. Refused
+        // here, and again at the moment of applying, because a file dialog can
+        // be open for minutes and a bounce can start while it is.
+        const bool bouncing = engine.isRenderingOffline();
+
+        if (! isVst3 || bouncing)
         {
-            menu.addItem (499, missing ? "This effect is not installed, so it has no presets"
-                                       : "This plug-in keeps its presets in its own panel",
+            menu.addItem (499, missing    ? "This effect is not installed, so it has no presets"
+                                 : bouncing ? "Presets are not available while a mixdown is exporting"
+                                            : "Presets are only available for VST3 plug-ins",
                           false, false);
         }
         else

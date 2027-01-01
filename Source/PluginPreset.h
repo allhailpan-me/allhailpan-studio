@@ -245,7 +245,8 @@ namespace PluginPreset
 
         const auto* list = data + listOffset;
 
-        if (list[0] != 'L' || list[1] != 'i' || list[2] != 's' || list[3] != 't')
+        if (list[0] != kChunkList[0] || list[1] != kChunkList[1]
+            || list[2] != kChunkList[2] || list[3] != kChunkList[3])
             return Problem::noChunkList;
 
         const std::int32_t count = readInt32 (list + 4);
@@ -286,6 +287,18 @@ namespace PluginPreset
             // ascending by offset: that is a property of how files are written
             // rather than a rule a reader may hold somebody to, and refusing on
             // it would reject a file that is perfectly safe to read.
+            // THE ORDER OF THESE FOUR IS LOAD BEARING, which mutation testing
+            // established rather than the author. `chunk.offset > size` is
+            // redundant today: the two clauses in front of it short circuit
+            // first, so by the time the subtraction runs the offset is at least
+            // the header size and the size is not negative, and the last clause
+            // is then true for any offset past the end. Removing it changes
+            // nothing, which is why it reads as dead weight. Reordering it is a
+            // different matter: with `chunk.offset < kHeaderSize` moved after
+            // the subtraction, an offset of INT64_MIN evaluates
+            // `size - INT64_MIN` and that is signed overflow, which the
+            // sanitized suite catches and a release build does not. Defensive
+            // redundancy that is only redundant because of where it sits.
             if (chunk.offset < kHeaderSize || chunk.size < 0
                 || chunk.offset > size || chunk.size > size - chunk.offset)
                 return Problem::chunkOutOfRange;
@@ -309,6 +322,45 @@ namespace PluginPreset
             parsed.classId[(std::size_t) i] = (char) data[kHeaderIdSize + kVersionSize + i];
 
         out = parsed;
+        return Problem::none;
+    }
+
+    /** Reads only the class ID out of a preset, checking just enough of the
+        file to know the field is where it should be and is a class ID at all.
+
+        Separate from `read` because the two questions are different and
+        conflating them reports the wrong refusal. Asking "whose preset is
+        this" of a plugin's own freshly written preset must not be refused for
+        the reasons a *file* is refused: a VST3 with no persistent state, which
+        an analyser or a utility plugin is, writes a structurally valid preset
+        with a zero length component chunk, because
+        `PresetFile::storeComponentState` passes `getState` through a `verify`
+        that accepts `kNotImplemented`. Run through `read`, such a plugin comes
+        back `emptyComponentState`, and a caller using that to learn the
+        plugin's identity would refuse every preset load for it while the 32
+        characters sat correctly in bytes 8 to 39. An audit found exactly that.
+
+        So this checks the header and nothing past it. The chunk list is not
+        consulted, because the class ID does not live there. */
+    inline Problem readClassId (const unsigned char* data, long long size,
+                                std::array<char, (std::size_t) kClassIdSize>& out) noexcept
+    {
+        if (data == nullptr || size < kHeaderSize)
+            return Problem::tooShort;
+
+        if (data[0] != 'V' || data[1] != 'S' || data[2] != 'T' || data[3] != '3')
+            return Problem::notAPreset;
+
+        if (readInt32 (data + kHeaderIdSize) != kFormatVersion)
+            return Problem::unknownVersion;
+
+        for (long long i = 0; i < kClassIdSize; ++i)
+            if (! isHexDigit ((char) data[kHeaderIdSize + kVersionSize + i]))
+                return Problem::badClassId;
+
+        for (long long i = 0; i < kClassIdSize; ++i)
+            out[(std::size_t) i] = (char) data[kHeaderIdSize + kVersionSize + i];
+
         return Problem::none;
     }
 
@@ -429,6 +481,18 @@ namespace PluginPreset
             table = linuxTable;
             n = (int) (sizeof (linuxTable) / sizeof (linuxTable[0]));
         }
+
+        // A table that outgrew the cap would be truncated here in silence, and
+        // a location never searched is a preset that exists and is not found,
+        // which is the failure this function's own comment is about. Asserted
+        // rather than tested, because the sizes are known at compile time and a
+        // test derives its own bound from this function and so cannot see it.
+        static_assert (sizeof (windows) / sizeof (windows[0]) <= (std::size_t) kMaxLocations,
+                       "the Windows preset locations do not fit in kMaxLocations");
+        static_assert (sizeof (mac) / sizeof (mac[0]) <= (std::size_t) kMaxLocations,
+                       "the macOS preset locations do not fit in kMaxLocations");
+        static_assert (sizeof (linuxTable) / sizeof (linuxTable[0]) <= (std::size_t) kMaxLocations,
+                       "the Linux preset locations do not fit in kMaxLocations");
 
         if (out == nullptr || capacity <= 0)
             return 0;

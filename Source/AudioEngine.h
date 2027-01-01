@@ -1122,13 +1122,16 @@ public:
         an automated parameter then goes back to its lane, which is what every
         reference does with a preset loaded under a curve.
 
-        MODULATION IS DELIBERATELY NOT RESET HERE, and that is not an omission.
-        `applyModulation` already takes a parameter that does not match what it
-        last wrote as somebody else having moved it and adopts it as the new
-        base, so it heals itself on the next block. What it needs instead is for
-        the host side parameter cache to be telling the truth when it reads it,
-        which is the caller's other job and is why the two are documented
-        together at the call site.
+        NOTHING IS DONE ABOUT MODULATION HERE BECAUSE THERE IS NOTHING TO DO.
+        An earlier version of this said modulation heals itself on the next
+        block, which is true of `applyModulation` and beside the point: it
+        iterates `channelSlots` only and matches only
+        `AutoTargetKind::channelParam`, and `FxSlot` carries no modulation
+        members at all, so no modulator can reach an insert effect's parameters.
+        The day one can, this comment is wrong and the reset belongs here.
+        Corrected after an audit, and left stated rather than deleted, because a
+        comment reasoning correctly about a mechanism that does not run is how
+        the next person deletes the part that does.
 
         Under the graph lock because the audio thread is what reads this, and
         holding it for a fill of an existing vector allocates nothing, which is
