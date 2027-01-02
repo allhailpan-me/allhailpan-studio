@@ -31,6 +31,37 @@ Licensed under AGPL-3.0. The name and logo are excluded, see TRADEMARKS.md.
 
 ## Since v0.18.0
 
+**And now the whole chain can leave with it.**
+
+Saving one plugin is below and is the smaller half. What you actually build is
+not one plugin: a vocal chain is four of them in an order, two blended and one
+bypassed, and that arrangement still only existed inside one project file.
+There is a Chain button at the top of the effect rack now, and it offers three
+things: save the effects on this strip as a chain, load a chain in place of
+them, or add a chain after them. Two items rather than one because studios
+disagree about which a plain "load" means, and finding out afterwards is not a
+way to learn it. They go in Documents, under ALLHAILPAN Studio, in a folder
+called Effect Chains, so they are somewhere you can back up or copy to another
+machine.
+
+The thing worth knowing is what happens when a chain asks for an effect that is
+not here. The slot is kept, not skipped. It sits in the rack saying it is
+missing, with everything after it still in its own slot and the settings of the
+missing one held in full, so installing the plugin and opening the project
+again brings it back exactly as it was. Skipping it would slide every effect
+after it up one, which is a chain that loads and plays and has the de-esser
+where the compressor was, and nothing about it would look wrong. The studio
+also tells you which ones they were instead of leaving you to work it out from
+red rows.
+
+One limit, and it is the one that would have annoyed you first. A chain carried
+to a different computer holds all of its slots even where you do have the
+plugins installed, because the file records where each plugin lived on the
+machine that saved it and this loader cannot yet look them up by name the way
+opening a project does. Nothing is lost when that happens: save the project and
+open it again and all of them come back. Fixing it properly is the next thing
+on this.
+
 **A tone you dial in can leave the song it was made in.**
 
 Until now a plugin's settings lived inside one project file and nowhere else.
