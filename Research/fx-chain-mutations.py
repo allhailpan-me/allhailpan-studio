@@ -234,6 +234,23 @@ MUTATIONS = [
      '            seen[slot] = true;',
      '            seen[slot] = true;'),
 
+    ('slots may descend', 'the ascending rule, so a hand edited file reverses the chain',
+     "            if (i > 0 && slot <= chain.entries[i - 1].slot)\n"
+     "                return Problem::unsortedSlots;",
+     "            (void) 0;"),
+
+    ('the first pair is not checked for order', 'the ascending rule, off by one',
+     "            if (i > 0 && slot <= chain.entries[i - 1].slot)",
+     "            if (i > 1 && slot <= chain.entries[i - 1].slot)"),
+
+    ('the order rule is the wrong way round', 'the comparison, which then refuses every real chain',
+     "            if (i > 0 && slot <= chain.entries[i - 1].slot)",
+     "            if (i > 0 && slot >= chain.entries[i - 1].slot)"),
+
+    ('the order rule looks at the next entry', 'the neighbour, which is a read past the count',
+     "            if (i > 0 && slot <= chain.entries[i - 1].slot)",
+     "            if (slot <= chain.entries[i + 1].slot)"),
+
     ('a deeper rack\'s chain is accepted', 'the check that every slot is in this rack',
      '            if (slot >= rackSlots)\n'
      '                return Problem::slotPastRack;',

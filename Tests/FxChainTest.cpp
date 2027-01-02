@@ -444,6 +444,18 @@ void checkValidation()
     check (FxChain::validate (swapped, kSlots) == P::unsortedSlots,
            "a chain with one pair out of order was accepted");
 
+    // AND A FILE WHOSE ONLY OUT OF ORDER PAIR IS ITS FIRST ONE. Both cases
+    // above are violated somewhere in the middle as well, so a rule that
+    // started comparing at the second pair instead of the first passed them
+    // both: a mutation of exactly that survived until this case was added.
+    FxChain::Chain firstPair;
+    firstPair.count = 3;
+    firstPair.entries[0].slot = 3;
+    firstPair.entries[1].slot = 1;
+    firstPair.entries[2].slot = 5;
+    check (FxChain::validate (firstPair, kSlots) == P::unsortedSlots,
+           "a chain out of order only in its first pair was accepted");
+
     // The ascending rule must not refuse an ordinary chain, including one that
     // runs over every slot and one of a single entry.
     check (FxChain::validate (chainFromMask (0xffu), kSlots) == P::none,
