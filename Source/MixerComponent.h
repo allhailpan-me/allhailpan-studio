@@ -2,10 +2,13 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "AudioEngine.h"
 #include "PluginPreset.h"
+#include "FxChain.h"
+#include "ProjectIO.h"
 #include "AhpLookAndFeel.h"
 #include "ControlText.h"
 #include "SendLevel.h"
 #include <map>
+#include <vector>
 #include <set>
 
 // What a MIDI remote mapping is called on screen. Here rather than in
@@ -109,6 +112,18 @@ public:
         rackTitle.setFont (juce::FontOptions (15.0f, juce::Font::bold));
         rackTitle.setColour (juce::Label::textColourId, Ahp::bone);
         addAndMakeVisible (rackTitle);
+
+        // On the rack rather than on a slot, because a chain is the rack and
+        // because the most ordinary thing somebody does with one is load it
+        // onto a strip that has nothing in it yet: a slot menu only opens on a
+        // slot that holds an effect, so the empty rack could not be reached
+        // from one at all.
+        chainButton.setWantsKeyboardFocus (false);
+        chainButton.setMouseClickGrabsKeyboardFocus (false);
+        chainButton.setColour (juce::TextButton::buttonColourId, Ahp::panel3);
+        chainButton.setTooltip ("Save or load the whole effect chain on this insert");
+        chainButton.onClick = [this] { showChainMenu(); };
+        addAndMakeVisible (chainButton);
 
         for (int k = 0; k < kNumFxSlots; ++k)
         {
@@ -951,7 +966,16 @@ public:
         rackArea = rack;
 
         rack.reduce (12, 12);
-        rackTitle.setBounds (rack.removeFromTop (24));
+        {
+            // The title strip, shared. 58 is enough for "Chain" at this font
+            // and leaves the narrowest rack 146 for the insert's name, which
+            // is already elided at that width for the reason the slot row's
+            // own note gives.
+            auto titleRow = rack.removeFromTop (24);
+            chainButton.setBounds (titleRow.removeFromRight (58).reduced (0, 2));
+            titleRow.removeFromRight (6);
+            rackTitle.setBounds (titleRow);
+        }
         rack.removeFromTop (8);
         for (int k = 0; k < kNumFxSlots; ++k)
         {
@@ -4250,6 +4274,549 @@ private:
 
     std::unique_ptr<juce::FileChooser> presetChooser;
 
+    //=========================================================================
+    // EFFECT CHAINS
+    //
+    // A preset for one plugin is a `.vstpreset` and is above. This is the tier
+    // above that: the whole rack, which is what a person actually builds. A
+    // vocal chain is four plugins in an order, two of them blended and one
+    // bypassed, and before this it existed inside one `.ahp` file and nowhere
+    // else, so carrying it to the next song meant opening the old project and
+    // rebuilding the rack slot by slot.
+    //
+    // What a chain carries, what it deliberately leaves out, where the
+    // behaviour comes from and why a missing plugin keeps its slot are all in
+    // `FxChain.h`, with the manual sections they were taken from. What is here
+    // is the three things only this class can do: see the whole of which slots
+    // are spoken for, turn the rack into elements and back, and ask for the
+    // plugins.
+    //=========================================================================
+
+    /** Where a chain lives.
+
+        The studio's own folder, because the format is the studio's own: there
+        is nowhere sanctioned to file one, the way `PluginPreset` has
+        `$COMPANY/$PLUGIN-NAME` to file a `.vstpreset` in. Beside the autosave,
+        under the same `ALLHAILPAN Studio` folder in Documents that
+        `ProjectIO::autosaveFile` already uses, so everything this studio keeps
+        for a person is in one place they can back up. Both references that
+        name a location do the same thing: REAPER keeps chains in `FXChains`
+        under its resource path, Cubase in `FX Chain Presets` under Documents
+        or Library. */
+    static juce::File chainFolder (bool forWriting)
+    {
+        auto folder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                          .getChildFile ("ALLHAILPAN Studio")
+                          .getChildFile (FxChain::kFolderName);
+
+        if (forWriting)
+            folder.createDirectory();
+
+        return folder;
+    }
+
+    static void refuseChain (const juce::String& title, const juce::String& why)
+    {
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                          .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                          .withTitle (title)
+                                          .withMessage (why)
+                                          .withButton ("OK"),
+                                      nullptr);
+    }
+
+    /** Whether anything about the rack may be changed from here at all.
+
+        The same refusal the per plugin presets carry and for the same reason:
+        `renderOffline` holds the graph lock for the whole of a render on its
+        own thread while the mixer stays live, so a chain loaded into the
+        middle of a bounce would put the old rack in the file up to that moment
+        and the new one after it, with nothing to say so, and exporting again
+        would give a different file. That is the playback against export
+        divergence CLAUDE.md calls among the worst bugs a studio can have.
+
+        Asked at the menu and again at the moment of applying, because a file
+        dialog can be open for minutes and a bounce can start while it is. */
+    bool chainChangesRefused (juce::String& why) const
+    {
+        if (engine.isRenderingOffline())
+        {
+            why = "Effect chains aren't available while a mixdown is exporting.";
+            return true;
+        }
+
+        return false;
+    }
+
+    /** The rack, as elements. */
+    void saveChain (int insertIndex)
+    {
+        if (! juce::isPositiveAndBelow (insertIndex, kNumInserts))
+            return;
+
+        const auto title = juce::String ("Couldn't save the effect chain");
+
+        juce::String why;
+        if (chainChangesRefused (why))
+        {
+            refuseChain (title, why);
+            return;
+        }
+
+        auto& ctl = engine.insert (insertIndex);
+
+        auto root = std::make_unique<juce::XmlElement> (FxChain::kRootTag);
+        root->setAttribute ("version", FxChain::kFormatVersion);
+
+        int written = 0;
+
+        for (int k = 0; k < kNumFxSlots; ++k)
+        {
+            auto* plugin = engine.getFx (insertIndex, k);
+
+            // A plugin this computer does not have is saved as well, verbatim.
+            // That is Ardour's stated guarantee for the same situation, and
+            // leaving such a slot out would be this feature's own worst fault
+            // arriving at save time instead of load time: the chain would come
+            // back one effect short and every effect after it one slot early.
+            std::shared_ptr<juce::XmlElement> missing;
+            if (auto it = project.missingFx.find (insertIndex * kNumFxSlots + k);
+                it != project.missingFx.end())
+                missing = it->second;
+
+            if (plugin == nullptr && missing == nullptr)
+                continue;
+
+            auto* slot = root->createNewChildElement (FxChain::kSlotTag);
+            slot->setAttribute ("slot", k);
+            slot->setAttribute ("bypass", ctl.bypass[(size_t) k].load() ? 1 : 0);
+
+            // Written only when there is any, exactly as `ProjectIO` writes the
+            // same attribute, so that an ordinary slot carries no attribute and
+            // an absent one reads as the whole of the processed signal. See
+            // `FxChain::defaultDry` for the trap on the other side of this.
+            if (ctl.fxDry[(size_t) k].load() > SlotMix::noDry)
+                slot->setAttribute ("dry", (double) ctl.fxDry[(size_t) k].load());
+
+            ProjectIO::writePlugin (*slot, plugin, missing);
+            ++written;
+        }
+
+        if (written == 0)
+        {
+            refuseChain (title, "This insert has no effects in it yet.");
+            return;
+        }
+
+        auto name = ctl.name;
+        if (name.isEmpty())
+            name = insertIndex == 0 ? "Master" : "Insert " + juce::String (insertIndex);
+
+        // LEGALISED, for the reason the per plugin preset's own note gives:
+        // getChildFile reads its argument as a path, so an insert somebody has
+        // named "Gtr/Vox" would otherwise open the dialog on a subdirectory
+        // that does not exist. Reused rather than written again, because two
+        // legalisers would be two answers to the same question.
+        const auto safeName = juce::String (PluginPreset::legalise (name.toStdString()));
+        const auto leaf = (safeName.isEmpty() ? juce::String ("Chain") : safeName)
+                            + "." + FxChain::kExtension;
+
+        chainChooser = std::make_unique<juce::FileChooser> ("Save the effects on " + name + " as a chain",
+                                                            chainFolder (true).getChildFile (leaf),
+                                                            juce::String ("*.") + FxChain::kExtension);
+
+        // Shared rather than copied into a string, so the bytes that reach the
+        // file are written by the same `writeTo` a project is written by.
+        const std::shared_ptr<juce::XmlElement> shared (std::move (root));
+
+        chainChooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                       | juce::FileBrowserComponent::canSelectFiles
+                                       | juce::FileBrowserComponent::warnAboutOverwriting,
+                                   [shared, title] (const juce::FileChooser& fc)
+        {
+            auto file = fc.getResult();
+
+            if (file == juce::File())
+                return;             // cancelled
+
+            // Put back rather than trusted from the dialog, for the reason the
+            // preset's own note gives: a chain saved with no suffix is a file
+            // this studio's own filter will not list, so it is on disk and
+            // invisible.
+            if (! file.hasFileExtension (FxChain::kExtension))
+                file = file.withFileExtension (FxChain::kExtension);
+
+            file.getParentDirectory().createDirectory();
+
+            // Through a temporary and then a swap, the way `ProjectIO::save`
+            // writes a project, so a write that fails part way leaves the
+            // chain that was there rather than a truncated one that looks
+            // saved and will not load.
+            juce::TemporaryFile temp (file);
+            {
+                juce::FileOutputStream out (temp.getFile());
+                if (! out.openedOk())
+                {
+                    refuseChain (title, "Couldn't write " + file.getFullPathName());
+                    return;
+                }
+
+                {
+                    juce::GZIPCompressorOutputStream zipped (out, 6);
+                    shared->writeTo (zipped);
+                    zipped.flush();
+                }
+
+                out.flush();
+
+                if (out.getStatus().failed())
+                {
+                    refuseChain (title, out.getStatus().getErrorMessage());
+                    return;
+                }
+            }
+
+            if (! temp.overwriteTargetFileWithTemporary())
+                refuseChain (title, "Couldn't replace " + file.getFullPathName()
+                                        + ". Is it open somewhere else?");
+        });
+    }
+
+    /** One slot of a file, paired with the element the plugin comes out of.
+
+        The arithmetic in `FxChain.h` knows nothing about plugins, so the
+        element travels beside the entry rather than inside it. */
+    struct ChainSlot
+    {
+        std::unique_ptr<juce::XmlElement> hosted;
+        bool  bypassed = false;
+        float dry      = FxChain::defaultDry();
+    };
+
+    void loadChain (int insertIndex, FxChain::Mode mode)
+    {
+        if (! juce::isPositiveAndBelow (insertIndex, kNumInserts))
+            return;
+
+        const auto title = juce::String ("Couldn't load the effect chain");
+
+        juce::String why;
+        if (chainChangesRefused (why))
+        {
+            refuseChain (title, why);
+            return;
+        }
+
+        // Opened on the studio's own folder when there is one, and on Documents
+        // when there is not. Nothing is created by browsing: a folder made as a
+        // side effect of opening a dialog is a folder somebody did not ask for,
+        // and a chain that came from somewhere else is a perfectly ordinary
+        // thing to load.
+        auto startIn = chainFolder (false);
+        if (! startIn.isDirectory())
+            startIn = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+
+        chainChooser = std::make_unique<juce::FileChooser> ("Choose an effect chain", startIn,
+                                                            juce::String ("*.") + FxChain::kExtension);
+
+        juce::Component::SafePointer<MixerComponent> safe (this);
+
+        chainChooser->launchAsync (juce::FileBrowserComponent::openMode
+                                       | juce::FileBrowserComponent::canSelectFiles,
+                                   [safe, insertIndex, mode, title] (const juce::FileChooser& fc)
+        {
+            if (safe == nullptr)
+                return;
+
+            const auto file = fc.getResult();
+            if (file == juce::File() || ! file.existsAsFile())
+                return;             // cancelled
+
+            safe->applyChainFile (file, insertIndex, mode, title);
+        });
+    }
+
+    /** Reads a chain file and carries it out.
+
+        Separate from the dialog so that everything after the file is chosen is
+        one function a reader can follow: read, refuse or plan, empty, then ask
+        for the plugins. */
+    void applyChainFile (const juce::File& file, int insertIndex, FxChain::Mode mode,
+                         const juce::String& title)
+    {
+        juce::String why;
+        if (chainChangesRefused (why))      // asked again: see chainChangesRefused
+        {
+            refuseChain (title, why);
+            return;
+        }
+
+        std::unique_ptr<juce::XmlElement> root;
+        {
+            juce::FileInputStream in (file);
+            if (! in.openedOk())
+            {
+                refuseChain (title, "Couldn't open " + file.getFullPathName());
+                return;
+            }
+
+            juce::GZIPDecompressorInputStream unzipped (&in, false);
+            root = juce::parseXML (unzipped.readEntireStreamAsString());
+        }
+
+        if (root == nullptr)
+            root = juce::parseXML (file);   // uncompressed, in case someone edited it by hand
+
+        if (root == nullptr || ! root->hasTagName (FxChain::kRootTag))
+        {
+            refuseChain (title, file.getFileName() + ": "
+                                    + FxChain::describe (FxChain::Problem::notAChain) + ".");
+            return;
+        }
+
+        if (root->getIntAttribute ("version", 1) > FxChain::kFormatVersion)
+        {
+            refuseChain (title, file.getFileName() + ": "
+                                    + FxChain::describe (FxChain::Problem::unknownVersion) + ".");
+            return;
+        }
+
+        FxChain::Chain chain;
+        std::vector<ChainSlot> slotsFromFile;
+
+        for (auto* e : root->getChildWithTagNameIterator (FxChain::kSlotTag))
+        {
+            auto* hosted = e->getChildByName (ProjectIO::hostedTag);
+
+            // A slot with no plugin element in it is not a slot. Skipped rather
+            // than refused, because the count it would leave behind is caught
+            // by the validation below: a file of nothing but such slots reports
+            // that it holds no effects, which is the true thing to say about
+            // it.
+            if (hosted == nullptr)
+                continue;
+
+            // Counted before it is written, so a file claiming more slots than
+            // a rack has cannot write past the end of the array on the way to
+            // being refused for it.
+            if (chain.count >= FxChain::kMaxEntries)
+            {
+                refuseChain (title, file.getFileName() + ": "
+                                        + FxChain::describe (FxChain::Problem::tooManySlots) + ".");
+                return;
+            }
+
+            ChainSlot slot;
+            slot.hosted    = std::make_unique<juce::XmlElement> (*hosted);
+            slot.bypassed  = e->getBoolAttribute ("bypass");
+            slot.dry       = FxChain::sanitiseDry (e->getDoubleAttribute ("dry",
+                                                                         (double) FxChain::defaultDry()));
+
+            chain.entries[chain.count].slot     = e->getIntAttribute ("slot", -1);
+            chain.entries[chain.count].bypassed = slot.bypassed;
+            chain.entries[chain.count].dry      = slot.dry;
+            ++chain.count;
+
+            slotsFromFile.push_back (std::move (slot));
+        }
+
+        // THE WHOLE OF THE DECISION, MADE BEFORE ONE PLUGIN IS ASKED TO START.
+        // That order is the feature: a landing worked out after a plugin failed
+        // would be a landing that depends on what this computer happens to
+        // have installed, which is how a chain comes back with its effects one
+        // slot early. See FxChain.h.
+        const auto plan = FxChain::plan (chain, rackFor (insertIndex), mode);
+
+        if (! plan.ok())
+        {
+            refuseChain (title, file.getFileName() + ": " + FxChain::describe (plan.problem) + ".");
+            return;
+        }
+
+        // Emptied first, through the same path the rack's own remove takes, so
+        // an open editor window is closed rather than left pointing at a plugin
+        // that has gone.
+        for (int slot = 0; slot < kNumFxSlots; ++slot)
+            if (plan.clear[slot])
+                removeFx (insertIndex, slot);
+
+        for (int i = 0; i < plan.count; ++i)
+        {
+            const int landing = plan.landing[i];
+            auto& slot = slotsFromFile[(std::size_t) i];
+
+            juce::PluginDescription description;
+
+            if (! ProjectIO::describedPlugin (*slot.hosted, description))
+            {
+                // Nothing to ask for, so the slot is held with what the file
+                // said rather than left free. A damaged description is not a
+                // reason to move the effects after it.
+                holdChainSlot (insertIndex, landing, std::move (slot));
+                continue;
+            }
+
+            juce::MemoryBlock state;
+            ProjectIO::hostedState (*slot.hosted, state);
+
+            juce::Component::SafePointer<MixerComponent> safe (this);
+            auto held = std::make_unique<juce::XmlElement> (*slot.hosted);
+            const bool bypassed = slot.bypassed;
+            const float dry     = slot.dry;
+
+            formats.createPluginInstanceAsync (description, engine.getSampleRate(), engine.getBlockSize(),
+                [safe, state, bypassed, dry, insertIndex, landing,
+                 kept = std::shared_ptr<juce::XmlElement> (std::move (held))]
+                (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String&)
+            {
+                if (safe == nullptr)
+                    return;
+
+                auto& self = *safe;
+
+                if (instance == nullptr)
+                {
+                    // THE SLOT IS HELD, NOT DROPPED, and this is the line the
+                    // whole feature is about. Every reference that documents
+                    // the case does the same: Avid makes the insert inactive
+                    // and it "retains its assignment, position, and related
+                    // automation data", REAPER leaves it listed in the chain,
+                    // and Ardour substitutes a stub whose stated purpose is
+                    // that re-saving does not corrupt what it could not load.
+                    // The state is kept verbatim so that installing the plugin
+                    // and opening the project again brings the settings back
+                    // rather than a plugin at its defaults.
+                    ChainSlot back;
+                    back.hosted   = std::make_unique<juce::XmlElement> (*kept);
+                    back.bypassed = bypassed;
+                    back.dry      = dry;
+                    self.holdChainSlot (insertIndex, landing, std::move (back));
+                    return;
+                }
+
+                // The state before the listener, for the reason
+                // `duplicateFx` sets out: plugins notify their listeners while
+                // they restore, and attaching first marks the project dirty
+                // for an edit that has not happened yet.
+                if (state.getSize() > 0)
+                    instance->setStateInformation (state.getData(), (int) state.getSize());
+
+                instance->addListener (&self.edits);
+
+                // Whatever was held there is not held any more, because
+                // something is really in the slot now. Erased before the slot
+                // is filled so the rack is never briefly both.
+                self.project.missingFx.erase (insertIndex * kNumFxSlots + landing);
+
+                self.engine.setFx (insertIndex, landing, std::move (instance));
+
+                // AFTER setFx AND NOT BEFORE. setFx clears the bypass and the
+                // blend on purpose, because both belong to the effect rather
+                // than to the slot it sits in, so a chain that set them first
+                // would come back with every bypass off and every blend at
+                // none. `ProjectIO::load` writes them in this order for the
+                // same reason.
+                self.engine.setFxBypass (insertIndex, landing, bypassed);
+                self.engine.setFxDry (insertIndex, landing, dry);
+
+                // And the studio's own record of what automation last wrote to
+                // this slot, which is about a plugin that is no longer there.
+                // See AudioEngine::forgetAutomationFor.
+                self.engine.forgetAutomationFor (insertIndex, landing);
+
+                self.refresh();
+
+                if (self.onEdited)
+                    self.onEdited();
+            });
+        }
+
+        refresh();
+
+        if (onEdited)
+            onEdited();
+    }
+
+    /** Keeps a slot whose plugin could not be started.
+
+        The state goes into the same table a project load puts it in, against
+        the same key, so everything that already understands such a slot
+        understands this one: the rack draws it as "missing: <name>",
+        `rackFor` counts it as occupied so no move lands on top of it, and
+        `ProjectIO::save` writes it back out. That reuse is the reason a chain
+        file carries the project's own `<HOSTED>` elements. */
+    void holdChainSlot (int insertIndex, int slot, ChainSlot&& from)
+    {
+        if (! juce::isPositiveAndBelow (slot, kNumFxSlots) || from.hosted == nullptr)
+            return;
+
+        project.missingFx[insertIndex * kNumFxSlots + slot] = std::move (from.hosted);
+
+        // The blend and the bypass are both put back, which is more than a
+        // project load does for a missing plugin: it reads the blend and
+        // leaves the bypass, and that asymmetry is a recorded open question
+        // about the project path rather than something to inherit here. A
+        // chain is new, so it gets the answer that loses nothing.
+        engine.setFxBypass (insertIndex, slot, from.bypassed);
+        engine.setFxDry (insertIndex, slot, from.dry);
+
+        refresh();
+
+        if (onEdited)
+            onEdited();
+    }
+
+    void showChainMenu()
+    {
+        const auto rack = rackFor (selected);
+        auto name = engine.insert (selected).name;
+        if (name.isEmpty())
+            name = selected == 0 ? "Master" : "Insert " + juce::String (selected);
+
+        juce::PopupMenu menu;
+
+        juce::String why;
+        if (chainChangesRefused (why))
+        {
+            menu.addItem (1, "Effect chains are not available while a mixdown is exporting",
+                          false, false);
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (chainButton),
+                                [] (int) {});
+            return;
+        }
+
+        // Named for what each one does rather than for where it came from, and
+        // there are two of them because the references disagree about which a
+        // single "load" would mean: Cubase overwrites the rack, REAPER's item
+        // is called "Add FX Chain" and adds to it. A user reads the verb here
+        // instead of finding out afterwards.
+        menu.addItem (1, "Save the effects on " + name + " as a chain...",
+                      rack.freeCount() < rack.slots, false);
+        menu.addSeparator();
+        menu.addItem (2, "Load a chain, replacing these effects...");
+        menu.addItem (3, "Add a chain after these effects...", rack.freeCount() > 0, false);
+
+        juce::Component::SafePointer<MixerComponent> safe (this);
+        const int insert = selected;    // the rack the menu was opened on, not
+                                        // whichever one is selected when it closes
+
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (chainButton),
+                            [safe, insert] (int result)
+        {
+            if (safe == nullptr || result == 0)
+                return;
+
+            if (result == 1)
+                safe->saveChain (insert);
+            else if (result == 2)
+                safe->loadChain (insert, FxChain::Mode::replace);
+            else if (result == 3)
+                safe->loadChain (insert, FxChain::Mode::add);
+        });
+    }
+
+    std::unique_ptr<juce::FileChooser> chainChooser;
+
     void showSlotMenu (int slot)
     {
         const auto rack = rackFor (selected);
@@ -4700,6 +5267,7 @@ private:
     juce::Rectangle<int>    rackArea, masterArea;
 
     juce::Label rackTitle, routing, sendsTitle, timingTitle;
+    juce::TextButton chainButton { "Chain" };
     OffsetSlider offset;
 
     // Whether the offset slider is inside a drag. See where it is set for why

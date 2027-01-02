@@ -3,7 +3,6 @@
 namespace
 {
     const juce::String rootTag  { "ALLHAILPAN_PROJECT" };
-    const juce::String hostedTag { "HOSTED" };
     // Version 2 added automation clips on the playlist. Version 3 added take
     // folders, the comp over them, and the playlist loop range. Version 4
     // added the pan mode on each insert and the project's pan law. Version 5
@@ -415,38 +414,12 @@ namespace
 
     // ---- plugins ----
 
-    void writePlugin (juce::XmlElement& parent, juce::AudioPluginInstance* plugin,
-                      const std::shared_ptr<juce::XmlElement>& missing)
-    {
-        if (plugin != nullptr)
-        {
-            auto* hosted = parent.createNewChildElement (hostedTag);
-            hosted->addChildElement (plugin->getPluginDescription().createXml().release());
-
-            juce::MemoryBlock state;
-            plugin->getStateInformation (state);
-            hosted->setAttribute ("state", state.toBase64Encoding());
-        }
-        else if (missing != nullptr)
-        {
-            parent.addChildElement (new juce::XmlElement (*missing));   // keep what we couldn't load
-        }
-    }
-
-    juce::String pluginName (const juce::XmlElement& hosted)
-    {
-        if (auto* d = hosted.getFirstChildElement())
-            return d->getStringAttribute ("name", "Unknown plugin");
-        return "Unknown plugin";
-    }
-
     std::unique_ptr<juce::AudioPluginInstance> readPlugin (const juce::XmlElement& hosted,
                                                            const ProjectIO::PluginFactory& factory,
                                                            juce::String& error)
     {
         juce::PluginDescription description;
-        auto* descXml = hosted.getFirstChildElement();
-        if (descXml == nullptr || ! description.loadFromXml (*descXml))
+        if (! ProjectIO::describedPlugin (hosted, description))
         {
             error = "the saved plugin details are damaged";
             return {};
@@ -456,8 +429,11 @@ namespace
         if (plugin == nullptr)
             return {};
 
+        // Written through the same two accessors the chain loader uses, so a
+        // change to where the state lives cannot reach one of them and not the
+        // other.
         juce::MemoryBlock state;
-        if (state.fromBase64Encoding (hosted.getStringAttribute ("state")) && state.getSize() > 0)
+        if (ProjectIO::hostedState (hosted, state))
             plugin->setStateInformation (state.getData(), (int) state.getSize());
         return plugin;
     }
@@ -658,6 +634,46 @@ namespace
         }
         return points;
     }
+}
+
+void ProjectIO::writePlugin (juce::XmlElement& parent, juce::AudioPluginInstance* plugin,
+                             const std::shared_ptr<juce::XmlElement>& missing)
+{
+    if (plugin != nullptr)
+    {
+        auto* hosted = parent.createNewChildElement (hostedTag);
+        hosted->addChildElement (plugin->getPluginDescription().createXml().release());
+
+        juce::MemoryBlock state;
+        plugin->getStateInformation (state);
+        hosted->setAttribute ("state", state.toBase64Encoding());
+    }
+    else if (missing != nullptr)
+    {
+        parent.addChildElement (new juce::XmlElement (*missing));   // keep what we couldn't load
+    }
+}
+
+bool ProjectIO::describedPlugin (const juce::XmlElement& hosted, juce::PluginDescription& description)
+{
+    auto* descXml = hosted.getFirstChildElement();
+    return descXml != nullptr && description.loadFromXml (*descXml);
+}
+
+bool ProjectIO::hostedState (const juce::XmlElement& hosted, juce::MemoryBlock& state)
+{
+    // Empty is not a failure to report and is not nothing to do either: a
+    // plugin that writes nothing from getStateInformation restores at its
+    // defaults, which is what it already does through a project. What this
+    // says is only whether there are bytes worth handing over.
+    return state.fromBase64Encoding (hosted.getStringAttribute ("state")) && state.getSize() > 0;
+}
+
+juce::String ProjectIO::pluginName (const juce::XmlElement& hosted)
+{
+    if (auto* d = hosted.getFirstChildElement())
+        return d->getStringAttribute ("name", "Unknown plugin");
+    return "Unknown plugin";
 }
 
 juce::File ProjectIO::autosaveFile()
