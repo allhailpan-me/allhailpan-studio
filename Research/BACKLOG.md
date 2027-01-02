@@ -1681,6 +1681,140 @@ one change, which is what that agent is for.
 A running record of what each night looked at, what it built, what it rejected,
 and why. Rejected ideas stay listed so a later night does not revisit them
 blindly. Newest first.
+## 2027-01-02: a whole effect chain that leaves the project, and the slot that must not move
+
+### Status: decided, research done, building
+
+### What was looked at
+
+| Candidate | Outcome |
+|---|---|
+| A compressor, still the single largest gap in the studio | **Rejected on the lane rule for the tenth night.** `Source/Fx` is being built by hand and #55 and #66 hold `Fx/Svf.h` and `Fx/BellMatch.h`, so the open pull requests do not show the directory clear. Nothing has merged there in three days, which is the other condition, but one of two is not the rule. Checked rather than carried over: `git log --since='2 days ago' -- Source/Fx Source/Synth` is empty, and #55 and #66 are still open. |
+| More than two sends per insert | **Rejected on the file hold for the eleventh night.** `kNumSends` is `Project.h:25`, held by #77 and #79. |
+| Undo for a fader, a pan, a mute or a send | **Rejected on the file hold.** Needs a new field in `ProjectState`, `Project.h`, held by #77 and #79. Still the clearest workflow gap in the mixer once that hold lifts. |
+| Loudness normalised export to a target LUFS | **Rejected on the file hold, unchanged.** `ExportJob` is constructed in exactly one place, `MainComponent.cpp:3204`, held by #77. |
+| A take streamed to disk while it is recorded | **Rejected on the file hold, unchanged.** The destination path and `writeWavFile` are in `MainComponent.cpp:1063`. |
+| An external hardware insert, sending a slot out of the interface and back | **Rejected on merit and on risk, and it is worth keeping because it is attractive and the owner's interface invites it.** A UMC1820 has eight outs and eight ins, so looping a pedal or a preamp through a mixer slot is exactly what that hardware is for, and Cubase External FX, Studio One Pipeline, ReaInsert and Ardour's external insert all document it. Two things sink it tonight. The routing is per slot state and `Project.h` is held, and dodging that by hiding the configuration in an internal plugin's own state blob is a structure bought with a night's convenience. And an offline render cannot run real time hardware at all, so the feature has a branch where playback and export genuinely cannot agree, which is the divergence CLAUDE.md calls among the worst bugs a studio can have. That needs to be designed deliberately, not discovered at two in the morning. |
+| Automation write modes: Read, Write, Touch, Latch | **Rejected on the file hold.** Pro Tools defines these and every reference has them, and the mode is per strip state that a project saves, so it is `Project.h` again. |
+| A vectorscope beside the correlation meter | **Rejected on merit.** `MixReportPanel.h` is free and this is a night's drawing, but the mono compatibility question it would answer is already answered by the correlation meter next to it. Impressive rather than useful, which is the trade the brief says to refuse. |
+
+### What is being built
+
+**Saving an insert's whole effect rack to a file, and loading one back.** Yesterday
+gave the studio one plugin's preset as a real `.vstpreset`. What it still cannot
+do is keep the thing a person actually builds: a vocal chain is four plugins in
+an order with their settings, two of them blended and one bypassed, and that
+arrangement exists inside one `.ahp` file and nowhere else. Carrying it to the
+next song means opening the old project and rebuilding the rack by hand, slot by
+slot. Every reference has had this for twenty years, and for somebody who records
+the same voice and the same guitar every week it is the preset tier that matters
+more than the per plugin one.
+
+### Where the behaviour came from
+
+Researched before anything was written, from the manufacturers' own manuals, from
+real `.RfxChain` files, and from Ardour's source. Sources are in the pull request.
+Five things decided the design.
+
+**A chain preset is the insert rack and nothing else, and the references closest
+to this feature say so in their own words.** Cubase's `.fxchainpreset` saves "all
+insert rack settings"; Studio One's FX Chain saves "the exact setup of the Inserts
+on a Channel"; and seventy real `.RfxChain` files contain no track level token at
+all, no `VOLPAN`, no `AUXRECV`, no `MAINSEND`. The fader, the pan and the sends
+belong to a larger tier that Cubase calls a track preset and Ardour calls a route
+template, and mixing the two means a chain recall that moves the mix. So this
+saves the slots and leaves the strip alone.
+
+**THE SLOT INDEX IS THE PROPERTY THIS FEATURE IS ABOUT.** When a chain is recalled
+on a machine without one of its plugins, all three references that document the
+case hold the slot rather than dropping it, and they are unanimous. Avid: "Inserts
+assigned to unavailable plug-ins are made inactive", and an inactive insert
+"retains its assignment, position, and related automation data". REAPER: "the FX
+will still be listed in the track FX chain but it will not be available". Ardour
+ships a whole class for it, `UnknownProcessor`, whose header says "The main
+utility of the UnknownProcessor is that it allows state to be preserved, so that,
+for example, loading and re-saving a session on a machine without a particular
+plugin will not corrupt the session." The reason is the one this project keeps
+meeting: a dropped slot silently shifts every slot after it, so an EQ ends up
+where a de-esser was and nothing about it looks broken. The naive `if (! found)
+continue;` produces exactly that.
+
+This studio already has the mechanism and that is why the format is what it is.
+`Project::missingFx` holds a missing plugin's `<HOSTED>` element verbatim against
+the same `insert * kNumFxSlots + slot` key, `ProjectIO` writes it back out, and
+`MixerComponent::rackFor` already counts such a slot as occupied so a move cannot
+land on top of it. A chain file is therefore written as the same `<HOSTED>`
+elements a project writes, through the same `writePlugin` and `readPlugin`, so a
+chain carrying a plugin this computer does not have lands in `missingFx` by the
+same path a project does, keeps its index, keeps its state for a later install,
+and needs no second mechanism to be half implemented.
+
+**Replace and insert are two different commands, and the one thing not to do is
+offer one whose behaviour is ambiguous.** The references disagree deliberately.
+Cubase overwrites: "Any inserts that have previously been loaded are
+overwritten." REAPER's menu item is "Add FX Chain" and replacing is an Alt drag.
+Studio One lets the drop target decide and documents both sentences: dropping on a
+device replaces it, dropping "between plug-ins or to an open spot in the Device
+Rack" inserts it "without affecting existing device assignments". Ardour replaces
+every plugin insert and never the internal processors. Two named menu items here,
+"Load effect chain..." which replaces the rack and "Insert effect chain..." which
+lands at the slot the menu was opened on and shifts what is there, so the user
+reads the verb rather than guessing at it.
+
+**A chain that does not fit is refused, not trimmed.** Eight slots is the rack, so
+inserting a five slot chain at slot 6 would have to drop two of it. Ardour's
+`import_state` returns non-zero and its own dialog says the drop failed, which is
+the precedent for refusing loudly. Silently keeping three of five is the same
+class of fault as dropping a slot.
+
+**No interchange format exists, and this is stated rather than implied.** Every
+reference invented a private one: `.RfxChain`, `.fxchainpreset`, `.trackpreset`,
+`.cst`, `.adg`, Ardour's `.template`. Steinberg's preset format cannot be one and
+the reference implementation is what says so: the header carries exactly one
+32 byte class ID (`vstpresetfile.h:32-57`) and the five chunk types
+(`vstpresetfile.cpp:26-32`) all belong to that one class, `savePreset` takes one
+`IComponent*`, and the preset directories are per plugin by construction. Nothing
+in `moduleinfo` knows what a chain is. So this studio's chain file is its own
+format, said plainly in the header, and it is compressed XML because that is what
+an `.ahp` already is and one serialisation discipline beats two.
+
+**And no absolute path goes in the file.** Every reference stores an identifier:
+VST2 a unique ID, VST3 the FUID, LV2 the URI, CLAP a reverse DNS id, with a bare
+file name as a hint at most. Seventy real `.RfxChain` files contain no directory
+anywhere. The one absolute path found in any reference is Ardour writing its own
+template directory into an LV2 state node, which is tracker #8057, closed with a
+path rewriting workaround in the template manager. A chain is the thing a person
+carries between a laptop and a desktop, so the test asserts the file contains no
+path from the machine that wrote it.
+
+### The decisions that are this project's own, stated as decisions
+
+- **The arithmetic is in `FxChain.h` with no JUCE in it.** What lands where, which
+  slots are cleared, whether the load is refused and why, and what a missing
+  attribute defaults to. The XML is at the call site. Same division as
+  `PluginPreset.h`: the part that decides is tested, the part that applies is
+  three lines.
+- **The blend defaults to no dry, not to half and not to all dry.** REAPER omits
+  its `WET` token at unity and a reader that defaults it wrongly recalls a chain
+  with every effect silent or every effect at half. Here the stored figure is the
+  dry proportion and `SlotMix::noDry` is its absent value, which is what
+  `ProjectIO` already does for the same attribute.
+- **Latency is recomputed and never restored.** Nothing about delay compensation
+  goes in the file. Ardour's route state skips the delay line for the same reason
+  (`route.cc`, `if (p == _delayline) { continue; }`), and this project's own note
+  on `LatencyGraph.h` is that it is the calculation least able to announce that
+  it is wrong.
+- **Refused while a bounce is running**, at the menu and again at the moment of
+  applying, exactly as the per plugin preset is, and for the same reason: a file
+  that carries one rack up to the middle of a render and another after it is a
+  bounce that cannot be reproduced.
+
+### What is left to do
+
+Build `FxChain.h`, write `Tests/FxChainTest.cpp` over randomised racks, wire the
+two menu items in `MixerComponent.h`, expose `writePlugin`/`readPlugin` from
+`ProjectIO`, mutation test, audit, ship.
+
 ## 2027-01-01: a plugin preset that leaves the project, and the rescan JUCE does not do
 
 ### Status: decided, research done, building
