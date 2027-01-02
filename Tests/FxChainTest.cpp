@@ -302,12 +302,6 @@ void sweepEveryRackAndChain()
                     }
                 }
 
-                // ---- rackAfter agrees with an applied rack ----
-                const auto predicted = FxChain::rackAfter (plan, rack);
-                for (int slot = 0; slot < kSlots; ++slot)
-                    check (predicted.occupied[slot] == (applied.slot[slot] != 0),
-                           what + ": rackAfter disagrees about slot " + std::to_string (slot));
-
                 // ---- the slot survives a plugin that will not start ----
                 // Two draws per case rather than one, because the interesting
                 // subsets are the ones with a failure in the middle of the
@@ -435,6 +429,21 @@ void checkValidation()
     check (FxChain::validate (deeper, 12) == P::none,
            "a chain from a twelve slot rack was refused by a twelve slot rack");
 
+    // AND THE SLOT EXACTLY ONE PAST THE RACK, which is the case that separates
+    // the comparison from the one next to it. The first version of this file
+    // checked slot 9 against an eight slot rack and nothing else, and a
+    // mutation turning `slot >= rackSlots` into `slot > rackSlots` survived it:
+    // 9 is past 8 either way. Slot 8 of an eight slot rack is the only value
+    // that tells the two apart, and it is the one a chain saved from the next
+    // rack size up would actually carry.
+    FxChain::Chain oneOver;
+    oneOver.count = 1;
+    oneOver.entries[0].slot = kSlots;
+    check (FxChain::validate (oneOver, kSlots) == P::slotPastRack,
+           "slot 8 was accepted by an eight slot rack");
+    check (FxChain::validate (oneOver, kSlots + 1) == P::none,
+           "slot 8 was refused by a nine slot rack");
+
     // The nonsense is reported as nonsense even when a rack mismatch is also
     // true of it, because only one of the two is worth telling somebody about.
     FxChain::Chain both;
@@ -532,9 +541,13 @@ void checkDocumentedShapes()
         check (! plan.clear[3] && ! plan.clear[5],
                "a replace asked for a free slot to be emptied");
 
-        const auto after = FxChain::rackAfter (plan, rack);
-        check (after.occupied[0] && ! after.occupied[1] && after.occupied[2]
-                   && ! after.occupied[3] && ! after.occupied[4] && after.occupied[5],
+        // Read off the applied rack rather than predicted, because a prediction
+        // made by the same arithmetic the plan came from would agree with it
+        // whatever either of them said.
+        const auto applied = apply (plan, rack, std::vector<bool> (3, false));
+        check (applied.slot[0] > 0 && applied.slot[1] == 0 && applied.slot[2] > 0
+                   && applied.slot[3] == 0 && applied.slot[4] == 0 && applied.slot[5] > 0
+                   && applied.slot[6] == 0 && applied.slot[7] == 0,
                "the rack after a replace is not the file's rack");
     }
 

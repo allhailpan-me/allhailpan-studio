@@ -428,49 +428,4 @@ namespace FxChain
         out.count = chain.count;
         return out;
     }
-
-    //==========================================================================
-    /** Reading a plan the other way: which entry lands in a slot, or -1.
-
-        The apply path walks entries and this is for everything that walks
-        slots, which is every check a caller or a test wants to make about the
-        rack afterwards. Written once here rather than at each of those, because
-        the obvious loop is easy to write with the two indices the wrong way
-        round and it would be wrong only where the chain is not already in slot
-        order. */
-    inline int entryLandingIn (const Plan& plan, int slot) noexcept
-    {
-        if (! plan.ok())
-            return -1;
-
-        for (int i = 0; i < plan.count; ++i)
-            if (plan.landing[i] == slot)
-                return i;
-
-        return -1;
-    }
-
-    /** What the rack looks like once a plan has been carried out.
-
-        Here so that the test can state the property it is really about, which
-        is not "the landings are these numbers" but "the rack afterwards holds
-        the chain and nothing else it should not". A caller does not need it:
-        the engine's own rack is the truth after the fact. */
-    inline Rack rackAfter (const Plan& plan, const Rack& before) noexcept
-    {
-        Rack after = before;
-
-        if (! plan.ok())
-            return after;
-
-        for (int slot = 0; slot < after.slots && slot < FxMove::maxSlots; ++slot)
-            if (plan.clear[slot])
-                after.occupied[slot] = false;
-
-        for (int i = 0; i < plan.count; ++i)
-            if (plan.landing[i] >= 0 && plan.landing[i] < FxMove::maxSlots)
-                after.occupied[plan.landing[i]] = true;
-
-        return after;
-    }
 }
