@@ -17,6 +17,38 @@ namespace ProjectIO
     // Returns nullptr and fills error if the plugin isn't available here.
     using PluginFactory = std::function<std::unique_ptr<juce::AudioPluginInstance> (const juce::PluginDescription&, juce::String& error)>;
 
+    //==========================================================================
+    // HOW A HOSTED PLUGIN IS WRITTEN INTO A FILE, DESCRIBED ONCE.
+    //
+    // An effect chain file (FxChain.h) carries the same <HOSTED> elements an
+    // .ahp does, on purpose: that is what gives a chain the same missing plugin
+    // behaviour a project has, by the same path, rather than a second
+    // mechanism that could be half implemented. Two files knowing the layout
+    // separately is how the two would come to disagree, so the layout lives
+    // here and both read it through these.
+    //
+    // The element's tag, so a writer and a reader cannot differ about it.
+    inline const juce::String hostedTag { "HOSTED" };
+
+    // Writes one into `parent`: the plugin if there is one, or the element kept
+    // verbatim for a plugin this computer does not have. Neither, and nothing
+    // is written at all.
+    void writePlugin (juce::XmlElement& parent, juce::AudioPluginInstance* plugin,
+                      const std::shared_ptr<juce::XmlElement>& missing);
+
+    // The two halves of reading one, for a caller that cannot use the factory
+    // above because it creates its plugins asynchronously. A chain loads up to
+    // eight at once and JUCE documents that some formats need the message
+    // thread unblocked while an instance is created
+    // (AudioPluginFormat::requiresUnblockedMessageThreadDuringCreation), so
+    // eight synchronous creations on the message thread is not an option.
+    bool describedPlugin (const juce::XmlElement& hosted, juce::PluginDescription& description);
+    bool hostedState (const juce::XmlElement& hosted, juce::MemoryBlock& state);
+
+    // What to call it in a message to somebody, when all there is to go on is
+    // the saved element.
+    juce::String pluginName (const juce::XmlElement& hosted);
+
     struct SaveOptions
     {
         bool collectSamples = false;   // copy samples into "<name> Samples" beside the project
