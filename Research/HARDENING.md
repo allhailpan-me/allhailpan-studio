@@ -2,42 +2,196 @@
 
 ## 2027-01-02: the rise and fall that is an envelope, an LFO and an oscillator
 
-### What is being looked at
+### What was looked at
 
-`Source/Synth/Slope.h` and `Tests/SlopeTest.cpp`. No night has audited it: it
-is not named anywhere earlier in this log and there is no mutation script for
-it in `Research/`. It is live, which the deferred headers are not:
-`Synth/Lfo.h` and `Synth/Voice.h` both build on it, so every PAN One patch
-with an envelope or a sweep in it runs through this code.
+`Source/Synth/Slope.h` and `Tests/SlopeTest.cpp`. No night had audited it: it
+was not named anywhere earlier in this log and there was no mutation script
+for it. It is live, which the deferred headers are not: `Synth/Lfo.h` and
+`Synth/Voice.h` both build on it, so every PAN One patch with an envelope or a
+sweep in it runs through this arithmetic.
 
 It is also the header CLAUDE.md makes the most specific measurable claims
-about. "One module is honestly three." Its rate "is those two times added
-together". Its shape control's "centre is exactly straight rather than nearly
-straight". Each of those is a property a test can be pointed at, and the test
-is 409 lines against a 229 line header, a ratio under two where this project's
-strong tests run three and four to one.
+about. One module is honestly three. Its rate is those two times added
+together. Its shape control's centre is exactly straight rather than nearly
+straight. The test was 409 lines against a 229 line header, a ratio under two
+where this project's strong tests run three and four to one, and that ratio
+turned out to be telling the truth.
 
-No open pull request touches either file.
+### The fault: a leftover carried across in the wrong units
 
-### Found while reading, before any test was written
+`position` runs from zero to one across whichever of the two segments is
+current, which is what lets one piece of arithmetic be both of them. So one
+unit of it is the rise while rising and the fall while falling, and those are
+different lengths of time.
 
-Three, confirmed by measurement. Written down now in case this run is cut off.
+A segment almost never ends exactly on a sample. It ends somewhere inside one,
+and the remainder is the part of the next segment that has already happened.
+The code subtracted one and carried on, which reads a fraction of the rise as
+a fraction of the fall.
 
-1. **The leftover at a segment boundary is carried across in the old
-   segment's units and read as the new segment's position.** Measured: a
-   slope set to rise in 0.3 ms and fall in 0.35 s at 44.1 kHz cycles 5.81 per
-   cent fast, and `cyclesPerSecond()` reports the figure it was set to.
-2. **A NaN rise or fall time poisons the slope for good.** `clampTime` passes
-   NaN through where `setSampleRate` guards it.
-3. **The shape control's documentation points at the wrong end.** Measured a
-   tenth of the way down the fall: shape +1, which the comment calls the
-   capacitor-like natural decay, is still at 0.9990; shape -1 is at 0.5358,
-   which is the RC-like curve.
+The arithmetic of what that costs. The rise ends up to one increment past its
+end, so the leftover is up to `1 / (rise * sampleRate)`, and read against the
+fall it skips that fraction of the fall. The period comes out as
+`(rise + fall) + leftover * (rise - fall)`, which says three things at once:
 
-### What is left to do
+- It is **exact when the two times are equal**, whatever the leftover is.
+- It is short by nearly the whole leftover when **the rise is the shorter of
+  the two**, which is every percussive envelope there is.
+- At the quarter millisecond floor the leftover is a ninth, so the worst case
+  is a fall nine per cent short.
 
-Reachability of 1 and 2 through `Lfo.h` and `Voice.h`, the fix, the test that
-would have caught it, and the mutation sweep.
+Measured before the fix. A slope rising in 0.3 ms and falling in 0.35 s at
+44.1 kHz went round **5.81 per cent fast**, while `cyclesPerSecond` reported
+the rate it had been set to: a number present, plausible and wrong, in the
+accessor rather than in the signal. A 0.25 ms rise with a 2 s fall **lost
+176 ms of the decay**, which the mutation sweep still reports as 7800 samples
+out.
+
+It is reachable on every patch that modulates a slope's rate, and worse than
+reachable. `Voice::nextSample` calls `setTimes` **once a sample** with
+`riseSeconds * exp2 (-octaves)`, so the times are a continuously varying
+double and land between samples essentially always. A patch with a static
+slope rate is the only one that can be accidentally exact.
+
+The fix converts the leftover: one unit of the finishing segment is
+`1 / finishing` samples and one of the starting segment is `1 / starting`, so
+the leftover becomes `leftover * starting / finishing` of the segment it is
+about to be read against. The period is now within 0.08 of a sample of
+`rise + fall` at every rate and ratio tried, against a floor of one sample
+over the number of cycles averaged, which is what says the measurement is
+sound before it is used to judge anything.
+
+### Why the test could not see it
+
+Every time constant in it was a whole number of samples at 48 kHz. 0.05, 0.20,
+0.5, 2.3, 0.01, 1.4, 0.002 and 0.004 are 2400, 9600, 24000, 110400, 480,
+67200, 96 and 192 samples. **A segment that ends exactly on a sample leaves no
+remainder behind, and the remainder was the thing being got wrong.** This is
+the "test signal that does not exercise the hard part" that `test-author.md`
+names, in its purest form: not a signal too smooth to stress a join, but a set
+of times chosen so that the join never happens anywhere except on a sample
+boundary.
+
+Two things reinforced it. The whole file ran at one sample rate, where the
+studio offers five and 44.1 kHz makes ordinary times land between samples. And
+the cycling tolerance was `claimed * 0.02 + 0.2` Hz, where the 0.2 makes the
+allowance **58 per cent** of a slope going round at 0.357 Hz, so almost any
+rate passed for a slow one. The check that the audio rate case is a triangle
+uses equal halves by construction, which is the one ratio at which the fault
+cancels exactly.
+
+The rate is measured now by the one unambiguous landmark in the waveform, the
+sample after which the output turns down, counted between the first and the
+last of them. That is exact to the sample, so the tolerance is too: half a
+sample on an average of fourteen cycles, rather than a fifth of a hertz.
+
+### Three more, all of the shape this log keeps recording
+
+- **A NaN time poisoned the slope for good.** `clampTime` asked whether a time
+  was *below* the floor, and every comparison against a NaN is false, so a NaN
+  fell through both tests and was returned as the time. The increment is then
+  NaN, the position is NaN at the next sample, every comparison in
+  `nextSample` that would move it on is false, and the output is NaN for as
+  long as the slope lives. Nothing recovered it: a later good `setTimes` left
+  the position NaN, and so did a `trigger`, which reads the position back out
+  of the output. Only `reset` cleared it. `setSampleRate` in the same header
+  already asks its question the safe way round, which is the asymmetry that
+  made this worth looking at. Not reachable from the instrument today, since
+  the modulation is clamped to eight octaves either way and the patch times
+  are bounded, so it is recorded as a guard rather than as a fault.
+- **An unconfigured slope reported itself running and produced silence.** The
+  increments were left at zero until a setter ran, while the times they are
+  computed from had real defaults. `Voice::setSampleRate` reaches both slopes
+  before any note, so this was not reachable either; it is the same
+  unconfigured section fault #55 is open on in `Fx/Svf.h`, and it cost one
+  line.
+- **The shape control's comment described the wrong end.** It attached the
+  capacitor and the natural sounding decay to the exponential end. The same
+  bend is applied to the fall's own position and taken away from one, so the
+  character swaps: the end that falls steeply and then tails off, which is
+  what a discharging capacitor does, is the **logarithmic** one. Measured a
+  tenth of the way through the fall: shape -1 is at 0.5358, straight is at
+  0.9000, and shape +1 is still at 0.9990. The first sentence of that
+  paragraph was right about the rise and the second was wrong about the fall,
+  which is how a comment claiming the opposite of the code survives a reading:
+  half of it checks out. Corrected, and the direction is pinned by a test so
+  that flipping the sign is a failure rather than a different opinion.
+
+### The sweep
+
+33 mutations, `Research/slope-mutations.py`, compiled with the sanitizers and
+the flags `Tests/run.sh` uses. **28 caught, 5 survived, none failed to
+compile.**
+
+Two of the survivors were closed during the run rather than argued about, and
+they are the reason the sweep was worth more than the reading:
+
+- **`reset` did not have to clear the output.** Taking `output = 0.0` out of
+  it survived the whole test, and it is reachable and audible.
+  `Voice::kill` resets both slopes and `noteOn` triggers them without
+  resetting, and `trigger` picks the position up out of the output so that a
+  retrigger part way down does not click. So a voice killed while a slope sat
+  at 0.6 and then handed a new note would start that note at 0.6: on a patch
+  with a slope on the folder or the filter, the first note after a panic, and
+  every stolen voice, comes in part way open.
+- **The ten minute ceiling was not pinned.** Shortening it to one minute
+  survived, because nothing in the file asked for a time over sixty seconds.
+  Both ends of the declared range are checked now.
+
+The three that remain, with the judgement on each:
+
+- **`while` reduced to `if`, and `bend`'s ceiling removed: each survives
+  alone, and the pair is caught.** This is the one worth keeping. At every
+  rate the studio opens at, one turn of the loop is all that is ever wanted,
+  so the `if` is indistinguishable. Below about 4 kHz, which `setSampleRate`
+  accepts, a segment is shorter than a sample and the `if` leaves the position
+  far past the end of one, and then the ceiling holds the output at the top:
+  the waveform is wrong and still inside zero to one, and what is wrong about
+  it is a slope cycling hundreds of times above Nyquist. Remove both and the
+  output reaches -0.4422. So they are **one mechanism with two halves**, each
+  individually unobservable and jointly load bearing, which is exactly the
+  shape of thing a later reader deletes as redundant. Mutation 32 exists so
+  that deleting either is a failure. The out of range sweep gained three
+  absurd sample rates to make the case reachable at all, because a guard
+  nothing can reach is a guard somebody removes.
+- **`bend`'s floor removed: a genuine no-op, and mutation 26 proves it.** The
+  position is only ever at or above nothing, because the increments are
+  positive because `setSampleRate` refuses a rate that is not above zero. Drop
+  that rate guard instead and the test reports the output leaving zero to one.
+  The floor in `bend` is the second of two guards on one thing, and the first
+  is the one with teeth.
+- **The straight short circuit removed: a genuine no-op.** At a shape of
+  nothing the power is `pow (3.0, 0.0)`, exactly 1.0, and `pow (x, 1.0)` is
+  exactly x, which is why the straight shape measures 9.35e-14 from a straight
+  line either way. It is worth keeping for what it costs rather than what it
+  changes: two library calls a sample off every patch that has not bent its
+  shape, which is most of them.
+
+One survivor is a gap and is **recorded rather than closed**. Making the
+boundary test strict, `>` for `>=`, holds the top for one extra sample where a
+time divides the sample rate exactly, so that cycle is one sample long. The
+checks here sit at half a sample on an average and two samples on a single
+pass, and the correct code already uses 0.76 of that second figure: tightening
+to catch this would leave a third of a sample of headroom on a check that has
+to pass on three platforms. One sample of hold at the top of an envelope is
+not a fault anybody can hear.
+
+### Also checked and found correct
+
+- The shape does not move the period, which is a separate claim from its
+  leaving both ends alone and is the one about time. The bend is applied to
+  the position and the position is advanced by an increment that knows nothing
+  about the shape, so it cannot. Measured at seven shapes over a period that
+  is not a whole number of samples: identical to four decimal places.
+- `cyclesPerSecond` really is one over the two times together, and is not
+  recomputed from the increments, which would go wrong the moment the sample
+  rate changed. Both are mutations and both are caught.
+- The retrigger picks up at the same height rather than the same time,
+  including on a bent shape, where `positionForOutput` has to be a true
+  inverse of `bend`. Four mutations aimed at it, all caught.
+- The audio thread. The header allocates nothing, locks nothing and logs
+  nothing. `std::pow` is called twice a sample on a bent shape and not at all
+  on a straight one, which is what the short circuit above is for.
 
 ## 2027-01-01: the fade at every clip edge, which nothing had audited
 

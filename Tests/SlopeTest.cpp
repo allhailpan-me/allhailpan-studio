@@ -213,12 +213,23 @@ void cyclingItIsAnLfo()
                      show (claimed).c_str(), show (1.0 / measured).c_str(),
                      show (samplesOut).c_str());
 
-        // A segment can only end on a sample boundary, so one cycle may be a
-        // sample long or short; the average over a dozen of them may not be,
-        // because the remainder is carried rather than thrown away. Two
-        // samples is that rounding and nothing else. Before the conversion
-        // went in, the first of the non-whole cases above was out by 897.
-        if (! (samplesOut < 2.0))
+        // HALF A SAMPLE, on the average of a dozen cycles, and the tightness
+        // is the point of measuring it this way.
+        //
+        // A segment can only end on a sample boundary, so any one cycle is up
+        // to a sample long. The average over N of them is not, because the
+        // conversion carries the remainder forward rather than discarding it:
+        // the total elapsed is N periods plus whatever is in hand, so the
+        // average is out by at most one sample over N. At the fourteen cycles
+        // below that is 0.07, and the worst of these cases measures 0.0762.
+        //
+        // Two samples was the first tolerance written here and it was too
+        // loose by exactly the interesting amount: discarding the remainder
+        // instead of converting it rounds every segment up, which at the
+        // quarter millisecond floor is 1.95 samples on a 22 sample cycle,
+        // nearly nine per cent of the rate. That mutation survived a two
+        // sample tolerance and is caught by this one.
+        if (! (samplesOut < 0.5))
             fail ("rise " + show (c.rise) + " fall " + show (c.fall) + " at " + show (c.sampleRate)
                       + " claims " + show (claimed) + " Hz and runs at " + show (1.0 / measured)
                       + " Hz, which is " + show (samplesOut) + " samples out");
@@ -441,6 +452,105 @@ void theFallBendsTheWayTheCommentSays()
                   + show (log.getOutput()));
 }
 
+/** A reset puts it back to nothing, and a trigger after one starts from
+    nothing.
+
+    Found as a gap by the mutation sweep: taking `output = 0.0` out of
+    `reset` survived the whole test. It is reachable and it is audible.
+    `Synth::Voice::kill` resets both of its slopes and `noteOn` triggers them
+    without resetting, and `trigger` picks the position up out of the output
+    so that a retrigger part way through a fall does not click. So a voice
+    killed while a slope was at 0.6 and then handed a new note would start
+    that note's slope at 0.6: on a patch with a slope on the folder or the
+    filter, the first note after a panic, or any stolen voice, comes in part
+    way open.
+
+    Checked through `getOutput` and through what a trigger does next, because
+    those are the two things that read it.
+*/
+void aResetPutsItBackToNothing()
+{
+    std::printf ("reset\n");
+
+    Synth::Slope slope;
+    slope.setSampleRate (rate);
+    slope.setTimes (0.02, 0.40);
+    slope.setCycling (false);
+    slope.reset();
+    slope.trigger();
+
+    for (int i = 0; i < (int) (rate * 0.10); ++i)
+        slope.nextSample();
+
+    const double partWay = slope.getOutput();
+
+    if (! (partWay > 0.2 && partWay < 0.99))
+    {
+        fail ("the test did not get it part way through: " + show (partWay));
+        return;
+    }
+
+    slope.reset();
+
+    std::printf ("    part way through at %s, after a reset %s\n",
+                 show (partWay).c_str(), show (slope.getOutput()).c_str());
+
+    if (slope.getOutput() != 0.0)
+        fail ("after a reset it still reads " + show (slope.getOutput()));
+
+    // And the trigger that follows starts from nothing rather than from where
+    // the last note left it.
+    slope.trigger();
+
+    const double first = slope.nextSample();
+
+    std::printf ("    and the first sample after a trigger is %s\n", show (first).c_str());
+
+    // One increment in, which at these times is small. The thing being
+    // excluded is it picking up at `partWay`.
+    if (! (first < 0.05))
+        fail ("a trigger after a reset started at " + show (first) + " rather than from nothing");
+}
+
+/** The two ends of the range it says it takes.
+
+    Found as a gap: shortening the ceiling from ten minutes to one survived
+    the whole test, because nothing in it asked for a time over sixty
+    seconds. Both ends are a declared range rather than an implementation
+    detail, so both are pinned: the floor is what makes a cycle have a length
+    at all, and the ceiling is the longest sweep the module offers.
+*/
+void theDeclaredRangeIsTheRange()
+{
+    std::printf ("the range of times\n");
+
+    struct Case { double asked, expected; const char* what; };
+
+    const Case cases[] =
+    {
+        { 600.0,  1200.0, "ten minutes each way is taken as asked" },
+        { 1.0e9,  1200.0, "anything longer is held at ten minutes" },
+        { 0.00025, 0.0005, "a quarter millisecond each way is taken as asked" },
+        { 1.0e-9,  0.0005, "anything shorter is held at a quarter millisecond" },
+        { -5.0,    0.0005, "a negative time is held there too" },
+    };
+
+    for (const auto& c : cases)
+    {
+        Synth::Slope slope;
+        slope.setSampleRate (rate);
+        slope.setTimes (c.asked, c.asked);
+
+        const double period = 1.0 / slope.cyclesPerSecond();
+
+        std::printf ("    %-52s period %s s\n", c.what, show (period).c_str());
+
+        if (! (std::fabs (period - c.expected) < c.expected * 1e-9))
+            fail (std::string (c.what) + ": the period is " + show (period)
+                      + " s rather than " + show (c.expected));
+    }
+}
+
 /** A slope nobody configured still moves.
 
     `Synth::Voice` calls `setSampleRate` on both of its slopes before any
@@ -642,7 +752,17 @@ void nothingUnreasonableBreaksIt()
     std::mt19937 rng (606);
     std::uniform_real_distribution<double> wild (-1e4, 1e4);
 
-    for (double sampleRate : { 0.0, -1.0, 8000.0, 192000.0 })
+    // The last three are absurd and are in here on purpose. `setSampleRate`
+    // takes any rate above zero, and below about 4 kHz a segment at the
+    // quarter millisecond floor is shorter than a single sample: the position
+    // then jumps past the end of a segment by many whole segments at a time,
+    // which is the only case in which the `while` that walks the boundaries
+    // has to go round more than once and the only case in which a position
+    // past the end could reach `bend`. Without them both of those guards are
+    // unreachable, and a mutation sweep said so: removing either survived the
+    // whole test, and so did removing both together. A guard nothing can
+    // reach is a guard somebody deletes.
+    for (double sampleRate : { 0.0, -1.0, 8000.0, 192000.0, 1000.0, 100.0, 50.0 })
     {
         Synth::Slope slope;
         slope.setSampleRate (sampleRate);
@@ -743,6 +863,8 @@ int main()
     theFallBendsTheWayTheCommentSays();
     retriggeringDoesNotStep();
     cycledFastItIsAnOscillator();
+    aResetPutsItBackToNothing();
+    theDeclaredRangeIsTheRange();
     anUnconfiguredSlopeStillMoves();
     nothingUnreasonableBreaksIt();
 
