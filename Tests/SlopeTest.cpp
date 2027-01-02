@@ -114,57 +114,359 @@ void firedOnceItIsAnEnvelope()
         }
 }
 
-/** Left to cycle, it goes round at the rate it says it does. */
+/** Left to cycle, it goes round at the rate it says it does.
+
+    MEASURED AGAINST AN EXACT LANDMARK AND AT TIMES THAT ARE NOT A WHOLE
+    NUMBER OF SAMPLES, which is what this check lacked and is why a real
+    fault lived under it.
+
+    The old version counted, over six seconds, the samples where the output
+    stopped falling and started rising, divided by six, and allowed two per
+    cent of the claimed rate plus 0.2 Hz. Two things were wrong with that.
+    The 0.2 Hz makes the tolerance 58 per cent of a slope going round at
+    0.357 Hz, so almost any rate passed for a slow one. And every time it was
+    given was a whole number of samples at 48 kHz: 0.5, 2.3, 0.01, 1.4, 0.002
+    and 0.004 are 24000, 110400, 480, 67200, 96 and 192 samples. A segment
+    that ends exactly on a sample leaves no remainder behind, and the
+    remainder was the thing that was being got wrong.
+
+    So the rate is measured here by the one unambiguous landmark in the
+    waveform, the sample after which the output starts going down, counted
+    between the first and the last of them and divided by how many gaps there
+    were. That is exact to the sample, so the tolerance can be too: a couple
+    of samples on the average of a dozen cycles, rather than a fifth of a
+    hertz.
+*/
 void cyclingItIsAnLfo()
 {
     std::printf ("cycling\n");
 
-    for (auto times : { std::pair<double, double> { 0.5, 2.3 },
-                        { 0.01, 0.01 },
-                        { 1.4, 1.4 },
-                        { 0.002, 0.004 } })
+    struct Case { double rise, fall, sampleRate; };
+
+    // The first four are the cases this check used to have, kept so that
+    // nothing it did prove is lost. The rest are the ones it needed: times
+    // that land between samples, at every rate the studio opens at, and with
+    // the rise both much shorter and much longer than the fall, because the
+    // error the conversion exists to prevent goes as rise minus fall over
+    // rise plus fall and so cancels exactly when they are equal.
+    const Case cases[] =
     {
-        auto slope = make (times.first, times.second, true);
+        { 0.5,     2.3,    48000.0 },
+        { 0.01,    0.01,   48000.0 },
+        { 1.4,     1.4,    48000.0 },
+        { 0.002,   0.004,  48000.0 },
+
+        { 0.0003,  0.35,   44100.0 },
+        { 0.0007,  0.5,    48000.0 },
+        { 0.00025, 2.0,    44100.0 },
+        { 0.35,    0.0003, 44100.0 },
+        { 0.0013,  0.017,  88200.0 },
+        { 0.00031, 0.11,   96000.0 },
+        { 0.0017,  0.9,    192000.0 },
+        { 0.123,   0.0011, 48000.0 },
+        { 0.00025, 0.00025, 44100.0 },
+        { 0.041,   0.0037, 44100.0 },
+    };
+
+    for (const auto& c : cases)
+    {
+        Synth::Slope slope;
+        slope.setSampleRate (c.sampleRate);
+        slope.setTimes (c.rise, c.fall);
+        slope.setCycling (true);
+        slope.reset();
 
         const double claimed = slope.cyclesPerSecond();
 
-        // Counted by the turns from falling back to rising, which is one
-        // whole trip round.
-        int crossings = 0;
-        double previous = slope.nextSample();
-        bool wasFalling = false;
+        // The peaks: a sample higher than the one before it and the one
+        // after. With a rise and a fall there is exactly one per cycle.
+        double a = slope.nextSample(), b = slope.nextSample();
+        long long first = -1, last = -1;
+        long long peaks = 0;
+        const long long limit = (long long) (c.sampleRate * (c.rise + c.fall) * 14.0) + 4000;
 
-        const int samples = (int) (rate * 6.0);
-
-        for (int i = 1; i < samples; ++i)
+        for (long long n = 2; n < limit; ++n)
         {
-            const double now = slope.nextSample();
+            const double v = slope.nextSample();
 
-            const bool fallingNow = now < previous;
+            if (b > a && v < b)
+            {
+                if (first < 0) first = n - 1;
+                last = n - 1;
+                ++peaks;
+            }
 
-            if (wasFalling && ! fallingNow)
-                ++crossings;
-
-            wasFalling = fallingNow;
-            previous = now;
+            a = b; b = v;
         }
 
-        const double measured = (double) crossings / 6.0;
+        if (peaks < 4)
+        {
+            fail ("only " + show ((double) peaks) + " cycles were seen");
+            continue;
+        }
 
-        std::printf ("    rise %s fall %s: claims %s Hz, measures %s Hz\n",
-                     show (times.first).c_str(), show (times.second).c_str(),
-                     show (claimed).c_str(), show (measured).c_str());
+        const double measured = (double) (last - first) / (double) (peaks - 1) / c.sampleRate;
+        const double samplesOut = std::fabs (measured - 1.0 / claimed) * c.sampleRate;
 
-        if (! (std::fabs (measured - claimed) < claimed * 0.02 + 0.2))
-            fail ("it claims " + show (claimed) + " Hz and runs at " + show (measured));
+        std::printf ("    rise %-8s fall %-8s at %-9s claims %-10s Hz, runs at %-10s Hz  (%s samples out)\n",
+                     show (c.rise).c_str(), show (c.fall).c_str(), show (c.sampleRate).c_str(),
+                     show (claimed).c_str(), show (1.0 / measured).c_str(),
+                     show (samplesOut).c_str());
+
+        // A segment can only end on a sample boundary, so one cycle may be a
+        // sample long or short; the average over a dozen of them may not be,
+        // because the remainder is carried rather than thrown away. Two
+        // samples is that rounding and nothing else. Before the conversion
+        // went in, the first of the non-whole cases above was out by 897.
+        if (! (samplesOut < 2.0))
+            fail ("rise " + show (c.rise) + " fall " + show (c.fall) + " at " + show (c.sampleRate)
+                      + " claims " + show (claimed) + " Hz and runs at " + show (1.0 / measured)
+                      + " Hz, which is " + show (samplesOut) + " samples out");
 
         // And the claim is the two times added together, which is the whole
         // point of saying it out loud.
-        const double expected = 1.0 / (times.first + times.second);
+        const double expected = 1.0 / (c.rise + c.fall);
 
         if (! (std::fabs (claimed - expected) < 1e-9))
             fail ("the claimed rate is not one over the two times together");
     }
+}
+
+/** The same property on the fired-once path: a fall is not shortened by the
+    rise that came before it.
+
+    This is the envelope half of the conversion, and it is worth its own
+    check because it is the half somebody hears. A percussive patch has a
+    rise at the floor and a fall of a second or two, which is exactly the
+    ratio at which reading a fraction of the rise as a fraction of the fall
+    costs the most: the fall loses up to one over the rise in samples of
+    itself, a ninth of it at the quarter millisecond floor.
+
+    `firedOnceItIsAnEnvelope` above cannot see it. Its times are 0.05 and
+    0.20 at 48 kHz, which are 2400 and 9600 samples, so there is no remainder
+    to misread.
+*/
+void theFallIsNotShortenedByTheRise()
+{
+    std::printf ("fired once, at times that land between samples\n");
+
+    struct Case { double rise, fall, sampleRate; };
+
+    const Case cases[] =
+    {
+        { 0.00025, 2.0,   44100.0 },
+        { 0.0003,  0.35,  44100.0 },
+        { 0.0007,  0.5,   48000.0 },
+        { 0.00031, 0.11,  96000.0 },
+        { 0.0013,  0.017, 88200.0 },
+        { 0.0051,  1.3,   192000.0 },
+    };
+
+    for (const auto& c : cases)
+    {
+        Synth::Slope slope;
+        slope.setSampleRate (c.sampleRate);
+        slope.setTimes (c.rise, c.fall);
+        slope.setCycling (false);
+        slope.reset();
+        slope.trigger();
+
+        long long ran = 0;
+        const long long limit = (long long) (c.sampleRate * (c.rise + c.fall) * 3.0) + 4000;
+
+        for (long long n = 0; n < limit; ++n)
+        {
+            slope.nextSample();
+
+            if (slope.isRunning())
+                ran = n + 1;
+        }
+
+        const double finished = (double) ran / c.sampleRate;
+        const double wanted   = c.rise + c.fall;
+        const double samplesOut = std::fabs (finished - wanted) * c.sampleRate;
+
+        std::printf ("    rise %-8s fall %-8s at %-9s finishes at %-10s s, wanted %-10s s  (%s samples out)\n",
+                     show (c.rise).c_str(), show (c.fall).c_str(), show (c.sampleRate).c_str(),
+                     show (finished).c_str(), show (wanted).c_str(), show (samplesOut).c_str());
+
+        // Each segment rounds up to a whole sample, so two samples covers
+        // both. The first case above was 7779 samples short before the fix,
+        // which is 176 ms of a two second decay.
+        if (! (samplesOut < 2.0))
+            fail ("rise " + show (c.rise) + " fall " + show (c.fall) + " at " + show (c.sampleRate)
+                      + " finished at " + show (finished) + " s rather than " + show (wanted)
+                      + " s, which is " + show (samplesOut) + " samples out");
+    }
+}
+
+/** The shape bends the path and does not change how long the path takes.
+
+    Stated separately from the check that it leaves both ends alone, because
+    the two are different claims and only one of them is about time. The
+    shape is applied to the position within a segment and the position is
+    advanced by an increment that knows nothing about the shape, so bending
+    it cannot move the period. A bend that did would make the shape control a
+    rate control as well, and on a cycling slope driving a vibrato that is a
+    shape knob that detunes.
+*/
+void theShapeDoesNotMoveThePeriod()
+{
+    std::printf ("shape against period\n");
+
+    const double sampleRate = 44100.0;
+    const double rise = 0.0009, fall = 0.237;       // neither a whole sample
+
+    double straight = 0.0;
+
+    for (double shape : { -1.0, -0.6, -0.2, 0.0, 0.2, 0.6, 1.0 })
+    {
+        Synth::Slope slope;
+        slope.setSampleRate (sampleRate);
+        slope.setTimes (rise, fall);
+        slope.setShape (shape);
+        slope.setCycling (true);
+        slope.reset();
+
+        // Counted by the turns into the fall, which is where the output
+        // stops rising, rather than by a level: a bent curve crosses any
+        // given level at a different time by design, and the period is what
+        // is being measured.
+        double a = slope.nextSample(), b = slope.nextSample();
+        long long first = -1, last = -1, peaks = 0;
+        const long long limit = (long long) (sampleRate * (rise + fall) * 14.0);
+
+        for (long long n = 2; n < limit; ++n)
+        {
+            const double v = slope.nextSample();
+
+            if (b > a && v < b)
+            {
+                if (first < 0) first = n - 1;
+                last = n - 1;
+                ++peaks;
+            }
+
+            a = b; b = v;
+        }
+
+        if (peaks < 4) { fail ("at shape " + show (shape) + " too few cycles were seen"); continue; }
+
+        const double measured = (double) (last - first) / (double) (peaks - 1) / sampleRate;
+
+        if (shape == 0.0)
+            straight = measured;
+
+        std::printf ("    shape %-7s period %s s\n", show (shape).c_str(), show (measured).c_str());
+
+        if (! (std::fabs (measured - (rise + fall)) * sampleRate < 2.0))
+            fail ("at shape " + show (shape) + " the period is " + show (measured)
+                      + " s rather than " + show (rise + fall));
+    }
+
+    if (straight <= 0.0)
+        fail ("the straight shape was never measured");
+}
+
+/** Which way round the fall bends, which the header's comment got wrong.
+
+    The comment used to attach the capacitor and the natural sounding decay
+    to the exponential end. The same bend is applied to the fall's position
+    and subtracted from one, so the character swaps: the end that falls
+    steeply and then tails off, which is what a discharging capacitor does,
+    is the logarithmic one. Pinned with numbers so that the corrected comment
+    is enforced rather than merely asserted, and so that flipping the sign of
+    the shape is a failure rather than a different opinion.
+*/
+void theFallBendsTheWayTheCommentSays()
+{
+    std::printf ("which way the fall bends\n");
+
+    const double sampleRate = 48000.0;
+    const double fall = 1.0;
+
+    // Below anything the fall can read, so the first shape has something to
+    // be above.
+    double previous = -1.0;
+
+    for (double shape : { -1.0, -0.5, 0.0, 0.5, 1.0 })
+    {
+        Synth::Slope slope;
+        slope.setSampleRate (sampleRate);
+        slope.setTimes (0.00025, fall);
+        slope.setShape (shape);
+        slope.setCycling (false);
+        slope.reset();
+        slope.trigger();
+
+        while (slope.getOutput() < 1.0 && slope.isRunning())
+            slope.nextSample();                         // up to the top
+
+        for (int i = 0; i < (int) (sampleRate * fall * 0.1); ++i)
+            slope.nextSample();                         // a tenth of the way down
+
+        const double tenth = slope.getOutput();
+
+        std::printf ("    shape %-7s a tenth of the way down the fall: %s\n",
+                     show (shape).c_str(), show (tenth).c_str());
+
+        // Monotonic in the shape: the more exponential it is, the longer it
+        // holds near the top. This is the direction, and it is the thing an
+        // inverted sign would break.
+        if (! (tenth > previous - 1e-9))
+            fail ("at shape " + show (shape) + " the fall held less than at the shape below it");
+
+        previous = tenth;
+    }
+
+    // And the logarithmic end really is the steep-then-tailing one, which is
+    // the claim the comment makes. A tenth of the way down it has already
+    // lost a third of its level, where a straight line has lost a tenth.
+    Synth::Slope log;
+    log.setSampleRate (sampleRate);
+    log.setTimes (0.00025, fall);
+    log.setShape (-1.0);
+    log.setCycling (false);
+    log.reset();
+    log.trigger();
+
+    while (log.getOutput() < 1.0 && log.isRunning())
+        log.nextSample();
+
+    for (int i = 0; i < (int) (sampleRate * fall * 0.1); ++i)
+        log.nextSample();
+
+    if (! (log.getOutput() < 0.7))
+        fail ("the logarithmic fall is not the steep one: a tenth of the way down it is at "
+                  + show (log.getOutput()));
+}
+
+/** A slope nobody configured still moves.
+
+    `Synth::Voice` calls `setSampleRate` on both of its slopes before any
+    note, so this is not reachable from the instrument. It is checked
+    because the failure it guards against is the one this project keeps
+    meeting in other costumes: the increments were left at zero until a
+    setter ran, so a default constructed slope reported `isRunning` true and
+    produced silence for ever. A module that says it is working and is not is
+    worse than one that refuses.
+*/
+void anUnconfiguredSlopeStillMoves()
+{
+    std::printf ("unconfigured\n");
+
+    Synth::Slope slope;
+    slope.trigger();
+
+    double peak = 0.0;
+
+    for (int i = 0; i < 400000; ++i)
+        peak = std::max (peak, slope.nextSample());
+
+    std::printf ("    peak over 400000 samples without a single setter: %s\n", show (peak).c_str());
+
+    if (! (peak > 0.999))
+        fail ("a slope nobody configured only reached " + show (peak));
 }
 
 /** The shape bends the path and leaves both ends where they were. */
@@ -381,6 +683,50 @@ void nothingUnreasonableBreaksIt()
 
     if (! std::isfinite (instant.cyclesPerSecond()))
         fail ("with both times at zero the rate is not a number");
+
+    // A TIME THAT IS NOT A NUMBER, which the sweep above cannot produce: a
+    // uniform distribution never draws one, however wide it is. `setTimes`
+    // used to pass a NaN through both of its comparisons, because every
+    // comparison against a NaN is false, and the slope then output NaN for
+    // as long as it lived. Nothing recovered it: a later good `setTimes`
+    // left `position` at NaN, and so did a `trigger`, which reads the
+    // position back out of the output.
+    for (double bad : { std::nan (""), -std::nan ("") })
+    {
+        Synth::Slope poisoned;
+        poisoned.setSampleRate (rate);
+        poisoned.setTimes (bad, 0.3);
+        poisoned.setCycling (true);
+        poisoned.reset();
+
+        if (! std::isfinite (poisoned.cyclesPerSecond()))
+            fail ("a time that is not a number made the rate not a number");
+
+        for (int i = 0; i < 4000; ++i)
+        {
+            const double v = poisoned.nextSample();
+
+            if (! (std::isfinite (v) && v >= 0.0 && v <= 1.0))
+            {
+                fail ("a time that is not a number made the output " + show (v));
+                break;
+            }
+        }
+
+        // And the other way round, so neither argument is the only one
+        // guarded.
+        Synth::Slope other;
+        other.setSampleRate (rate);
+        other.setTimes (0.01, bad);
+        other.trigger();
+
+        for (int i = 0; i < 4000; ++i)
+            if (! std::isfinite (other.nextSample()))
+            {
+                fail ("a fall time that is not a number made the output stop being finite");
+                break;
+            }
+    }
 }
 
 } // namespace
@@ -390,10 +736,14 @@ int main()
     std::printf ("Synth::Slope\n\n");
 
     firedOnceItIsAnEnvelope();
+    theFallIsNotShortenedByTheRise();
     cyclingItIsAnLfo();
     theShapeMovesThePathAndNotTheEnds();
+    theShapeDoesNotMoveThePeriod();
+    theFallBendsTheWayTheCommentSays();
     retriggeringDoesNotStep();
     cycledFastItIsAnOscillator();
+    anUnconfiguredSlopeStillMoves();
     nothingUnreasonableBreaksIt();
 
     std::printf ("\n");

@@ -65,11 +65,27 @@ public:
     /** Bends both segments, from minus one for logarithmic through zero for
         straight to plus one for exponential.
 
+        BOTH NAMES DESCRIBE THE RISE, AND ON THE FALL THE CHARACTER SWAPS.
+        The same bend is applied to the fall's own position and the result is
+        taken away from one, so a curve that starts slowly going up starts
+        slowly going down as well, which is to say it holds near the top and
+        then drops.
+
         Logarithmic rises fast and then eases in, which is what a struck
         thing's envelope does on the way up. Exponential starts slowly and
-        then runs away, which is what a capacitor charging through a resistor
-        does on the way down, and is why a decay set this way sounds natural
-        where a straight line sounds like a fader being moved.
+        then runs away.
+
+        So the end that gives the natural sounding decay, the one a capacitor
+        discharging through a resistor has, which falls steeply and then tails
+        off, is the LOGARITHMIC end and not the exponential one. Measured a
+        tenth of the way through the fall: shape -1 is at 0.5358, a straight
+        line is at 0.9000, and shape +1 is still at 0.9990.
+
+        This paragraph used to say the opposite, attaching the capacitor and
+        the natural decay to the exponential end. The first sentence of it was
+        right about the rise and the second was wrong about the fall, which is
+        how a comment claiming the opposite of the code survives a reading:
+        half of it checks out.
     */
     void setShape (double amount) noexcept
     {
@@ -131,7 +147,35 @@ public:
 
         while (position >= 1.0)
         {
-            position -= 1.0;
+            // THE LEFTOVER IS CONVERTED, NOT CARRIED ACROSS AS IT STANDS.
+            //
+            // `position` is a fraction of whichever segment is current, so one
+            // unit of it is the rise while rising and the fall while falling,
+            // and those are different lengths of time. A segment almost never
+            // ends exactly on a sample: it ends somewhere inside one, and the
+            // remainder is the part of the NEXT segment that has already
+            // happened. Subtracting one and going on reads a fraction of the
+            // rise as a fraction of the fall.
+            //
+            // The arithmetic says how much that costs. The rise ends up to
+            // one increment past its end, so the leftover is up to
+            // 1 / (rise * sampleRate), and read against the fall it skips that
+            // fraction of the fall. The period comes out as
+            // (rise + fall) + leftover * (rise - fall), so it is exact when
+            // the two times are equal, and short by nearly the whole leftover
+            // when the rise is the shorter of the two: at the quarter
+            // millisecond floor that is a ninth of the fall.
+            //
+            // Measured before the conversion was put in: a slope rising in
+            // 0.3 ms and falling in 0.35 s at 44.1 kHz went round 5.81 per
+            // cent fast while `cyclesPerSecond` reported the rate it was set
+            // to. That is the shape of fault this project keeps meeting, a
+            // number that is present, plausible and wrong, and it was
+            // invisible to the test because every time in it was a whole
+            // number of samples at 48 kHz, which leaves no remainder to
+            // misread.
+            const double leftover  = position - 1.0;
+            const double finishing = falling ? fallIncrement : riseIncrement;
 
             if (! falling)
             {
@@ -149,6 +193,16 @@ public:
                     return output;
                 }
             }
+
+            const double starting = falling ? fallIncrement : riseIncrement;
+
+            // One unit of the finishing segment is `1 / finishing` samples and
+            // one of the starting segment is `1 / starting`, so the leftover
+            // becomes `leftover * starting / finishing` of the segment it is
+            // about to be read against. The guard is for a segment with no
+            // increment at all, which cannot be advanced past and so has no
+            // leftover to convert: without it that case is 0 * infinity.
+            position = finishing > 0.0 ? leftover * (starting / finishing) : 0.0;
         }
 
         const double travelled = bend (position);
@@ -196,10 +250,27 @@ private:
         return std::pow (value, 1.0 / std::pow (3.0, shape));
     }
 
+    /** The floor is also what a time that is not a number becomes.
+
+        `setSampleRate` already refuses a rate that is not a number, by asking
+        whether it is above zero rather than whether it is below it, and this
+        asked the question the other way round: every comparison against a NaN
+        is false, so a NaN fell through both tests and was returned as the
+        time. The increment is then NaN, `position` is NaN at the next sample,
+        every comparison in `nextSample` that would move it on is false, and
+        the slope outputs NaN for as long as it lives. A later good
+        `setTimes` does not recover it, because `trigger` reads the position
+        back out of the output, which is also NaN: only `reset` clears it.
+
+        So one NaN reaching this, from a patch or from a modulation sum,
+        silences whatever the slope was driving and leaves nothing to say why.
+        Ordered so that the NaN is caught by the first test rather than
+        escaping both.
+    */
     static double clampTime (double seconds) noexcept
     {
-        if (seconds < 0.00025) return 0.00025;
-        if (seconds > 600.0)   return 600.0;
+        if (! (seconds > 0.00025)) return 0.00025;
+        if (seconds > 600.0)       return 600.0;
 
         return seconds;
     }
@@ -215,8 +286,17 @@ private:
     double fall = 0.30;
     double shape = 0.0;
 
-    double riseIncrement = 0.0;
-    double fallIncrement = 0.0;
+    // Computed from the times and the rate above rather than left at zero, so
+    // that a slope nobody has configured behaves like one set to those times
+    // instead of standing still. At zero, `position` never advances, the
+    // output is nothing for ever, and `isRunning` says true throughout: a
+    // module that reports itself working and produces silence. `Synth::Voice`
+    // calls `setSampleRate` on both of its slopes before any note, so this is
+    // not reachable from the instrument today; it is the same unconfigured
+    // section fault this project has already found elsewhere, and it costs one
+    // line to take away.
+    double riseIncrement = 1.0 / (0.01 * 44100.0);
+    double fallIncrement = 1.0 / (0.30 * 44100.0);
 
     double position = 0.0;
     double output = 0.0;
