@@ -1,5 +1,115 @@
 # Research backlog
 
+## Standing note: v0.19.0 is out and whole, and the deferral below was a one night hold
+
+Published from run **53290825899** on `f738b180`, dispatched at 11:26:56Z with
+`inputs[release_tag]=v0.19.0`. **Completed/success on all four jobs**, each on a
+real runner: `tests` at 11:40:06Z, `ubuntu-latest` at 11:45:28Z,
+`windows-latest` at 11:45:59Z and `macos-latest` at 12:01:03Z on runner
+`GitHub Actions 1000003163`. No job needed re-running, which is now two
+releases running.
+
+**Why this was a cut, and the entry below said what would make it one.**
+`git rev-list --count v0.18.0..HEAD` gave **8**, of which **two are things the
+owner would notice**: `ced84d7` (#147), a whole effect chain saved to a file and
+loaded onto another strip or another song, and `4269808` (#145), one plugin's
+settings saved as a real `.vstpreset`. The deferral below named the trigger
+exactly: "One more user visible change, or the owner reporting that a preset
+round trips through real hardware". #147 is that one more change, and two user
+visible changes is the v0.17.0 and v0.18.0 precedent. Minor bump, because both
+are features. The other six commits are release notes, backlog entries and
+`a14290d` (#146), which is hardening: it found no fault in the clip fade
+arithmetic that a shipped build can reach, since its one real gap is a guard
+against a non-positive tempo that is clamped to [20, 400] upstream. So it is
+deliberately absent from the summary paragraph, on the #140 reasoning below.
+
+**The chain's cross machine limit did not hold the release, and the reasoning is
+worth keeping.** A chain carried to another computer holds all of its slots even
+where the plugins are installed, because the file records where each plugin
+lived on the saving machine and the chain loader cannot yet resolve a
+description against the scanned plugin list the way opening a project does. The
+primary case, reusing a chain between songs on one machine, works; in the
+secondary case nothing is lost, because saving the project and reopening it
+brings every slot back. A known, stated, recoverable limit on a new feature is
+not a fault in a shipped build, and it is in the notes in the owner's voice and
+in the lead paragraph rather than only in the section. Holding a release for it
+would have held the preset feature too, which has no such limit.
+
+**The platform evidence is an identical tree, because main's own run lost its
+macOS job.** Branch run **53284691472** on `545dd63e` finished completed/success
+on all four jobs, macOS included on a real runner at 10:59:30Z, and that commit's
+tree is `3430d895`, byte identical to the tree squashed as `ced84d7`, checked
+with `git rev-parse` rather than assumed. Main's own push run **53286599709** on
+`ced84d7` went green on `tests`, `ubuntu-latest` and `windows-latest` and its
+`macos-latest` job was **cancelled for want of a runner** at around 11:20Z, so
+the run reads completed/failure. **That is the workflow's own documented failure
+mode and not a compile failure**, and anyone reading the run list will see a red
+main and have to be told why: the job never started, so it says nothing either
+way about the code. The identical tree above is what carries macOS for this
+release, and the release run then compiled it a third time on all three
+platforms from `f738b180`. The local suite passed as well: **77 of 77** test
+programs with the sanitizers, run here rather than taken from the brief.
+
+**The queue was cleared by hand before dispatching, on the v0.16.0 reasoning.**
+Run 53286662391, main's push build of `7ce3844`, was `in_progress` on its
+`tests` job when the notes were ready. It is a markdown only commit whose code is
+identical to `ced84d7`, so it was cancelled: a dispatch in the same concurrency
+group on `refs/heads/main` waits for the whole of it, macOS job included, and
+`cancel-in-progress` is false for everything but a pull request. The release run
+went to `in_progress` within one second of the dispatch. The notes commit
+`f738b18` carries `[skip ci]` for the same reason and triggered no run at all,
+which was confirmed from the run list rather than assumed.
+
+**What verification actually found, each check run rather than taken on trust.**
+
+- **Three archives, fetched through `releases/latest` rather than counted on the
+  page.** 302 to `v0.19.0` and the file at the end of it for all three: Windows
+  6 504 725 bytes, macOS 11 224 761, Linux 8 433 547, each matching what the API
+  reports for the asset. `releases/latest` itself resolves to
+  `releases/tag/v0.19.0`. Each was unzipped into its own empty directory and
+  carries the binary it should, confirmed with `file` rather than by name:
+  `ALLHAILPAN Studio.exe` is a PE32+ GUI x86-64 of 13 333 504 bytes,
+  `ALLHAILPAN Studio.app/Contents/MacOS/ALLHAILPAN Studio` is a Mach-O universal
+  binary with x86_64 and arm64 in it of 25 062 080, and `ALLHAILPAN Studio` is
+  an ELF 64-bit PIE x86-64 of 18 734 224.
+- **ASIO read out of the Windows job's own log**, not off a green tick:
+  `-- ASIO support enabled from D:/a/allhailpan-studio/allhailpan-studio/asiosdk/ASIOSDK`
+  at 11:42:14Z, with the SHA-256 check above it and no mismatch thrown. **And
+  read out of the shipped executable as well**: `strings` finds
+  `.?AVASIOAudioIODeviceType@juce@@`, `.?AVASIOAudioIODevice@juce@@` and the
+  Preferences line "This build includes ASIO, so an interface's own driver can
+  be used."
+- **Both of this release's features were read out of all three shipped
+  binaries**, which is new here and is worth keeping. A green job says the code
+  compiled; it does not say the feature reached the artifact somebody downloads.
+  `Effect Chains`, `Load a chain, replacing these effects...`, `Save preset...`
+  and `Load preset...` are all present in the Windows `.exe`, the Linux ELF and
+  the macOS universal binary, along with the export guard text. macOS carries no
+  ASIO symbols, which is correct rather than a gap.
+- **The body is 30 702 characters and was compared against the file character
+  for character.** `awk '/^## Since / { if (++seen > 1) exit }'` over
+  `RELEASE_NOTES.md` plus the footer line reproduces the published body exactly,
+  with no CRLF and nothing outside ASCII in it. The workflow's own check printed
+  the same 30 702 in the Windows job. It is 25 per cent of the cap. Note that
+  `RELEASE_NOTES.md` as a whole is not ASCII, because the control room section
+  under v0.8.0 uses the polarity symbol, but that line is far below the second
+  `## Since` and so is not in the body.
+- **The macOS job re-attaching did not disturb it.** The body was read at 11:45Z
+  with only the Windows and Linux archives attached and again after 12:01Z with
+  all three: 30 702 characters both times, and the second copy is the one diffed
+  against the file.
+- Not a draft, not a pre-release, tag `v0.19.0` on `f738b180` as a commit ref,
+  named `ALLHAILPAN Studio v0.19.0`.
+
+**What is still not covered, stated here because the notes say it too.** Neither
+feature has been through a real plugin: nothing in this sandbox can load a VST3,
+so a `.vstpreset` written here has never been opened in Cubase and a chain has
+never been rebuilt from one, which the deferral below already named as the thing
+this tree is least able to be judged on. The container parsing and the chain's
+apply arithmetic are tested without JUCE and the mixer half is not. And the
+chain loader resolving a plugin by description rather than by path is the next
+step on the feature, named in the notes as such.
+
 ## Standing question: deferred on 2027-01-01, one night after the last cut, with the span named
 
 **Not cut, and the count is the reason.** `git rev-list --count v0.18.0..HEAD`
