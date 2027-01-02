@@ -1,5 +1,44 @@
 # Hardening log
 
+## 2027-01-02: the rise and fall that is an envelope, an LFO and an oscillator
+
+### What is being looked at
+
+`Source/Synth/Slope.h` and `Tests/SlopeTest.cpp`. No night has audited it: it
+is not named anywhere earlier in this log and there is no mutation script for
+it in `Research/`. It is live, which the deferred headers are not:
+`Synth/Lfo.h` and `Synth/Voice.h` both build on it, so every PAN One patch
+with an envelope or a sweep in it runs through this code.
+
+It is also the header CLAUDE.md makes the most specific measurable claims
+about. "One module is honestly three." Its rate "is those two times added
+together". Its shape control's "centre is exactly straight rather than nearly
+straight". Each of those is a property a test can be pointed at, and the test
+is 409 lines against a 229 line header, a ratio under two where this project's
+strong tests run three and four to one.
+
+No open pull request touches either file.
+
+### Found while reading, before any test was written
+
+Three, confirmed by measurement. Written down now in case this run is cut off.
+
+1. **The leftover at a segment boundary is carried across in the old
+   segment's units and read as the new segment's position.** Measured: a
+   slope set to rise in 0.3 ms and fall in 0.35 s at 44.1 kHz cycles 5.81 per
+   cent fast, and `cyclesPerSecond()` reports the figure it was set to.
+2. **A NaN rise or fall time poisons the slope for good.** `clampTime` passes
+   NaN through where `setSampleRate` guards it.
+3. **The shape control's documentation points at the wrong end.** Measured a
+   tenth of the way down the fall: shape +1, which the comment calls the
+   capacitor-like natural decay, is still at 0.9990; shape -1 is at 0.5358,
+   which is the RC-like curve.
+
+### What is left to do
+
+Reachability of 1 and 2 through `Lfo.h` and `Voice.h`, the fix, the test that
+would have caught it, and the mutation sweep.
+
 ## 2027-01-01: the fade at every clip edge, which nothing had audited
 
 ### Status: done, 49 mutations, 44 caught, 5 checked no-ops, no fault in the header, three faults above it that this run may not touch
