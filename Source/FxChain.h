@@ -1,6 +1,4 @@
 #pragma once
-#include <algorithm>
-
 #include "FxMove.h"
 #include "SlotMix.h"
 
@@ -52,10 +50,24 @@
     for a chain there is nothing to obey.
 
     The file is written as the same `<FX>` and `<HOSTED>` elements an `.ahp`
-    carries, through `ProjectIO`'s own `writePlugin` and `readPlugin`. That is
-    not laziness about the format: it is what gives a chain the missing plugin
-    behaviour below for free, by the same path a project takes, rather than a
-    second mechanism that could be half implemented.
+    carries, through `ProjectIO`'s own `writePlugin`, so there is one
+    description of how a hosted plugin is serialised and a chain inherits the
+    placeholder a project already has for a plugin this computer cannot start.
+
+    **It does not read them by the same route, and that is a real limitation
+    rather than a detail.** `ProjectIO`'s `readPlugin` takes a `PluginFactory`,
+    and the one `MainComponent` supplies resolves a saved description against
+    this computer's scanned plugins first, by identifier and then by name and
+    maker, because the same plugin lives at a different path on a different
+    machine. A chain loader cannot use it: it creates its plugins
+    asynchronously, for the reason `ProjectIO.h` gives, and the list it would
+    need to resolve against lives in `PluginManager`, which the mixer has no
+    reach to. So a chain carried to another computer holds its slots instead of
+    filling them, even where the plugins are installed and scanned: the state
+    survives, the order survives, nothing is dropped, and saving the project
+    and opening it again resolves them. That is the safe direction to fail in
+    and it is not the intended one. Recorded in `Research/BACKLOG.md` as the
+    next step on this feature.
 
     THE SLOT INDEX IS THE PROPERTY THIS WHOLE FEATURE IS ABOUT
 
@@ -66,6 +78,11 @@
     - Avid, "Making Inserts Inactive": "When a plug-in insert is inactive it
       retains its assignment, position, and related automation data", and
       inserts are made inactive automatically when the plugin is not installed.
+      Quoted for the position, which is what this header is about. Automation
+      is a separate question and this code answers it by leaving every lane
+      exactly where it is: see `MixerComponent::applyChainFile`, which says
+      what that means for a replace and why no better answer was invented
+      here.
     - Cockos, REAPER User Guide 7.26 section 6.20: "You can still load the
       project file, the FX will still be listed in the track FX chain but it
       will not be available."
@@ -137,6 +154,18 @@ namespace FxChain
         resource path, Cubase in `FX Chain Presets` under Documents or Library.
         Spelled out rather than abbreviated because a person browsing for one
         reads the folder name. */
+    /** The most a chain file may expand to when it is decompressed.
+
+        A chain is eight plugin states and a handful of attributes, so a real
+        one is kilobytes and a large one, from a sampler or a convolution
+        reverb with its impulse inside its state, is megabytes. 64 of them is
+        far past anything honest and far below a file that would take the
+        studio down trying to hold it, which is the same trade `applyPreset`
+        makes for a single preset and the reason it is made here: a chain
+        arrives from wherever somebody got it, and a small file of compressed
+        nothing expands without limit unless a reader says where to stop. */
+    inline constexpr long long kMaxFileBytes = 64ll * 1024 * 1024;
+
     inline constexpr const char* kExtension  = "ahfx";
     inline constexpr const char* kFolderName = "Effect Chains";
 
@@ -205,6 +234,7 @@ namespace FxChain
         tooManySlots,     /**< more slots than any rack has */
         slotOutOfRange,   /**< a slot number no rack could hold */
         duplicateSlot,    /**< two entries claiming one slot */
+        unsortedSlots,    /**< slots that do not ascend, so the chain's order is not its own */
         slotPastRack,     /**< a chain saved from a deeper rack than this one */
         notEnoughRoom     /**< nowhere for the whole chain to go */
     };
@@ -223,6 +253,7 @@ namespace FxChain
             case Problem::tooManySlots:   return "it holds more effects than a rack has slots";
             case Problem::slotOutOfRange: return "it names a slot that no rack has";
             case Problem::duplicateSlot:  return "two of its effects claim the same slot";
+            case Problem::unsortedSlots:  return "its effects are not in slot order";
             case Problem::slotPastRack:   return "it was saved from a rack with more slots than this one";
             case Problem::notEnoughRoom:  return "there aren't enough free slots for it";
         }
@@ -301,6 +332,23 @@ namespace FxChain
 
             seen[slot] = true;
 
+            // ASCENDING, because `Mode::add` lays the chain down in the order
+            // the entries are in and an entry's slot is what says where it sat
+            // in the chain that was saved. A writer always produces them in
+            // order: `MixerComponent::saveChain` walks the rack upward. A file
+            // whose slots descend is therefore hand made, and laying it down
+            // in document order would reverse the signal path while every
+            // other property about it held. Refused rather than sorted, for
+            // the reason this header refuses everything else: a chain whose
+            // order had been decided for it is not the chain in the file, and
+            // nothing about the result would say so.
+            //
+            // An audit found this: the sweep builds its chains from a bit mask
+            // and so could only ever produce ascending ones, which is how a
+            // property nothing was testing came to look tested.
+            if (i > 0 && slot <= chain.entries[i - 1].slot)
+                return Problem::unsortedSlots;
+
             // Checked after the range and the duplicate, so that a file naming
             // slot 99 twice is reported as the nonsense it is rather than as a
             // rack mismatch. This one is last because it is the only refusal
@@ -348,8 +396,12 @@ namespace FxChain
         adds goes after, which is also what PreSonus promises by "without
         affecting existing device assignments".
 
-        Returns `rack.slots` when the rack is full, which is not a valid slot and
-        is what makes the room check below refuse. */
+        Returns `rack.slots`, which is not a valid slot, whenever the rack's last
+        occupied slot is its last slot. That is not the same as the rack being
+        full: a rack holding one effect in slot 7 and nothing else has seven
+        free slots and no room after it at all. Anything asking whether a chain
+        can be added has to ask this and not how many slots are free, and an
+        audit caught the menu doing the second. */
     inline int firstSlotAfterRack (const Rack& rack) noexcept
     {
         int after = 0;

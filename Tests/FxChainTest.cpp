@@ -419,6 +419,38 @@ void checkValidation()
     check (FxChain::validate (twice, kSlots) == P::duplicateSlot,
            "two entries claiming one slot were accepted");
 
+    // SLOTS THAT DO NOT ASCEND. `Mode::add` lays a chain down in the order the
+    // entries are in, so a file whose slots run backwards would have its signal
+    // path reversed with every other property about it holding. The sweep
+    // cannot see this at all: `chainFromMask` walks a bit mask upward, so every
+    // chain it builds is already in order, which is how this came to look
+    // tested when an audit found it was not.
+    FxChain::Chain backwards;
+    backwards.count = 3;
+    backwards.entries[0].slot = 5;
+    backwards.entries[1].slot = 2;
+    backwards.entries[2].slot = 0;
+    check (FxChain::validate (backwards, kSlots) == P::unsortedSlots,
+           "a chain whose slots run backwards was accepted");
+
+    // And one pair out of order in the middle of an otherwise ascending file,
+    // which is what a hand edit actually looks like.
+    FxChain::Chain swapped;
+    swapped.count = 4;
+    swapped.entries[0].slot = 0;
+    swapped.entries[1].slot = 3;
+    swapped.entries[2].slot = 1;
+    swapped.entries[3].slot = 5;
+    check (FxChain::validate (swapped, kSlots) == P::unsortedSlots,
+           "a chain with one pair out of order was accepted");
+
+    // The ascending rule must not refuse an ordinary chain, including one that
+    // runs over every slot and one of a single entry.
+    check (FxChain::validate (chainFromMask (0xffu), kSlots) == P::none,
+           "a full ascending chain was refused");
+    check (FxChain::validate (chainFromMask (0x20u), kSlots) == P::none,
+           "a chain of one effect was refused");
+
     // A chain saved from a deeper rack than this one. Not nonsense, and not the
     // same answer as a slot no rack has: a bigger rack would take it.
     FxChain::Chain deeper;
@@ -465,7 +497,7 @@ void checkValidation()
     // Every problem says something, and none of them says the same thing.
     const P all[] { P::none, P::notAChain, P::unknownVersion, P::noSlots,
                     P::tooManySlots, P::slotOutOfRange, P::duplicateSlot,
-                    P::slotPastRack, P::notEnoughRoom };
+                    P::unsortedSlots, P::slotPastRack, P::notEnoughRoom };
 
     for (const auto a : all)
     {

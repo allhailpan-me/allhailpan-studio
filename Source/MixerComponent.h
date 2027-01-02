@@ -4303,16 +4303,11 @@ private:
         name a location do the same thing: REAPER keeps chains in `FXChains`
         under its resource path, Cubase in `FX Chain Presets` under Documents
         or Library. */
-    static juce::File chainFolder (bool forWriting)
+    static juce::File chainFolder()
     {
-        auto folder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
-                          .getChildFile ("ALLHAILPAN Studio")
-                          .getChildFile (FxChain::kFolderName);
-
-        if (forWriting)
-            folder.createDirectory();
-
-        return folder;
+        return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                   .getChildFile ("ALLHAILPAN Studio")
+                   .getChildFile (FxChain::kFolderName);
     }
 
     static void refuseChain (const juce::String& title, const juce::String& why)
@@ -4421,8 +4416,16 @@ private:
         const auto leaf = (safeName.isEmpty() ? juce::String ("Chain") : safeName)
                             + "." + FxChain::kExtension;
 
+        // NOT created here. `loadChain` states the principle and this used to
+        // break it: a folder made as a side effect of opening a dialog is a
+        // folder somebody did not ask for, and they may press Cancel. It is
+        // created on the way to writing the file instead.
+        auto startIn = chainFolder();
+        if (! startIn.isDirectory())
+            startIn = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+
         chainChooser = std::make_unique<juce::FileChooser> ("Save the effects on " + name + " as a chain",
-                                                            chainFolder (true).getChildFile (leaf),
+                                                            startIn.getChildFile (leaf),
                                                             juce::String ("*.") + FxChain::kExtension);
 
         // Shared rather than copied into a string, so the bytes that reach the
@@ -4512,7 +4515,7 @@ private:
         // side effect of opening a dialog is a folder somebody did not ask for,
         // and a chain that came from somewhere else is a perfectly ordinary
         // thing to load.
-        auto startIn = chainFolder (false);
+        auto startIn = chainFolder();
         if (! startIn.isDirectory())
             startIn = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
 
@@ -4560,12 +4563,36 @@ private:
                 return;
             }
 
+            // BOUNDED, rather than read to the end. A small file of compressed
+            // nothing expands without limit, and a chain arrives from wherever
+            // somebody got it. One byte over the ceiling is asked for so that
+            // reaching it can be told from ending exactly on it. See
+            // FxChain::kMaxFileBytes, and applyPreset for the same trade.
             juce::GZIPDecompressorInputStream unzipped (&in, false);
-            root = juce::parseXML (unzipped.readEntireStreamAsString());
+
+            juce::MemoryOutputStream text;
+            if (text.writeFromInputStream (unzipped, FxChain::kMaxFileBytes + 1)
+                    > FxChain::kMaxFileBytes)
+            {
+                refuseChain (title, file.getFileName() + " is too large to be an effect chain.");
+                return;
+            }
+
+            root = juce::parseXML (text.toString());
         }
 
         if (root == nullptr)
-            root = juce::parseXML (file);   // uncompressed, in case someone edited it by hand
+        {
+            // Uncompressed, in case someone edited it by hand. Bounded for the
+            // reason above: the file on disk is its own ceiling here.
+            if (file.getSize() > FxChain::kMaxFileBytes)
+            {
+                refuseChain (title, file.getFileName() + " is too large to be an effect chain.");
+                return;
+            }
+
+            root = juce::parseXML (file);
+        }
 
         if (root == nullptr || ! root->hasTagName (FxChain::kRootTag))
         {
@@ -4574,7 +4601,15 @@ private:
             return;
         }
 
-        if (root->getIntAttribute ("version", 1) > FxChain::kFormatVersion)
+        // BOTH WAYS. The header says a reader refuses a version it does not know
+        // rather than reading it as the version it does know, and this used to
+        // test one side of that: `version="0"`, `version="-3"` and a version
+        // somebody typed a word into, which `getIntAttribute` reads as 0, were
+        // all accepted and read as version 1. An audit caught the claim being
+        // stronger than the code.
+        const int version = root->getIntAttribute ("version", 0);
+
+        if (version < 1 || version > FxChain::kFormatVersion)
         {
             refuseChain (title, file.getFileName() + ": "
                                     + FxChain::describe (FxChain::Problem::unknownVersion) + ".");
@@ -4640,6 +4675,41 @@ private:
             if (plan.clear[slot])
                 removeFx (insertIndex, slot);
 
+        // EVERY LANE IS LEFT EXACTLY WHERE IT IS, and that is a decision rather
+        // than an omission, so it is written down here.
+        //
+        // An automation curve names an effect parameter as
+        // `(insert, fxSlot, paramIndex)`. A replace puts different plugins into
+        // those slots, so a lane that drove a compressor's threshold now drives
+        // parameter 4 of whatever arrived. Nothing is remapped and nothing is
+        // dropped: there is no address to remap one to, since the chain's
+        // plugins are not the rack's plugins under another name, and dropping a
+        // lane is deleting somebody's work on the strength of a guess.
+        //
+        // An audit challenged the first version of this reasoning, which was
+        // that loading one plugin into one occupied slot already does the same
+        // thing. It does, and it is not the same to a user: that gesture
+        // rewrites the slot they are pointing at, and this one rewrites up to
+        // eight they cannot see. No reference documents a policy for it, which
+        // is why none is invented here, and it is recorded in
+        // `Research/BACKLOG.md` as an open question rather than left for
+        // somebody to find. `Mode::add` does not have the problem at all: it
+        // only writes slots that were free, which no lane can be aimed at.
+        //
+        // What is NOT left alone is the engine's own record of what automation
+        // last wrote to a slot, and that needs no call from here:
+        // `AudioEngine::setFx` re-seeds it for the incoming plugin under the
+        // graph lock. An audit found a `forgetAutomationFor` here doing nothing
+        // but taking that lock a second time per slot, with a comment claiming
+        // a purpose it could not serve.
+
+        // Superseded if anything else loads a chain into this insert while the
+        // plugins are starting. See `chainGeneration`.
+        const int generation = ++chainGeneration;
+
+        auto outcome = std::make_shared<ChainOutcome>();
+        outcome->outstanding = plan.count;
+
         for (int i = 0; i < plan.count; ++i)
         {
             const int landing = plan.landing[i];
@@ -4652,7 +4722,9 @@ private:
                 // Nothing to ask for, so the slot is held with what the file
                 // said rather than left free. A damaged description is not a
                 // reason to move the effects after it.
+                outcome->notStarted.add (ProjectIO::pluginName (*slot.hosted));
                 holdChainSlot (insertIndex, landing, std::move (slot));
+                finishChainLoad (outcome);
                 continue;
             }
 
@@ -4663,9 +4735,10 @@ private:
             auto held = std::make_unique<juce::XmlElement> (*slot.hosted);
             const bool bypassed = slot.bypassed;
             const float dry     = slot.dry;
+            const auto shownAs  = ProjectIO::pluginName (*slot.hosted);
 
             formats.createPluginInstanceAsync (description, engine.getSampleRate(), engine.getBlockSize(),
-                [safe, state, bypassed, dry, insertIndex, landing,
+                [safe, state, bypassed, dry, insertIndex, landing, generation, outcome, shownAs,
                  kept = std::shared_ptr<juce::XmlElement> (std::move (held))]
                 (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String&)
             {
@@ -4674,23 +4747,71 @@ private:
 
                 auto& self = *safe;
 
+                // SUPERSEDED, so this instance is dropped and nothing is said.
+                // The plan was made against a rack that has since been planned
+                // over by another chain, and that chain has emptied the slots
+                // it wanted: writing here would put one chain's effect into
+                // another chain's rack, and the result would be neither of
+                // them. Nothing is reported because the user asked for the
+                // second load and got it. No report fires at all for the
+                // abandoned one, which is why this returns without finishing
+                // it.
+                if (generation != self.chainGeneration)
+                    return;
+
+                // A BOUNCE THAT STARTED WHILE THE PLUGINS WERE STARTING.
+                // `renderOffline` holds the graph lock for the whole of a
+                // render on its own thread, and every engine call below takes
+                // that lock blocking, so going on here would freeze the
+                // message thread on a spin lock for the length of the export
+                // with nothing on screen to say why. The checks at the menu
+                // and at the moment of applying cannot cover this: a callback
+                // arrives later than both. An audit found the gap.
+                if (self.engine.isRenderingOffline())
+                {
+                    outcome->bounced.add (shownAs);
+                    self.finishChainLoad (outcome);
+                    return;
+                }
+
+                // THE RACK MOVED UNDER THE WAIT. The landing was decided before
+                // any plugin was asked to start, which is what keeps a slot
+                // from moving, and the price of deciding early is that the rack
+                // can change before the answer arrives: a move, a remove, or
+                // somebody loading an effect into a slot this chain had just
+                // emptied. `setFx` would destroy whatever is there, with its
+                // editor window still open on it, which is the fault
+                // `MainComponent::loadFx` closes by closing the window first
+                // and `AudioEngine::applyFxCopy` closes by refusing with "The
+                // rack changed while the plugin was starting". Refused here for
+                // the same reason, per slot rather than for the whole chain,
+                // because the other slots are nobody's mistake.
+                if (self.engine.getFx (insertIndex, landing) != nullptr
+                    || self.project.missingFx.count (insertIndex * kNumFxSlots + landing) > 0)
+                {
+                    outcome->rackChanged.add (shownAs);
+                    self.finishChainLoad (outcome);
+                    return;
+                }
+
                 if (instance == nullptr)
                 {
                     // THE SLOT IS HELD, NOT DROPPED, and this is the line the
                     // whole feature is about. Every reference that documents
-                    // the case does the same: Avid makes the insert inactive
-                    // and it "retains its assignment, position, and related
-                    // automation data", REAPER leaves it listed in the chain,
-                    // and Ardour substitutes a stub whose stated purpose is
-                    // that re-saving does not corrupt what it could not load.
-                    // The state is kept verbatim so that installing the plugin
-                    // and opening the project again brings the settings back
-                    // rather than a plugin at its defaults.
+                    // the case keeps the slot: Avid makes the insert inactive
+                    // and it retains its position, REAPER leaves it listed in
+                    // the chain, and Ardour substitutes a stub whose stated
+                    // purpose is that re-saving does not corrupt what it could
+                    // not load. The state is kept verbatim so that installing
+                    // the plugin and opening the project again brings the
+                    // settings back rather than a plugin at its defaults.
                     ChainSlot back;
                     back.hosted   = std::make_unique<juce::XmlElement> (*kept);
                     back.bypassed = bypassed;
                     back.dry      = dry;
+                    outcome->notStarted.add (shownAs);
                     self.holdChainSlot (insertIndex, landing, std::move (back));
+                    self.finishChainLoad (outcome);
                     return;
                 }
 
@@ -4703,31 +4824,23 @@ private:
 
                 instance->addListener (&self.edits);
 
-                // Whatever was held there is not held any more, because
-                // something is really in the slot now. Erased before the slot
-                // is filled so the rack is never briefly both.
-                self.project.missingFx.erase (insertIndex * kNumFxSlots + landing);
-
                 self.engine.setFx (insertIndex, landing, std::move (instance));
 
                 // AFTER setFx AND NOT BEFORE. setFx clears the bypass and the
                 // blend on purpose, because both belong to the effect rather
-                // than to the slot it sits in, so a chain that set them first
-                // would come back with every bypass off and every blend at
-                // none. `ProjectIO::load` writes them in this order for the
+                // than to the slot it is sitting in, so a chain that set them
+                // first would come back with every bypass off and every blend
+                // at none. `ProjectIO::load` writes them in this order for the
                 // same reason.
                 self.engine.setFxBypass (insertIndex, landing, bypassed);
                 self.engine.setFxDry (insertIndex, landing, dry);
-
-                // And the studio's own record of what automation last wrote to
-                // this slot, which is about a plugin that is no longer there.
-                // See AudioEngine::forgetAutomationFor.
-                self.engine.forgetAutomationFor (insertIndex, landing);
 
                 self.refresh();
 
                 if (self.onEdited)
                     self.onEdited();
+
+                self.finishChainLoad (outcome);
             });
         }
 
@@ -4736,6 +4849,66 @@ private:
         if (onEdited)
             onEdited();
     }
+
+    /** What one chain load is still waiting for, and what it will have to say.
+
+        Shared by every callback of one load, because each of them arrives on
+        its own turn of the message loop and only the last one knows whether
+        there is anything to tell anybody. Without it a chain that could not
+        fill three of its slots says nothing at all, which an audit pointed out
+        is how a user ends up looking at red rows with no explanation: a project
+        load has `LoadReport::missingPlugins` for exactly this and a chain had
+        nothing. */
+    struct ChainOutcome
+    {
+        int outstanding = 0;
+        juce::StringArray notStarted;    // held: the plugin would not start here
+        juce::StringArray rackChanged;   // dropped: the slot was taken while it started
+        juce::StringArray bounced;       // dropped: a mixdown began while it started
+    };
+
+    /** One entry of a load has settled. Reports once the last of them has.
+
+        Said once per load rather than once per slot, because three boxes in a
+        row for one gesture is a studio nobody would read. */
+    void finishChainLoad (const std::shared_ptr<ChainOutcome>& outcome)
+    {
+        if (outcome == nullptr || --outcome->outstanding > 0)
+            return;
+
+        juce::StringArray lines;
+
+        if (! outcome->notStarted.isEmpty())
+            lines.add ("These effects didn't start on this computer, so their slots are being held with "
+                       "their settings kept: " + outcome->notStarted.joinIntoString (", ")
+                       + ". If they are installed here, rescan them in Preferences, or save and reopen "
+                         "the project, which looks them up by name as well as by where they were.");
+
+        if (! outcome->rackChanged.isEmpty())
+            lines.add ("These weren't loaded because their slots were taken while they were starting: "
+                       + outcome->rackChanged.joinIntoString (", ") + ".");
+
+        if (! outcome->bounced.isEmpty())
+            lines.add ("These weren't loaded because a mixdown started while they were starting: "
+                       + outcome->bounced.joinIntoString (", ") + ".");
+
+        if (lines.isEmpty())
+            return;
+
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                          .withIconType (juce::MessageBoxIconType::InfoIcon)
+                                          .withTitle ("The effect chain loaded with something missing")
+                                          .withMessage (lines.joinIntoString ("\n\n"))
+                                          .withButton ("OK"),
+                                      nullptr);
+    }
+
+    /** Which chain load is the current one.
+
+        A plain counter rather than a flag, because the question a callback has
+        to answer is not "is a load running" but "is the load I belong to still
+        the one the user asked for". */
+    int chainGeneration = 0;
 
     /** Keeps a slot whose plugin could not be started.
 
@@ -4747,8 +4920,16 @@ private:
         file carries the project's own `<HOSTED>` elements. */
     void holdChainSlot (int insertIndex, int slot, ChainSlot&& from)
     {
+        // Unreachable today, because every rack in this studio is kNumFxSlots
+        // deep and the plan refuses anything past it. Asserted rather than
+        // returned quietly all the same: losing a slot is the one failure this
+        // whole feature exists to prevent, so if it ever becomes reachable it
+        // should stop a developer rather than a user.
         if (! juce::isPositiveAndBelow (slot, kNumFxSlots) || from.hosted == nullptr)
+        {
+            jassertfalse;
             return;
+        }
 
         project.missingFx[insertIndex * kNumFxSlots + slot] = std::move (from.hosted);
 
@@ -4794,7 +4975,13 @@ private:
                       rack.freeCount() < rack.slots, false);
         menu.addSeparator();
         menu.addItem (2, "Load a chain, replacing these effects...");
-        menu.addItem (3, "Add a chain after these effects...", rack.freeCount() > 0, false);
+        // ROOM AFTER THE RACK, NOT FREE SLOTS, and an audit caught the
+        // difference. A rack holding one effect in slot 7 has seven free slots
+        // and nowhere at all to add a chain, so asking `freeCount` offered the
+        // item, let somebody browse for a file, and then told them there were
+        // not enough free slots while they were looking at seven of them.
+        menu.addItem (3, "Add a chain after these effects...",
+                      FxChain::firstSlotAfterRack (rack) < rack.slots, false);
 
         juce::Component::SafePointer<MixerComponent> safe (this);
         const int insert = selected;    // the rack the menu was opened on, not

@@ -21,13 +21,15 @@ existing chain is unaffected" and "the existing slots are unaffected". None of
 those announces itself, so the only evidence the test can see them is a run
 where they are put there on purpose.
 
-THE MUTATION THIS FILE EXISTS FOR IS NUMBER 0. Dropping a slot whose plugin
-will not start is the one fault every reference documents a remedy for, and it
-is one line of C++ that everybody writes. It cannot be mutated in the plan,
-because the plan is made before any plugin is asked to start: that ordering is
-the design. So the test simulates the apply path with an arbitrary subset of a
-chain failing to resolve, and the mutations here break the arithmetic that
-ordering rests on.
+THE FAULT THIS FILE IS REALLY ABOUT CANNOT BE MUTATED HERE AT ALL, and that is
+worth saying rather than implying otherwise. Dropping a slot whose plugin will
+not start is the one fault every reference documents a remedy for, and it is one
+line of C++ that everybody writes, `if (! plugin) continue;`. It cannot appear
+in the plan, because the plan is made before any plugin is asked to start: that
+ordering is the design. So the test simulates the apply path with an arbitrary
+subset of a chain failing to resolve, and what the mutations below break is the
+arithmetic that ordering rests on. Mutation 0, a replace that compacts the
+chain, is the nearest thing to it that the plan can express.
 
 The broken copies are compiled WITH THE SANITIZERS, with exactly the flags
 Tests/run.sh uses, float-cast-overflow and _GLIBCXX_ASSERTIONS included.
