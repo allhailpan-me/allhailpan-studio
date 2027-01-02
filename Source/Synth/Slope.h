@@ -89,6 +89,34 @@ public:
     */
     void setShape (double amount) noexcept
     {
+        // THE SAME QUESTION `clampTime` ASKS, AND FOR THE SAME REASON. Written
+        // the obvious way round, every comparison against a value that is not
+        // a number is false, so one fell through both of these and was stored:
+        // `bend` then raises three to a power that is not a number and the
+        // output is not a number for as long as the slope lives. It is worse
+        // here than it is for the times, because `reset` clears the position
+        // and the output and does not touch the shape, so nothing recovers it
+        // except another `setShape`.
+        //
+        // Not reachable from the instrument, since `PanOneParams.h` declares
+        // the shape as a bounded control and nothing modulates it, which is
+        // also true of the times. Guarded anyway, so that the discipline this
+        // header states in one setter is true of all three of them.
+        //
+        // IT FALLS BACK TO STRAIGHT AND NOT TO EITHER END, which is the one
+        // place this differs from `clampTime`. A time has to be some length
+        // and the floor is the least surprising one; a shape has a plainest
+        // setting, and it is the middle. That is the discipline
+        // `PanOneParams.h` states for a choice nobody recognises: the entry
+        // that is safe to land on is the plainest one, not the first in the
+        // list. Landing on minus one would make a lost shape the most bent
+        // curve the control offers.
+        if (std::isnan (amount))
+        {
+            shape = 0.0;
+            return;
+        }
+
         shape = amount < -1.0 ? -1.0 : (amount > 1.0 ? 1.0 : amount);
     }
 
@@ -164,12 +192,16 @@ public:
             // (rise + fall) + leftover * (rise - fall), so it is exact when
             // the two times are equal, and short by nearly the whole leftover
             // when the rise is the shorter of the two: at the quarter
-            // millisecond floor that is a ninth of the fall.
+            // millisecond floor and 44.1 kHz the rise is 11.025 samples, so
+            // the most that can be lost is one part in 11.025, nine per cent
+            // of the fall.
             //
             // Measured before the conversion was put in: a slope rising in
-            // 0.3 ms and falling in 0.35 s at 44.1 kHz went round 5.81 per
-            // cent fast while `cyclesPerSecond` reported the rate it was set
-            // to. That is the shape of fault this project keeps meeting, a
+            // 0.3 ms and falling in 0.35 s at 44.1 kHz came out with a period
+            // 5.81 per cent short, which is 6.17 per cent fast in the rate the
+            // test prints, while `cyclesPerSecond` reported the rate it was
+            // set to. The two figures are the same fault counted from either
+            // end and an audit caught them being used interchangeably here. That is the shape of fault this project keeps meeting, a
             // number that is present, plausible and wrong, and it was
             // invisible to the test because every time in it was a whole
             // number of samples at 48 kHz, which leaves no remainder to
@@ -293,10 +325,18 @@ private:
     // module that reports itself working and produces silence. `Synth::Voice`
     // calls `setSampleRate` on both of its slopes before any note, so this is
     // not reachable from the instrument today; it is the same unconfigured
-    // section fault this project has already found elsewhere, and it costs one
-    // line to take away.
-    double riseIncrement = 1.0 / (0.01 * 44100.0);
-    double fallIncrement = 1.0 / (0.30 * 44100.0);
+    // section fault this project has already found elsewhere.
+    //
+    // WRITTEN AS THE SAME EXPRESSION `updateIncrements` USES, not as the
+    // numbers it comes to. These are initialised in declaration order, after
+    // the three members above, so the arithmetic is the one arithmetic and
+    // there is no second copy of the defaults to fall out of step with the
+    // first. An audit found the literal form: three separate mutations of it,
+    // a wrong time and a wrong rate and the two swapped, all survived the
+    // whole test, because nothing can check a figure that is only stated once
+    // against the figure it is supposed to agree with.
+    double riseIncrement = 1.0 / (rise * sampleRate);
+    double fallIncrement = 1.0 / (fall * sampleRate);
 
     double position = 0.0;
     double output = 0.0;

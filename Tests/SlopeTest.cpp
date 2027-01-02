@@ -250,8 +250,9 @@ void cyclingItIsAnLfo()
     check because it is the half somebody hears. A percussive patch has a
     rise at the floor and a fall of a second or two, which is exactly the
     ratio at which reading a fraction of the rise as a fraction of the fall
-    costs the most: the fall loses up to one over the rise in samples of
-    itself, a ninth of it at the quarter millisecond floor.
+    costs the most: the fall loses up to one part in however many samples the
+    rise is, which at the quarter millisecond floor and 44.1 kHz is one in
+    11.025, nine per cent of it.
 
     `firedOnceItIsAnEnvelope` above cannot see it. Its times are 0.05 and
     0.20 at 48 kHz, which are 2400 and 9600 samples, so there is no remainder
@@ -302,8 +303,10 @@ void theFallIsNotShortenedByTheRise()
                      show (finished).c_str(), show (wanted).c_str(), show (samplesOut).c_str());
 
         // Each segment rounds up to a whole sample, so two samples covers
-        // both. The first case above was 7779 samples short before the fix,
-        // which is 176 ms of a two second decay.
+        // both, and the worst of these cases uses 0.76 of it. The first case
+        // above was 7800 samples short before the fix, which is 176 ms of a
+        // two second decay and is what the sweep still reports for the
+        // mutation that puts it back.
         if (! (samplesOut < 2.0))
             fail ("rise " + show (c.rise) + " fall " + show (c.fall) + " at " + show (c.sampleRate)
                       + " finished at " + show (finished) + " s rather than " + show (wanted)
@@ -393,63 +396,86 @@ void theFallBendsTheWayTheCommentSays()
 {
     std::printf ("which way the fall bends\n");
 
-    const double sampleRate = 48000.0;
     const double fall = 1.0;
+    const double rise = 0.00025;
 
-    // Below anything the fall can read, so the first shape has something to
-    // be above.
-    double previous = -1.0;
-
-    for (double shape : { -1.0, -0.5, 0.0, 0.5, 1.0 })
+    // STEPPED A WHOLE NUMBER OF SAMPLES RATHER THAN WAITED FOR THE TOP, which
+    // is the whole reason this function is written this way, and an audit
+    // found the first version of it doing the other thing.
+    //
+    // On a rise the output is `bend (position)` and the position is under
+    // one, so the output is ALWAYS under one while rising. A loop that waits
+    // for `getOutput() >= 1.0` therefore only stops at the top where the
+    // leftover at the boundary is exactly nothing, which is only where the
+    // rise divides the sample rate exactly. It does at 48 kHz, where a quarter
+    // millisecond is 12 samples. At 44.1 kHz it is 11.025, the output at the
+    // turn is one part in 48000 under the top, the loop runs the whole
+    // envelope out instead, and every shape reads 0.0000: five zeroes, which
+    // are monotonic and all under the threshold, so the check passes while
+    // measuring nothing at all. That is precisely the fault this run is about,
+    // reintroduced in the test written to document it.
+    //
+    // So both rates are swept, and the landing is counted rather than watched
+    // for.
+    for (double sampleRate : { 48000.0, 44100.0 })
     {
-        Synth::Slope slope;
-        slope.setSampleRate (sampleRate);
-        slope.setTimes (0.00025, fall);
-        slope.setShape (shape);
-        slope.setCycling (false);
-        slope.reset();
-        slope.trigger();
+        // Below anything the fall can read, so the first shape has something
+        // to be above.
+        double previous = -1.0;
 
-        while (slope.getOutput() < 1.0 && slope.isRunning())
-            slope.nextSample();                         // up to the top
+        const int toTheTop = (int) std::ceil (rise * sampleRate);
+        const int aTenthDown = (int) (sampleRate * fall * 0.1);
 
-        for (int i = 0; i < (int) (sampleRate * fall * 0.1); ++i)
-            slope.nextSample();                         // a tenth of the way down
+        for (double shape : { -1.0, -0.5, 0.0, 0.5, 1.0 })
+        {
+            Synth::Slope slope;
+            slope.setSampleRate (sampleRate);
+            slope.setTimes (rise, fall);
+            slope.setShape (shape);
+            slope.setCycling (false);
+            slope.reset();
+            slope.trigger();
 
-        const double tenth = slope.getOutput();
+            for (int i = 0; i < toTheTop + aTenthDown; ++i)
+                slope.nextSample();
 
-        std::printf ("    shape %-7s a tenth of the way down the fall: %s\n",
-                     show (shape).c_str(), show (tenth).c_str());
+            const double tenth = slope.getOutput();
 
-        // Monotonic in the shape: the more exponential it is, the longer it
-        // holds near the top. This is the direction, and it is the thing an
-        // inverted sign would break.
-        if (! (tenth > previous - 1e-9))
-            fail ("at shape " + show (shape) + " the fall held less than at the shape below it");
+            std::printf ("    at %-9s shape %-7s a tenth of the way down the fall: %s\n",
+                         show (sampleRate).c_str(), show (shape).c_str(), show (tenth).c_str());
 
-        previous = tenth;
+            // The check that the measurement is a measurement: at every shape
+            // the fall is somewhere in the middle of its travel a tenth of the
+            // way through, so a reading of nothing or of the top means the
+            // landing was missed rather than that the curve is flat.
+            if (! (tenth > 0.01 && tenth < 0.9999))
+            {
+                fail ("at " + show (sampleRate) + " shape " + show (shape)
+                          + " the fall was not caught a tenth of the way down: " + show (tenth));
+                continue;
+            }
+
+            // Monotonic in the shape: the more exponential it is, the longer
+            // it holds near the top. This is the direction, and it is the
+            // thing an inverted sign would break.
+            if (! (tenth > previous - 1e-9))
+                fail ("at shape " + show (shape) + " the fall held less than at the shape below it");
+
+            previous = tenth;
+
+            // And the two ends are the curves the comment names. The
+            // logarithmic one has lost a third of its level a tenth of the way
+            // down, which is the steep-then-tailing shape a discharging
+            // capacitor has; the exponential one has barely left the top.
+            if (shape == -1.0 && ! (tenth < 0.7))
+                fail ("the logarithmic fall is not the steep one: a tenth of the way down it is at "
+                          + show (tenth));
+
+            if (shape == 1.0 && ! (tenth > 0.95))
+                fail ("the exponential fall did not hold near the top: a tenth of the way down it is at "
+                          + show (tenth));
+        }
     }
-
-    // And the logarithmic end really is the steep-then-tailing one, which is
-    // the claim the comment makes. A tenth of the way down it has already
-    // lost a third of its level, where a straight line has lost a tenth.
-    Synth::Slope log;
-    log.setSampleRate (sampleRate);
-    log.setTimes (0.00025, fall);
-    log.setShape (-1.0);
-    log.setCycling (false);
-    log.reset();
-    log.trigger();
-
-    while (log.getOutput() < 1.0 && log.isRunning())
-        log.nextSample();
-
-    for (int i = 0; i < (int) (sampleRate * fall * 0.1); ++i)
-        log.nextSample();
-
-    if (! (log.getOutput() < 0.7))
-        fail ("the logarithmic fall is not the steep one: a tenth of the way down it is at "
-                  + show (log.getOutput()));
 }
 
 /** A reset puts it back to nothing, and a trigger after one starts from
@@ -510,6 +536,46 @@ void aResetPutsItBackToNothing()
     // excluded is it picking up at `partWay`.
     if (! (first < 0.05))
         fail ("a trigger after a reset started at " + show (first) + " rather than from nothing");
+
+    // AND IT IS FACING THE RIGHT WAY, which the checks above cannot see
+    // because `trigger` sets the direction itself and so never reads what the
+    // reset left there. An audit found it: taking `falling = false` out of
+    // `reset` survived everything, including the check above that was written
+    // to close this very function's gap.
+    //
+    // A cycling slope is where it shows, because a reset leaves one running
+    // and it produces from the next sample without being triggered. Left
+    // facing downward it reads `1 - bend (0)`, so it comes out of a reset at
+    // the top and walks down, where it should come out at nothing and walk
+    // up: on a patch with a slope on the folder or the filter, every voice
+    // taken by a panic comes back wide open for a whole fall.
+    Synth::Slope cycling;
+    cycling.setSampleRate (rate);
+    cycling.setTimes (0.01, 0.40);
+    cycling.setCycling (true);
+    cycling.reset();
+
+    for (int i = 0; i < (int) (rate * 0.20); ++i)
+        cycling.nextSample();                   // part way down the fall
+
+    const double mid = cycling.getOutput();
+
+    if (! (mid > 0.2 && mid < 0.95))
+    {
+        fail ("the test did not get the cycling slope part way down: " + show (mid));
+        return;
+    }
+
+    cycling.reset();
+
+    const double after = cycling.nextSample();
+
+    std::printf ("    a cycling slope reset at %s carries on at %s\n",
+                 show (mid).c_str(), show (after).c_str());
+
+    if (! (after < 0.05))
+        fail ("a cycling slope came out of a reset at " + show (after)
+                  + ", which is the top rather than the bottom");
 }
 
 /** The two ends of the range it says it takes.
@@ -549,6 +615,69 @@ void theDeclaredRangeIsTheRange()
             fail (std::string (c.what) + ": the period is " + show (period)
                       + " s rather than " + show (c.expected));
     }
+
+    // THE SHAPE HAS A DECLARED RANGE TOO, and it had the same status the
+    // ceiling above had: stated in the header and pinned by nothing. An audit
+    // found that making the clamp one sided survived the whole test, and what
+    // that costs is not subtle. `bend` raises the position to the power of
+    // three to the shape, so a shape of minus ten thousand underflows that
+    // power to nothing, anything to the power of nothing is one, and the rise
+    // becomes an instant step to the top: an envelope with no attack at all,
+    // from a control that is supposed to bend it.
+    //
+    // Checked through what the curve does rather than by reading the value
+    // back, because there is no getter and the behaviour is the claim.
+    for (double asked : { -5.0, -1.0, 1.0, 5.0, 1.0e4, -1.0e4 })
+    {
+        Synth::Slope slope;
+        slope.setSampleRate (rate);
+        slope.setTimes (0.10, 0.10);
+        slope.setShape (asked);
+        slope.setCycling (false);
+        slope.reset();
+        slope.trigger();
+
+        // A tenth of the way up the rise. At the clamp's ends that is 0.4642
+        // for the logarithmic end and 0.0010 for the exponential one, and
+        // anything outside the clamp would be further out than either.
+        for (int i = 0; i < (int) (rate * 0.01); ++i)
+            slope.nextSample();
+
+        const double tenthUp = slope.getOutput();
+
+        std::printf ("    shape %-10s a tenth of the way up the rise: %s\n",
+                     show (asked).c_str(), show (tenthUp).c_str());
+
+        if (! (tenthUp >= 0.0009 && tenthUp <= 0.4700))
+            fail ("a shape of " + show (asked) + " bent the rise past the ends the header declares: "
+                      + show (tenthUp) + " a tenth of the way up");
+    }
+
+    // And a shape that is not a number leaves the curve alone rather than
+    // turning every sample after it into one. `reset` does not clear the
+    // shape, so without the guard nothing but another setShape recovers.
+    Synth::Slope poisonedShape;
+    poisonedShape.setSampleRate (rate);
+    poisonedShape.setTimes (0.10, 0.10);
+    poisonedShape.setShape (std::nan (""));
+    poisonedShape.setCycling (false);
+    poisonedShape.reset();
+    poisonedShape.trigger();
+
+    for (int i = 0; i < (int) (rate * 0.01); ++i)
+        poisonedShape.nextSample();
+
+    std::printf ("    a shape that is not a number: %s a tenth of the way up\n",
+                 show (poisonedShape.getOutput()).c_str());
+
+    if (! std::isfinite (poisonedShape.getOutput()))
+        fail ("a shape that is not a number made the output " + show (poisonedShape.getOutput()));
+
+    // And it lands on straight rather than on either end, so a tenth of the
+    // way up the rise it is a tenth of the way up.
+    if (! (std::fabs (poisonedShape.getOutput() - 0.1) < 0.002))
+        fail ("a shape that is not a number did not fall back to straight: "
+                  + show (poisonedShape.getOutput()) + " a tenth of the way up");
 }
 
 /** A slope nobody configured still moves.
@@ -577,6 +706,61 @@ void anUnconfiguredSlopeStillMoves()
 
     if (! (peak > 0.999))
         fail ("a slope nobody configured only reached " + show (peak));
+
+    // AND IT RUNS AT THE RATE IT SAYS IT DOES, which is the half that matters
+    // and the half this check was missing. Reaching the top only says the
+    // increments are not zero; it says nothing about their being the
+    // increments the declared times ask for. An audit made the point with
+    // three mutations that all survived the peak check: a wrong time, a wrong
+    // rate, and the two swapped. A default constructed slope could answer
+    // 3.2258 Hz and run at 1.25, which is the module-reports-one-thing-and-
+    // does-another failure the header's own note above those members is about.
+    //
+    // Measured the same way `cyclingItIsAnLfo` measures it, against the
+    // slope's own claim rather than against a number written down here, so
+    // that changing the declared defaults does not make this a lie.
+    Synth::Slope idle;
+    idle.setCycling (true);
+    idle.reset();
+
+    const double claimed = idle.cyclesPerSecond();
+
+    double a = idle.nextSample(), b = idle.nextSample();
+    long long first = -1, last = -1, peaks = 0;
+
+    // Fourteen cycles of the longest default this could reasonably carry,
+    // at the default rate, with room to spare.
+    for (long long n = 2; n < 1200000; ++n)
+    {
+        const double v = idle.nextSample();
+
+        if (b > a && v < b)
+        {
+            if (first < 0) first = n - 1;
+            last = n - 1;
+            ++peaks;
+        }
+
+        a = b; b = v;
+    }
+
+    if (peaks < 4)
+    {
+        fail ("a slope nobody configured went round only " + show ((double) peaks) + " times");
+        return;
+    }
+
+    // The rate is the one thing here that cannot be read off the object, so
+    // the default sample rate is the one figure this check has to know. It is
+    // the same 44100 the header falls back to for a rate it will not take.
+    const double measured = (double) (last - first) / (double) (peaks - 1) / 44100.0;
+
+    std::printf ("    and unconfigured it claims %s Hz and runs at %s Hz\n",
+                 show (claimed).c_str(), show (1.0 / measured).c_str());
+
+    if (! (std::fabs (measured - 1.0 / claimed) * 44100.0 < 0.5))
+        fail ("a slope nobody configured claims " + show (claimed) + " Hz and runs at "
+                  + show (1.0 / measured) + " Hz");
 }
 
 /** The shape bends the path and leaves both ends where they were. */
@@ -762,7 +946,12 @@ void nothingUnreasonableBreaksIt()
     // unreachable, and a mutation sweep said so: removing either survived the
     // whole test, and so did removing both together. A guard nothing can
     // reach is a guard somebody deletes.
-    for (double sampleRate : { 0.0, -1.0, 8000.0, 192000.0, 1000.0, 100.0, 50.0 })
+    // 1e308 is in here for one line of the header rather than for itself: at
+    // that rate `rise * sampleRate` overflows to infinity and the increment is
+    // exactly zero, which is the only state in which the conversion at a
+    // segment boundary would be nothing times infinity. An audit found four
+    // mutations of that guard surviving for want of a case that reaches it.
+    for (double sampleRate : { 0.0, -1.0, 8000.0, 192000.0, 1000.0, 100.0, 50.0, 1.0e308 })
     {
         Synth::Slope slope;
         slope.setSampleRate (sampleRate);
@@ -792,6 +981,58 @@ void nothingUnreasonableBreaksIt()
                 fail ("the output left zero to one: " + show (v));
                 return;
             }
+        }
+    }
+
+    // AN INCREMENT OF EXACTLY ZERO, WITH A BOUNDARY STILL TO CROSS. This is
+    // the one state the conversion's `finishing > 0.0` guard exists for, and
+    // an audit found four mutations of that guard surviving because nothing
+    // reached it. It takes three steps to build and all three are through the
+    // public interface.
+    //
+    // Run a slope whose rise divides the sample rate exactly to the very top,
+    // so the output is exactly 1.0. Then set a sample rate so large that
+    // `rise * sampleRate` overflows and both increments become exactly zero.
+    // Then trigger: `trigger` reads the position back out of the output, and
+    // the inverse of 1.0 is 1.0, so the position is at a boundary with no
+    // increment to have got there by. The next sample enters the loop with a
+    // leftover of nothing and a finishing increment of nothing, which
+    // unguarded is nothing times infinity.
+    {
+        Synth::Slope atTheTop;
+        atTheTop.setSampleRate (48000.0);
+        atTheTop.setTimes (0.00025, 1.0);        // 12 samples exactly
+        atTheTop.setCycling (false);
+        atTheTop.reset();
+        atTheTop.trigger();
+
+        for (int i = 0; i < 12; ++i)
+            atTheTop.nextSample();
+
+        if (atTheTop.getOutput() != 1.0)
+        {
+            fail ("the test did not get the output to exactly the top: "
+                      + show (atTheTop.getOutput()));
+        }
+        else
+        {
+            atTheTop.setSampleRate (1.0e308);
+            atTheTop.setTimes (600.0, 0.00025);
+            atTheTop.trigger();
+
+            for (int i = 0; i < 200; ++i)
+            {
+                const double v = atTheTop.nextSample();
+
+                if (! (std::isfinite (v) && v >= 0.0 && v <= 1.0))
+                {
+                    fail ("an increment of zero at a segment boundary made the output " + show (v));
+                    break;
+                }
+            }
+
+            std::printf ("    an increment of zero at a boundary: %s\n",
+                         show (atTheTop.getOutput()).c_str());
         }
     }
 

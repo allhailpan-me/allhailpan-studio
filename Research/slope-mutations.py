@@ -18,8 +18,9 @@ those are the places a later reader will see as redundant and simplify:
 
     "the leftover is carried as it stands"      THE REAL FAULT THIS RUN FOUND.
         One line: subtract one from the position and go on, reading a fraction
-        of the rise as a fraction of the fall. Measured at 5.81 per cent fast
-        on a slope rising in 0.3 ms and falling in 0.35 s at 44.1 kHz
+        of the rise as a fraction of the fall. Measured on a slope
+        rising in 0.3 ms and falling in 0.35 s at 44.1 kHz: a period 5.81 per
+        cent short, which is 6.17 per cent fast in the rate the test prints
     "the conversion is upside down"             the same line written with the
         ratio the other way up, which is what somebody reconstructing it from
         memory has an even chance of writing
@@ -79,8 +80,8 @@ FINISH = """                if (! cycling)
 INCREMENTS = """        riseIncrement = 1.0 / (rise * sampleRate);
         fallIncrement = 1.0 / (fall * sampleRate);"""
 
-DEFAULTS = """    double riseIncrement = 1.0 / (0.01 * 44100.0);
-    double fallIncrement = 1.0 / (0.30 * 44100.0);"""
+DEFAULTS = """    double riseIncrement = 1.0 / (rise * sampleRate);
+    double fallIncrement = 1.0 / (fall * sampleRate);"""
 
 # (short name, what it breaks, text to find, text to put there)
 MUTATIONS = [
@@ -266,6 +267,48 @@ MUTATIONS = [
     # output. Removing both is the case they jointly exclude, and it is in here
     # so that neither can be read as dead code and taken out.
 
+    # ---- the guards an audit found unreachable, now that they are reachable --
+
+    ("a reset leaves the direction where it was",
+     "a cycling slope coming out of a reset at the top and walking down, where it should come out at nothing",
+     "        position = 0.0;\n        output = 0.0;\n        falling = false;",
+     "        position = 0.0;\n        output = 0.0;"),
+
+    ("the conversion's guard is dropped",
+     "nothing times infinity at a segment boundary when an increment has underflowed to zero",
+     CONVERSION,
+     "            position = leftover * (starting / finishing);"),
+
+    ("the increments restate a wrong time",
+     "the unconfigured defaults disagreeing with the times they are supposed to come from",
+     "    double riseIncrement = 1.0 / (rise * sampleRate);",
+     "    double riseIncrement = 1.0 / (0.5 * sampleRate);"),
+
+    ("the increments restate a wrong rate",
+     "the same, at a rate no device is opening at",
+     "    double riseIncrement = 1.0 / (rise * sampleRate);\n    double fallIncrement = 1.0 / (fall * sampleRate);",
+     "    double riseIncrement = 1.0 / (rise * 8000.0);\n    double fallIncrement = 1.0 / (fall * 8000.0);"),
+
+    ("the shape clamp is one sided",
+     "a shape past the logarithmic end, which underflows the power to nothing and makes the rise an instant step",
+     "        shape = amount < -1.0 ? -1.0 : (amount > 1.0 ? 1.0 : amount);",
+     "        shape = amount > 1.0 ? 1.0 : amount;"),
+
+    ("the shape's range is twice what it says",
+     "a control that goes half as far again as the header declares in both directions",
+     "        shape = amount < -1.0 ? -1.0 : (amount > 1.0 ? 1.0 : amount);",
+     "        shape = amount < -2.0 ? -2.0 : (amount > 2.0 ? 2.0 : amount);"),
+
+    ("the shape's NaN falls through",
+     "the same hole clampTime had, in the one setter a reset cannot recover from",
+     "        if (std::isnan (amount))\n        {\n            shape = 0.0;\n            return;\n        }\n\n",
+     ""),
+
+    ("a lost shape lands on an end",
+     "a shape nobody recognises becoming the most bent curve the control offers rather than the plainest one",
+     "            shape = 0.0;\n            return;",
+     "            shape = -1.0;\n            return;"),
+
     ("both the loop and the ceiling",
      "a position past the end of its segment raised to a power, so the output leaves zero to one",
      [("        while (position >= 1.0)", "        if (position >= 1.0)"),
@@ -325,8 +368,9 @@ EXPECTED_SURVIVORS = {
         "a genuine no-op, and the header's own claim is what makes it one. At a shape of "
         "nothing the power is std::pow (3.0, 0.0), which is exactly 1.0 on any conforming "
         "library, and std::pow (x, 1.0) is exactly x. So the branch and the power arrive "
-        "at the same bits, which is why `theShapeMovesThePathAndNotTheEnds` measures the "
-        "straight shape at 9.35e-14 of a straight line either way. The short circuit is "
+        "at the same bits, which is why `theShapeMovesThePathAndNotTheEnds` reads the "
+        "straight shape halfway up its rise at 0.49999999999997652, which is 2.35e-14 from "
+        "a straight line's half, identically with the short circuit and without it. The short circuit is "
         "worth keeping for what it costs, not for what it changes: it takes two library "
         "calls a sample off every slope in every patch that has not bent its shape, which "
         "is most of them. Kept as a mutation because if a library ever returns 0.9999... "

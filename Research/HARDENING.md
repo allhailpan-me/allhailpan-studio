@@ -37,15 +37,20 @@ fall it skips that fraction of the fall. The period comes out as
 - It is **exact when the two times are equal**, whatever the leftover is.
 - It is short by nearly the whole leftover when **the rise is the shorter of
   the two**, which is every percussive envelope there is.
-- At the quarter millisecond floor the leftover is a ninth, so the worst case
-  is a fall nine per cent short.
+- At the quarter millisecond floor and 44.1 kHz the rise is 11.025 samples, so
+  the most that can be lost is one part in 11.025: a fall nine per cent short.
+  (An earlier draft of this entry called that "a ninth", which is nine per cent
+  turned into a fraction the wrong way round. An audit caught it in three
+  places.)
 
 Measured before the fix. A slope rising in 0.3 ms and falling in 0.35 s at
-44.1 kHz went round **5.81 per cent fast**, while `cyclesPerSecond` reported
-the rate it had been set to: a number present, plausible and wrong, in the
-accessor rather than in the signal. A 0.25 ms rise with a 2 s fall **lost
-176 ms of the decay**, which the mutation sweep still reports as 7800 samples
-out.
+44.1 kHz came out with a period **5.81 per cent short**, which is **6.17 per
+cent fast** in the rate the test prints, while `cyclesPerSecond` reported the
+rate it had been set to: a number present, plausible and wrong, in the
+accessor rather than in the signal. Those two percentages are the same fault
+counted from either end, and an audit caught this entry and the header using
+them interchangeably. A 0.25 ms rise with a 2 s fall **lost 176 ms of the
+decay**, which the mutation sweep still reports as 7800 samples out.
 
 It is reachable on every patch that modulates a slope's rate, and worse than
 reachable. `Voice::nextSample` calls `setTimes` **once a sample** with
@@ -57,9 +62,13 @@ The fix converts the leftover: one unit of the finishing segment is
 `1 / finishing` samples and one of the starting segment is `1 / starting`, so
 the leftover becomes `leftover * starting / finishing` of the segment it is
 about to be read against. The period is now within 0.08 of a sample of
-`rise + fall` at every rate and ratio tried, against a floor of one sample
-over the number of cycles averaged, which is what says the measurement is
-sound before it is used to judge anything.
+`rise + fall` on the averaged cycling measurement, whose worst case over the
+fourteen cases is 0.0762, against a floor of one sample over the number of
+cycles averaged, which is what says the measurement is sound before it is used
+to judge anything. A single pass of a one shot cannot do as well and is not
+expected to: each of its two segments rounds up to a whole sample with no later
+cycle to carry the remainder into, so that check sits at two samples and its
+worst case uses 0.76 of it.
 
 ### Why the test could not see it
 
@@ -119,9 +128,9 @@ sample on an average of fourteen cycles, rather than a fifth of a hertz.
 
 ### The sweep
 
-33 mutations, `Research/slope-mutations.py`, compiled with the sanitizers and
-the flags `Tests/run.sh` uses. **28 caught, 5 survived, none failed to
-compile.**
+41 mutations, `Research/slope-mutations.py`, compiled with the sanitizers and
+the flags `Tests/run.sh` uses. **36 caught, 5 survived, none failed to
+compile, no stale anchors.** It stood at 33 and 28 before the audit below.
 
 Two of the survivors were closed during the run rather than argued about, and
 they are the reason the sweep was worth more than the reading:
@@ -138,7 +147,7 @@ they are the reason the sweep was worth more than the reading:
   survived, because nothing in the file asked for a time over sixty seconds.
   Both ends of the declared range are checked now.
 
-The three that remain, with the judgement on each:
+The five that remain, with the judgement on each:
 
 - **`while` reduced to `if`, and `bend`'s ceiling removed: each survives
   alone, and the pair is caught.** This is the one worth keeping. At every
@@ -162,8 +171,11 @@ The three that remain, with the judgement on each:
   is the one with teeth.
 - **The straight short circuit removed: a genuine no-op.** At a shape of
   nothing the power is `pow (3.0, 0.0)`, exactly 1.0, and `pow (x, 1.0)` is
-  exactly x, which is why the straight shape measures 9.35e-14 from a straight
-  line either way. It is worth keeping for what it costs rather than what it
+  exactly x, which is why the straight shape reads 0.49999999999997652 halfway
+  up its rise, 2.35e-14 from a straight line's half, identically either way.
+  (9.35e-14 stood here first, which is a real measurement of a different
+  configuration rather than a figure the named check produces. An audit asked
+  for it to be reproduced and it could not be.) It is worth keeping for what it costs rather than what it
   changes: two library calls a sample off every patch that has not bent its
   shape, which is most of them.
 
@@ -175,6 +187,89 @@ pass, and the correct code already uses 0.76 of that second figure: tightening
 to catch this would leave a third of a sample of headroom on a check that has
 to pass on three platforms. One sample of hold at the top of an envelope is
 not a fault anybody can hear.
+
+### The audit, which is where a third of this entry came from
+
+The finished change was handed to the auditor, which confirmed the conversion
+by deriving it independently and checking `position` at every sample against a
+continuous time reference in long double: the worst departure is 1.5e-9 at the
+headline case. It could not break the fix. What it broke was the work around
+it, and the first finding is the one worth carrying forward.
+
+**The test written to document the fault had the fault in it.**
+`theFallBendsTheWayTheCommentSays` walked to the top of the rise with
+
+```
+while (slope.getOutput() < 1.0 && slope.isRunning())
+    slope.nextSample();
+```
+
+On a rise the output is `bend (position)` and the position is under one, so
+the output is always under one while rising. That loop therefore only stops at
+the top where the boundary leftover is exactly nothing, which is only where
+the rise divides the sample rate exactly. It does at 48 kHz, where a quarter
+millisecond is 12 samples. At 44.1 kHz it is 11.025, the output at the turn is
+one part in 48000 under the top, the loop runs the whole envelope out instead,
+and all five shapes read 0.0000: five zeroes, which are monotonic and all under
+the threshold, so the check passes while measuring nothing. **The whole thesis
+of this night is that the old test chose times that divide the sample rate
+exactly, and the new test did it again in the one function written to pin the
+corrected comment.** It sweeps both rates now and counts the landing rather
+than watching for it, and it asserts that what it caught is mid-travel, so a
+reading of nothing fails instead of passing.
+
+Four more guards were unpinned or unreachable, all now caught:
+
+- **`reset` clearing `falling` was untested, and it is reachable and audible.**
+  Removing it survived everything, including the `reset` check added earlier
+  the same night to close the `output` half of that same function: that check
+  triggers straight after the reset, and `trigger` sets the direction itself,
+  so it never reads what the reset left. A cycling slope is where it shows,
+  because a reset leaves one running and it produces from the next sample
+  untriggered. Left facing downward it comes out of a reset at 0.9999 and walks
+  down, where it should come out at nothing and walk up, so every voice a panic
+  takes comes back wide open for a whole fall.
+- **The conversion's own `finishing > 0.0` guard was unreachable**, and four
+  mutations of it survived. The state is constructible through the public
+  interface in three steps: run a slope whose rise divides the rate exactly to
+  the very top so the output is exactly 1.0, set a sample rate large enough
+  that `rise * sampleRate` overflows and both increments become exactly zero,
+  then trigger, which reads the position back out of the output and so puts it
+  on a boundary with no increment to have got there by. Unguarded that is
+  nothing times infinity, and the test now reports `-nan`.
+- **The defaulted increments restated the default times as literals**, and
+  three mutations of them survived: a wrong time, a wrong rate, and the two
+  swapped. The only check on them asserted that an unconfigured slope reaches
+  the top, which passes for any non-zero increment at all, so a default
+  constructed slope could answer 3.2258 Hz and run at 1.25. They are written
+  as the same expression `updateIncrements` uses now, which removes the second
+  copy outright, and the check measures the unconfigured period against the
+  slope's own claim.
+- **The shape's declared range was pinned by nothing**, exactly as the ten
+  minute ceiling had been. A one sided clamp survived, and what it costs is not
+  subtle: `bend` raises the position to the power of three to the shape, so a
+  shape of minus ten thousand underflows that power to nothing, anything to the
+  power of nothing is one, and the rise becomes an instant step to the top. An
+  envelope with no attack at all, out of a control that only bends.
+
+And **`setShape` had the identical NaN hole `clampTime` had just been fixed
+for**, which matters more than the cost of fixing it: `clampTime`'s new comment
+asserts a discipline about how this header asks its questions, and that
+assertion was not true of the third setter. It is worse there than in the
+times, because `reset` clears the position and the output and does not touch
+the shape, so nothing but another `setShape` recovers. Guarded, and it falls
+back to **straight rather than to either end**, which is the one place it
+differs from `clampTime`: a time has to be some length and the floor is the
+least surprising one, while a shape has a plainest setting and it is the
+middle. That is `PanOneParams.h`'s rule for a choice nobody recognises, which
+is that the safe landing is the plainest entry rather than the first in the
+list.
+
+One aside from the audit, pre-existing and left alone: `PanOneParams.h` lines
+667 and 673 declare the slope rise and fall minimum as 0.0002 s, below
+`clampTime`'s 0.00025 floor, so the bottom slice of both knobs is flat.
+Changing a declared parameter range moves every saved patch, so it is recorded
+here rather than fixed in a hardening change.
 
 ### Also checked and found correct
 
